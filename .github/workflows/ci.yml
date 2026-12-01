@@ -1,0 +1,79 @@
+name: Arctian OS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-qemu-qa:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build & QEMU/OVMF dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc nasm binutils xorriso mtools dosfstools \
+            python3 python3-pil qemu-system-x86 ovmf ccache
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-arctian-${{ runner.os }}-${{ hashFiles('Makefile', 'version.json') }}
+          restore-keys: ccache-arctian-${{ runner.os }}-
+
+      - name: Build UEFI bootloader, kernel, desktop & Hybrid ISO
+        run: |
+          export CC="ccache gcc"
+          make -j$(nproc) efi
+          make -j$(nproc) pack
+          ls -lh build/uefi/BOOTX64.EFI build/arctian.iso build/arctian.img
+
+      - name: Verify Slot B OTA headroom
+        run: |
+          python3 - <<'PY'
+          import glob, os
+          kp = sorted(glob.glob("build/obj-*/kernel_plus/kernel_plus.bin"), key=os.path.getmtime)[-1]
+          dk = sorted(glob.glob("build/obj-*/desktop/desktop.bin"), key=os.path.getmtime)[-1]
+          s_kp = 1 + (os.path.getsize(kp) + 511) // 512
+          s_dk = 1 + (os.path.getsize(dk) + 511) // 512
+          end_lba = 32832 + s_kp + s_dk
+          print(f"Slot B check: kp={s_kp} + dk={s_dk} -> end={end_lba} / 65536 (free={65536-end_lba} secs)")
+          assert end_lba <= 65536, f"Slot B overflow: {end_lba} > 65536"
+          PY
+
+      - name: Run UEFI OVMF boot test
+        run: sh tests/uefi/run.sh
+
+      - name: Run SMP & Isolation tests
+        run: |
+          make test-smp
+          make test-isolation
+
+      - name: Verify Markdown local links
+        run: |
+          python3 - <<'PY'
+          import os, re, glob
+          md_files = ["README.md", "CHANGELOG.md", "sdk/README.md"] + sorted(glob.glob("docs/*.md"))
+          missing = []
+          for mf in md_files:
+              if not os.path.isfile(mf):
+                  continue
+              base = os.path.dirname(mf) or "."
+              txt = open(mf, encoding="utf-8", errors="ignore").read()
+              for m in re.finditer(r'\[[^\]]+\]\(([^)#\s]+)', txt):
+                  t = m.group(1)
+                  if t.startswith(("http://", "https://", "mailto:", "file://")):
+                      continue
+                  p = os.path.normpath(os.path.join(base, t))
+                  if not os.path.exists(p):
+                      missing.append((mf, t))
+          assert not missing, f"Broken local links: {missing}"
+          print(f"Verified {len(md_files)} markdown files: 0 broken links")
+          PY

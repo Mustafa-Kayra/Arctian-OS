@@ -164,7 +164,6 @@ int posix_shm_resize(int shm_id, uint64_t new_size) {
 
     uint64_t *nf = (uint64_t *)kmalloc((size_t)(need * sizeof(uint64_t)));
     if (!nf) return -ENOMEM;
-    for (uint64_t i = 0; i < old_n; i++) nf[i] = old_f[i];
     for (uint64_t i = old_n; i < need; i++) {
         nf[i] = vmm_alloc_frame();
         if (!nf[i]) {
@@ -176,6 +175,14 @@ int posix_shm_resize(int shm_id, uint64_t new_size) {
 
     f = sched_irq_save();
     spin_lock(&s_shm_lock);
+    if (!s_shms[shm_id].used || s_shms[shm_id].frames != old_f || s_shms[shm_id].npages != old_n) {
+        spin_unlock(&s_shm_lock);
+        sched_irq_restore(f);
+        for (uint64_t i = old_n; i < need; i++) vmm_free_frame(nf[i]);
+        kfree(nf);
+        return -EAGAIN;
+    }
+    for (uint64_t i = 0; i < old_n; i++) nf[i] = old_f[i];
     s_shms[shm_id].frames = nf;
     s_shms[shm_id].npages = need;
     s_shms[shm_id].size = new_size;
@@ -315,18 +322,10 @@ uint64_t posix_vm_find_free(posix_proc_t *p, uint64_t len) {
     return 0;
 }
 
-/* Belirtilen [start, end) araligindaki mevcut eslemeleri seyrek olarak kaldir / VMA'lari kirp. */
+/* Belirtilen [start, end) araligindaki mevcut eslemeleri seyrek olarak kaldir / VMA'lari kirp.
+ * vmm_unmap_range() tum aralik icin tek bir SMP TLB shootdown IPI'si gonderir. */
 static void vm_unmap_range_locked(posix_proc_t *p, uint64_t start, uint64_t end) {
-    for (uint64_t va = vmm_space_next_present(p->space, start, end);
-         va < end;
-         va = vmm_space_next_present(p->space, va + PAGE_SZ, end)) {
-        uint64_t pte = vmm_space_get_user_pte(p->space, va);
-        if (pte & VMM_PTE_P) {
-            uint64_t pa = pte & VMM_ADDR_MASK;
-            vmm_space_unmap_user(p->space, va);
-            if (pa) vmm_free_frame(pa);
-        }
-    }
+    vmm_unmap_range(p->space, start, end, 1);
     if (!p->vmas) return;
     for (int i = 0; i < p->vma_cap; i++) {
         if (!p->vmas[i].used) continue;
@@ -706,12 +705,20 @@ int64_t posix_sys_mprotect(posix_proc_t *p, uint64_t addr, uint64_t len, uint32_
     uint64_t fl = sched_irq_save();
     spin_lock(&p->lock);
 
-    /* 1) Sadece mevcut (P=1) PTE'leri seyrek olarak guncelle */
+    /* 1) Sadece mevcut (P=1) PTE'leri seyrek olarak guncelle (tek toplu TLB shootdown) */
+    int nx_ok = vmm_space_nx_ok();
+    uint64_t none_flags = VMM_PTE_P | (nx_ok ? VMM_PTE_NX : 0ull);
+    uint64_t prot_pte_flags = (pflags & (VMM_PTE_W | VMM_PTE_PWT | VMM_PTE_PCD | VMM_PTE_NX))
+                            | VMM_PTE_P | VMM_PTE_U;
+    if (!nx_ok) prot_pte_flags &= ~VMM_PTE_NX;
+    int tlb_dirty = 0;
+
     for (uint64_t va = vmm_space_next_present(p->space, addr, end);
          va < end;
          va = vmm_space_next_present(p->space, va + PAGE_SZ, end)) {
         if (prot == PROT_NONE) {
-            vmm_space_protect_none(p->space, va);
+            if (vmm_protect_noflush(p->space, va, none_flags) == 0)
+                tlb_dirty = 1;
         } else {
             if (prot & PROT_WRITE) {
                 posix_vma_t *cv = vma_find_locked(p, va);
@@ -721,6 +728,7 @@ int64_t posix_sys_mprotect(posix_proc_t *p, uint64_t addr, uint64_t len, uint32_
                     if ((pte & VMM_PTE_P) && !(pte & VMM_PTE_W) && opa && vmm_frame_refcount(opa) > 1u) {
                         uint64_t npa = vmm_alloc_frame();
                         if (!npa) {
+                            if (tlb_dirty) vmm_tlb_flush_all();
                             spin_unlock(&p->lock);
                             sched_irq_restore(fl);
                             return -ENOMEM;
@@ -728,18 +736,22 @@ int64_t posix_sys_mprotect(posix_proc_t *p, uint64_t addr, uint64_t len, uint32_
                         memcpy((void *)(uintptr_t)npa, (const void *)(uintptr_t)opa, PAGE_SZ);
                         if (vmm_space_map_user(p->space, va, npa, pflags) != 0) {
                             vmm_free_frame(npa);
+                            if (tlb_dirty) vmm_tlb_flush_all();
                             spin_unlock(&p->lock);
                             sched_irq_restore(fl);
                             return -ENOMEM;
                         }
                         vmm_free_frame(opa);
+                        tlb_dirty = 1;
                         continue;
                     }
                 }
             }
-            vmm_space_protect_user(p->space, va, pflags);
+            if (vmm_protect_noflush(p->space, va, prot_pte_flags) == 0)
+                tlb_dirty = 1;
         }
     }
+    if (tlb_dirty) vmm_tlb_flush_all();
 
     /* 2) Kesisen VMA'lari bol ve yeni prot degerini kaydet (demand paging + fork icin).
      * Dongu icinde vma_coalesce_locked cagrilmaz (v isaretcisini gecersiz kilabilir);
@@ -826,6 +838,7 @@ int64_t posix_sys_madvise(posix_proc_t *p, uint64_t addr, uint64_t len, int advi
     if (advice == MADV_DONTNEED) {
         uint64_t fl = sched_irq_save();
         spin_lock(&p->lock);
+        int unmapped = 0;
         for (uint64_t va = vmm_space_next_present(p->space, addr, end);
              va < end;
              va = vmm_space_next_present(p->space, va + PAGE_SZ, end)) {
@@ -834,10 +847,11 @@ int64_t posix_sys_madvise(posix_proc_t *p, uint64_t addr, uint64_t len, int advi
             uint64_t pte = vmm_space_get_user_pte(p->space, va);
             if (pte & VMM_PTE_P) {
                 uint64_t pa = pte & VMM_ADDR_MASK;
-                vmm_space_unmap_user(p->space, va);
+                if (vmm_unmap_noflush(p->space, va) == 0) unmapped = 1;
                 if (pa) vmm_free_frame(pa);
             }
         }
+        if (unmapped) vmm_tlb_flush_all();
         spin_unlock(&p->lock);
         sched_irq_restore(fl);
     }

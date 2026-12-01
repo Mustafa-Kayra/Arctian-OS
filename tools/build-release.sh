@@ -1,7 +1,7 @@
 #!/bin/bash
 # build.bat bunu cagirir: build-release.sh <repo-wsl-yolu>
 # /mnt/c (9P) uzerinde make D-state hang yapabildigi icin ext4 kopyada
-# derler, ISO/IMG'yi repo build/ klasorune geri kopyalar.
+# derler, ISO/IMG/BOOTX64.EFI'yi repo build/ klasorune geri kopyalar.
 set -e
 SRC="$1"
 if [ -z "$SRC" ] || [ ! -d "$SRC" ]; then
@@ -16,7 +16,11 @@ rsync -a --delete \
   "$SRC/" "$DST/"
 cd "$DST"
 rm -f /tmp/GMfifo*
+make -j4 efi
 make -j4 pack
-mkdir -p "$SRC/build"
+mkdir -p "$SRC/build" "$SRC/build/uefi"
 cp -f build/arctian.iso build/arctian.img "$SRC/build/"
+if [ -f build/uefi/BOOTX64.EFI ]; then
+  cp -f build/uefi/BOOTX64.EFI "$SRC/build/uefi/BOOTX64.EFI"
+fi
 echo "BUILD_EXT4_OK ISO=$SRC/build/arctian.iso"

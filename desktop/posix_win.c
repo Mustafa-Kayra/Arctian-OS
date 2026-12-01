@@ -20,6 +20,7 @@ typedef struct {
     int       last_mx;
     int       last_my;
     int       last_btn;
+    int       drag_active;
 } posix_win_t;
 
 /* Dinamik POSIX pencere tablosu: sabit 8 siniri yok, yalnizca mevcut RAM ve
@@ -117,11 +118,15 @@ static void pw_hotkey(int hk) {
     posix_win_t *pw = pw_find_by_win(top->win);
     if (!pw) return;
 
+    uint32_t mods = ARCTIAN_MOD_CTRL;
+    if (g_asi->input && g_asi->input->shift_down && g_asi->input->shift_down())
+        mods |= ARCTIAN_MOD_SHIFT;
+
     arctian_gfx_event_t ev;
     memset(&ev, 0, sizeof(ev));
     ev.type = ARCTIAN_EV_KEY_DOWN;
     ev.key = ch;
-    ev.mods = ARCTIAN_MOD_CTRL;
+    ev.mods = mods;
     g_asi->posix->gfx_push_event(pw->win_id, &ev);
 
     ev.type = ARCTIAN_EV_KEY_UP;
@@ -157,7 +162,7 @@ static void pw_relayout(lv_obj_t *obj) {
 
     uint32_t *old_buf = pw->buf;
     lv_obj_set_size(pw->cv, (int32_t)new_w, (int32_t)new_h);
-    lv_canvas_set_buffer(pw->cv, new_buf, (int32_t)new_w, (int32_t)new_h, LV_COLOR_FORMAT_ARGB8888);
+    lv_canvas_set_buffer(pw->cv, new_buf, (int32_t)new_w, (int32_t)new_h, LV_COLOR_FORMAT_XRGB8888);
     pw->buf = new_buf;
     pw->w = new_w;
     pw->h = new_h;
@@ -181,6 +186,13 @@ static posix_win_t *pw_alloc_slot(void) {
     if (!g_asi || !g_asi->mem || !g_asi->mem->alloc) return 0;
     for (int i = 0; i < s_pw_cap; i++) {
         if (s_pw[i] && !s_pw[i]->used) return s_pw[i];
+        if (!s_pw[i]) {
+            posix_win_t *slot = (posix_win_t *)g_asi->mem->alloc(sizeof(posix_win_t));
+            if (!slot) return 0;
+            memset(slot, 0, sizeof(*slot));
+            s_pw[i] = slot;
+            return slot;
+        }
     }
     int new_cap = (s_pw_cap == 0) ? 16 : (s_pw_cap * 2);
     posix_win_t **nt = (posix_win_t **)g_asi->mem->alloc((size_t)new_cap * sizeof(posix_win_t *));
@@ -208,6 +220,7 @@ static void pw_win_del_cb(lv_event_t *e) {
     pw->win = 0;
     pw->cv = 0;
     pw->buf = 0;
+    pw->drag_active = 0;
     if (b && g_asi && g_asi->mem && g_asi->mem->free)
         g_asi->mem->free(b);
     if (g_asi && g_asi->posix && g_asi->posix->gfx_push_event) {
@@ -269,7 +282,7 @@ static void *pw_on_open(int win_id, const char *title, uint32_t w, uint32_t h) {
     }
     lv_obj_set_pos(cv, 0, 0);
     lv_obj_set_size(cv, (int32_t)cw, (int32_t)ch);
-    lv_canvas_set_buffer(cv, buf, (int32_t)cw, (int32_t)ch, LV_COLOR_FORMAT_ARGB8888);
+    lv_canvas_set_buffer(cv, buf, (int32_t)cw, (int32_t)ch, LV_COLOR_FORMAT_XRGB8888);
 
     memset(pw, 0, sizeof(*pw));
     pw->used = 1;
@@ -285,6 +298,7 @@ static void *pw_on_open(int win_id, const char *title, uint32_t w, uint32_t h) {
     win_set_relayout(win, pw_relayout);
     win_set_hotkey(win, pw_hotkey);
     lv_obj_add_event_cb(win, pw_win_del_cb, LV_EVENT_DELETE, pw);
+    dsk_loading_hide();
 
     if (cw != w || ch != h) {
         if (g_asi->posix && g_asi->posix->gfx_resize)
@@ -305,10 +319,11 @@ static void pw_on_blit(void *handle, int win_id, int32_t x, int32_t y, int32_t w
     posix_win_t *pw = (posix_win_t *)handle;
     if (!pw || !pw->used || !pw->cv || !pw->buf) return;
     if (!g_asi || !g_asi->posix || !g_asi->posix->gfx_copy_rect) return;
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (x + w > (int32_t)pw->w) w = (int32_t)pw->w - x;
-    if (y + h > (int32_t)pw->h) h = (int32_t)pw->h - y;
+    if (w <= 0 || h <= 0 || x >= (int32_t)pw->w || y >= (int32_t)pw->h) return;
+    if (x < 0) { if (w <= -x) return; w += x; x = 0; }
+    if (y < 0) { if (h <= -y) return; h += y; y = 0; }
+    if (w > (int32_t)pw->w - x) w = (int32_t)pw->w - x;
+    if (h > (int32_t)pw->h - y) h = (int32_t)pw->h - y;
     if (w <= 0 || h <= 0) return;
 
     if (g_asi->posix->gfx_copy_rect(win_id, pw->buf, pw->w, x, y, w, h) == 0) {
@@ -347,6 +362,7 @@ static void pw_on_close(void *handle) {
     pw->win = 0;
     pw->cv = 0;
     pw->buf = 0;
+    pw->drag_active = 0;
     if (b && g_asi && g_asi->mem && g_asi->mem->free)
         g_asi->mem->free(b);
 }
@@ -392,6 +408,13 @@ void posix_win_poll_input(void) {
         return;
     if (!s_pw) return;
 
+    /* Kabuk acilir menusu / baslat menusu / modal acikken POSIX penceresi
+     * klavye/fare olaylarini calma (orn. Baslat menusu arama kutusu). */
+    if (g_modal || g_net_panel || g_bat_panel || g_tb_menu ||
+        g_cal_overlay || g_context_menu ||
+        (g_start_menu && !lv_obj_has_flag(g_start_menu, LV_OBJ_FLAG_HIDDEN)))
+        return;
+
     /* En ust pencere bir POSIX Ring-3 penceresiyse girdi olaylarini ilet */
     winrec_t *top = winrec_top();
     if (!top || !top->win) return;
@@ -404,36 +427,52 @@ void posix_win_poll_input(void) {
     int mx = g_asi->input->mouse_x ? g_asi->input->mouse_x() : 0;
     int my = g_asi->input->mouse_y ? g_asi->input->mouse_y() : 0;
     int btn = g_asi->input->mouse_buttons ? g_asi->input->mouse_buttons() : 0;
-    int mods = ((g_asi->input->shift_down && g_asi->input->shift_down()) ? 1 : 0) |
-               ((g_asi->input->ctrl_down && g_asi->input->ctrl_down()) ? 2 : 0);
+    /* asi_input_t (include/arctian/asi.h) exposes shift_down/ctrl_down without
+     * alt_down or raw key-release events; keep Shift+Ctrl intact and emit paired
+     * KEY_UP so Ring-3 apps never see stuck keys. */
+    uint32_t mods =
+        ((g_asi->input->shift_down && g_asi->input->shift_down()) ? ARCTIAN_MOD_SHIFT : 0u) |
+        ((g_asi->input->ctrl_down && g_asi->input->ctrl_down()) ? ARCTIAN_MOD_CTRL : 0u);
     int rx = mx - a.x1;
     int ry = my - a.y1;
     int inside = (rx >= 0 && ry >= 0 && rx < (int)pw->w && ry < (int)pw->h);
 
-    if (inside && (rx != pw->last_mx || ry != pw->last_my)) {
+    if ((inside || pw->drag_active) && (rx != pw->last_mx || ry != pw->last_my)) {
         arctian_gfx_event_t ev;
         memset(&ev, 0, sizeof(ev));
         ev.type = ARCTIAN_EV_MOUSE_MOVE;
         ev.x = rx; ev.y = ry;
         ev.delta = btn;
-        ev.mods = (uint32_t)mods;
+        ev.mods = mods;
         g_asi->posix->gfx_push_event(pw->win_id, &ev);
         pw->last_mx = rx;
         pw->last_my = ry;
     }
 
-    if (inside && btn != pw->last_btn) {
-        int diff = btn ^ pw->last_btn;
-        for (int b = 0; b < 3; b++) {
-            if (diff & (1 << b)) {
-                arctian_gfx_event_t ev;
-                memset(&ev, 0, sizeof(ev));
-                ev.type = (btn & (1 << b)) ? ARCTIAN_EV_MOUSE_DOWN : ARCTIAN_EV_MOUSE_UP;
-                ev.x = rx; ev.y = ry;
-                ev.delta = b + 1;
-                ev.mods = (uint32_t)mods;
-                g_asi->posix->gfx_push_event(pw->win_id, &ev);
+    if (btn != pw->last_btn) {
+        if (inside || pw->drag_active) {
+            int diff = btn ^ pw->last_btn;
+            for (int b = 0; b < 3; b++) {
+                if (diff & (1 << b)) {
+                    int is_down = (btn & (1 << b)) != 0;
+                    if (is_down && !inside) continue;
+                    if (!is_down && !pw->drag_active) continue;
+                    arctian_gfx_event_t ev;
+                    memset(&ev, 0, sizeof(ev));
+                    ev.type = is_down ? ARCTIAN_EV_MOUSE_DOWN : ARCTIAN_EV_MOUSE_UP;
+                    ev.x = rx; ev.y = ry;
+                    ev.delta = b + 1;
+                    ev.mods = mods;
+                    g_asi->posix->gfx_push_event(pw->win_id, &ev);
+                }
             }
+            if (inside && btn != 0) {
+                pw->drag_active = 1;
+            } else if (btn == 0) {
+                pw->drag_active = 0;
+            }
+        } else if (btn == 0) {
+            pw->drag_active = 0;
         }
         pw->last_btn = btn;
     }
@@ -446,7 +485,7 @@ void posix_win_poll_input(void) {
             ev.type = ARCTIAN_EV_MOUSE_WHEEL;
             ev.x = rx; ev.y = ry;
             ev.delta = sc;
-            ev.mods = (uint32_t)mods;
+            ev.mods = mods;
             g_asi->posix->gfx_push_event(pw->win_id, &ev);
         }
     }
@@ -466,7 +505,10 @@ void posix_win_poll_input(void) {
             memset(&ev, 0, sizeof(ev));
             ev.type = ARCTIAN_EV_KEY_DOWN;
             ev.key = cp;
-            ev.mods = (uint32_t)mods;
+            ev.mods = mods;
+            g_asi->posix->gfx_push_event(pw->win_id, &ev);
+
+            ev.type = ARCTIAN_EV_KEY_UP;
             g_asi->posix->gfx_push_event(pw->win_id, &ev);
         }
     }

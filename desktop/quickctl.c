@@ -96,6 +96,7 @@ static void qc_apply_overlays_bright(int bright) {
     if (s_night) {
         lv_obj_set_size(s_night, W, H);
         lv_obj_set_pos(s_night, 0, 0);
+        lv_obj_set_style_bg_opa(s_night, night ? 52 : 0, 0);
         if (night) lv_obj_clear_flag(s_night, LV_OBJ_FLAG_HIDDEN);
         else lv_obj_add_flag(s_night, LV_OBJ_FLAG_HIDDEN);
     }
@@ -383,7 +384,8 @@ static void ses_end_cb(lv_event_t *e) {
     int v = s_ses_sl ? lv_slider_get_value(s_ses_sl) : 50;
     if (g_asi && g_asi->audio && g_asi->audio->set_volume) g_asi->audio->set_volume(v);
     char b[8]; itoa_buf(v, b, sizeof(b));
-    kv_set("vol", b);
+    kv_set("volume", b);
+    if (kv_find("vol") >= 0) kv_set("vol", b);
 }
 
 
@@ -492,7 +494,7 @@ static void qc_qs_refresh(void) {
 
     if (s_ses_sl) {
         int v = (g_asi && g_asi->audio && g_asi->audio->volume)
-                ? g_asi->audio->volume() : kv_get_int("vol", 50);
+                ? g_asi->audio->volume() : kv_get_int("volume", kv_get_int("vol", 50));
         lv_slider_set_value(s_ses_sl, v, LV_ANIM_OFF);
         if (s_ses_lbl) {
             char b[8]; int k = 0, t = v;
@@ -733,6 +735,24 @@ static lv_obj_t *mk_perde(uint32_t color) {
     return o;
 }
 
+
+void qc_close_panels(void) {
+    if (s_qs) lv_obj_add_flag(s_qs, LV_OBJ_FLAG_HIDDEN);
+    if (s_nc) lv_obj_add_flag(s_nc, LV_OBJ_FLAG_HIDDEN);
+}
+
+void qc_destroy(void) {
+    if (s_osd_t) { lv_timer_delete(s_osd_t); s_osd_t = 0; }
+    if (s_qs)    { lv_obj_delete(s_qs); s_qs = 0; }
+    if (s_nc)    { lv_obj_delete(s_nc); s_nc = 0; }
+    if (s_osd)   { lv_obj_delete(s_osd); s_osd = 0; }
+    if (s_dim)   { lv_obj_delete(s_dim); s_dim = 0; }
+    if (s_night) { lv_obj_delete(s_night); s_night = 0; }
+    s_nc_list = 0;
+    s_osd_lbl = 0; s_osd_bar = 0;
+    s_wifi_lbl = 0; s_air_lbl = 0; s_night_lbl = 0;
+    s_ses_lbl = 0; s_par_lbl = 0; s_ses_sl = 0; s_par_sl = 0;
+}
 
 void qc_reinit(void) {
     /* eski nesneler kabuk yeniden kurulumunda silinmis olabilir; zamanlayici

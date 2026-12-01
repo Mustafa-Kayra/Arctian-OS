@@ -1,0 +1,71 @@
+name: Arctian OS Release & Signed OTA
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc nasm binutils xorriso mtools dosfstools python3
+
+      - name: Build Office .wlf Apps
+        run: bash tools/build_office.sh
+
+      - name: Build Debug & Release Hybrid BIOS+UEFI ISOs
+        run: |
+          VER=$(python3 -c "import json; print(json.load(open('version.json'))['version'])")
+          make -j$(nproc) efi
+          make -j$(nproc) debug
+          cp -f build/arctian-debug.iso "build/arctian-${VER}-debug.iso"
+          make -j$(nproc) pack
+          cp -f build/arctian.iso "build/arctian-${VER}.iso"
+          echo "VER=${VER}" >> "$GITHUB_ENV"
+
+      - name: Generate Signed OTA Update Pack
+        env:
+          ARCTIAN_SIGN_KEY_PEM: ${{ secrets.ARCTIAN_SIGN_KEY }}
+        run: |
+          REL_OBJ=$(dirname "$(dirname "$(ls -t build/obj-*/desktop/desktop.bin | head -n 1)")")
+          mkdir -p build/release-out
+          cp -f "build/arctian-${VER}.iso" "build/arctian-${VER}-debug.iso" build/release-out/
+          if [ -n "${ARCTIAN_SIGN_KEY_PEM}" ]; then
+            printf '%s\n' "${ARCTIAN_SIGN_KEY_PEM}" > /tmp/arctian_sign.key
+            chmod 600 /tmp/arctian_sign.key
+            export ARCTIAN_SIGN_KEY=/tmp/arctian_sign.key
+          fi
+          cp -f "${REL_OBJ}/main_kernel/main_kernel.elf" /tmp/KERNEL.ELF
+          ARCTIAN_OBJ="${REL_OBJ}" python3 tools/make_update.py \
+            --version "${VER}" \
+            --notes "Arctian OS ${VER} automated release" \
+            --out build/release-out \
+            --system kernel_plus="${REL_OBJ}/kernel_plus/kernel_plus.bin" \
+            --system desktop="${REL_OBJ}/desktop/desktop.bin" \
+            --image KERNEL.ELF=/tmp/KERNEL.ELF \
+            safak=build/wlf/safak.wlf \
+            murekkep=build/wlf/murekkep.wlf \
+            abakus=build/wlf/abakus.wlf \
+            sahne=build/wlf/sahne.wlf \
+            mercek=build/wlf/mercek.wlf
+          rm -f /tmp/arctian_sign.key /tmp/KERNEL.ELF
+          (cd build/release-out && sha256sum * > SHA256SUMS.txt)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Arctian OS ${{ env.VER }}
+          make_latest: true
+          files: build/release-out/*

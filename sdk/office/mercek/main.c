@@ -167,7 +167,7 @@ static void hbuild(HC *h, const uint8_t *lens, int n)
     for (int len = 1; len < 15; len++) off[len + 1] = off[len] + h->cnt[len];
     for (int len = 1; len <= 15; len++) idx[len] = off[len];
     for (int i = 0; i < n; i++)
-        if (lens[i]) h->sym[idx[lens[i]]++] = (uint16_t)i;
+        if (lens[i] && lens[i] < 16) h->sym[idx[lens[i]]++] = (uint16_t)i;
 }
 static int hdec(HC *h, IB *z)
 {
@@ -230,6 +230,7 @@ static int tinflate(const uint8_t *src, int n, uint8_t *dst, int dcap)
                 hbuild(&hl, ll, 288);
                 hbuild(&hd, dl, 30);
             } else if (type == 2) {
+                for (int i = 0; i < 320; i++) lens[i] = 0;
                 int hlit = (int)ibits(&z, 5) + 257;
                 int hdist = (int)ibits(&z, 5) + 1;
                 int hclen = (int)ibits(&z, 4) + 4;
@@ -723,6 +724,7 @@ static void paint_page(void)
 /* ---- olaylar ---- */
 static void go_page(int p)
 {
+    if (g_kind != 1 && g_kind != 2) return;
     if (p < 1) p = 1;
     if (p > g_npage) p = g_npage;
     if (p == g_page) return;
@@ -934,6 +936,7 @@ static void toolbar(void)
 
 static void leftpanel(void)
 {
+    g_nth = 0;
     wolf_id lp = wolf_panel(g_root, 0, S(82), S(150), g_h - S(82) - S(28));
     bgc(lp, C_PANEL); rad(lp, 0); bgo(lp, 100); brd_c(lp, 8, C_PLINE);
     wolf_scrollable(lp, 1);

@@ -106,9 +106,27 @@ int caps_check(uint32_t cap) {
 int caps_last_error(void) { return s_err; }
 
 int caps_syscall_check(uint32_t cap) {
+    int t = cur_task();
     uint32_t c;
-    if (!proc_owner_caps(&c)) c = CAP_ALL;
-    return ((c & cap) == cap) ? 0 : SANDBOX_EPERM;
+    if (proc_owner_caps(&c)) {
+        if (s_has[t]) c &= s_over[t];
+        if ((c & cap) == cap) return 0;
+        s_err = SANDBOX_EPERM;
+        return SANDBOX_EPERM;
+    }
+    if (s_has[t]) {
+        if ((s_over[t] & cap) == cap) return 0;
+        s_err = SANDBOX_EPERM;
+        return -1;
+    }
+    /* Eksik/bozuk sahip yetkisinde guvenli (kapali) tarafta kal:
+     * guvenilmeyen/kutulu ozne, root olmayan uid veya gecersiz sahip. */
+    if ((caps_subject_active() && !caps_subject_trusted()) ||
+        sched_owner_current() != 0 || caps_uid() != 0) {
+        s_err = SANDBOX_EPERM;
+        return -1;
+    }
+    return 0;
 }
 
 /* ---------------------------------------------------------------- */
@@ -183,6 +201,10 @@ int caps_dispatch_active(void) { return gate_open(); }
 /* Politika kapaliyken eski davranis: CAP_FS denetimi. */
 static int gate(const char *path, int is_write) {
     if (!gate_open()) return 0;
+    if (!path || !path[0]) {
+        if (!s_subj_trusted) { s_err = SANDBOX_EPERM; return SANDBOX_EPERM; }
+        return 0;
+    }
     if (s_policy(path, is_write)) { s_err = SANDBOX_EPERM; return SANDBOX_EPERM; }
     return 0;
 }
@@ -193,8 +215,9 @@ static int gate_denied(void) { s_err = SANDBOX_EPERM; return SANDBOX_EPERM; }
 /* Tutamac -> yol baglantisi: tutamac acildigi yola baglidir.       */
 /* Boylece read/write cagrilari da kapidan gecer.                   */
 /* ---------------------------------------------------------------- */
-#define HP_MAX 64
+#define HP_MAX 256
 static struct { void *h; char path[160]; } s_hp[HP_MAX];
+static int s_hp_next;
 
 static void hp_put(void *h, const char *path) {
     if (!h || !path) return;
@@ -208,6 +231,10 @@ static void hp_put(void *h, const char *path) {
             return;
         }
     }
+    int idx = s_hp_next % HP_MAX;
+    s_hp_next = (idx + 1) % HP_MAX;
+    s_hp[idx].h = h;
+    cp_s(s_hp[idx].path, sizeof(s_hp[idx].path), path);
 }
 
 static const char *hp_get(void *h) {
@@ -254,15 +281,32 @@ static int is_c_users_subpath(const char *p) {
 static int uid_path_ok(const char *path, int want_dir_read) {
     uint32_t u = caps_uid();
     uint32_t g = caps_gid();
-    if (u == 0 || !path || !path[0] || !s_save.stat) return 1;
-    if ((path[0] != 'C' && path[0] != 'c') || path[1] != ':') return 1;
+    if (u == 0 || !s_save.stat) return 1;
+    if (!path || !path[0]) {
+        s_err = SANDBOX_EPERM;
+        return 0;
+    }
+    int is_c = (path[0] == 'C' || path[0] == 'c');
+    int is_d = (path[0] == 'D' || path[0] == 'd');
+    if ((!is_c && !is_d) || path[1] != ':') return 1;
 
-    char sub[176];
+    char sub[260];
     int len = 0;
     for (; path[len] && len < (int)sizeof(sub) - 2; len++) sub[len] = path[len];
     sub[len] = 0;
 
-    /* Walk every ancestor directory prefix ("C:/", "C:/Users/", "C:/Users/alice/", ...)
+    if (len == 2 || sub[2] != '/') {
+        char root[4] = { (char)(is_d ? 'D' : 'C'), ':', '/', 0 };
+        asi_stat_t st;
+        if (s_save.stat(root, &st) == 0 && st.is_dir) {
+            if ((uid_perm_bits(u, g, st.uid, st.gid, st.mode) & 1u) == 0u) {
+                s_err = SANDBOX_EPERM;
+                return 0;
+            }
+        }
+    }
+
+    /* Walk every ancestor directory prefix ("C:/", "D:/", "C:/Users/", ...)
      * and verify search/execute permission (bit 0). */
     for (int i = 2; i < len; i++) {
         if (sub[i] == '/') {

@@ -6,6 +6,7 @@
 #include "lv_port.h"
 #include "asi.h"
 #include <stdint.h>
+#include <string.h>
 
 static asi_t    *A;
 static int       W, H;
@@ -15,10 +16,16 @@ static uint32_t  s_last_seq;   /* son gorulen sol tus basma kenari */
 static int       s_synth;      /* 0=yok, 1/2=sentetik bas/birak */
 /* Kirli dikdortgen (ekran koordinati); baslangicta gecersiz. */
 static int       s_dx1 = 1 << 20, s_dy1 = 1 << 20, s_dx2 = -1, s_dy2 = -1;
+typedef struct {
+    int x1, y1, x2, y2;
+} lv_port_box_t;
+static lv_port_box_t s_dirty[LV_PORT_MAX_DIRTY];
+static int           s_dirty_n = 0;
+static int           s_dirty_overflow = 0;
 static lv_indev_t *s_indev;
 static lv_indev_t *s_keypad;
 
-#define LV_PORT_BUF_ROWS 40
+#define LV_PORT_BUF_ROWS 240
 #define LV_PORT_MAX_W    2560
 static void    *s_buf;
 static uint32_t s_buf_cap;
@@ -32,19 +39,72 @@ static uint32_t tick_cb(void) {
 
 void lv_port_tick_advance(uint32_t ms) { s_tick += ms; }
 
+static void dirty_add_box(int x1, int y1, int x2, int y2) {
+    if (x1 > x2 || y1 > y2) return;
+    if (x1 < s_dx1) s_dx1 = x1;
+    if (y1 < s_dy1) s_dy1 = y1;
+    if (x2 > s_dx2) s_dx2 = x2;
+    if (y2 > s_dy2) s_dy2 = y2;
+    if (s_dirty_overflow) return;
+
+    /* Bitisik yatay/dikey seritleri veya ic ice kutulari birlestir. */
+    for (int i = 0; i < s_dirty_n; i++) {
+        lv_port_box_t *b = &s_dirty[i];
+        if (x1 >= b->x1 && x2 <= b->x2 && y1 >= b->y1 && y2 <= b->y2)
+            return;
+        if (b->x1 >= x1 && b->x2 <= x2 && b->y1 >= y1 && b->y2 <= y2) {
+            b->x1 = x1; b->y1 = y1; b->x2 = x2; b->y2 = y2;
+            return;
+        }
+        if (b->x1 == x1 && b->x2 == x2 &&
+            y1 <= b->y2 + 1 && y2 + 1 >= b->y1) {
+            if (y1 < b->y1) b->y1 = y1;
+            if (y2 > b->y2) b->y2 = y2;
+            return;
+        }
+        if (b->y1 == y1 && b->y2 == y2 &&
+            x1 <= b->x2 + 1 && x2 + 1 >= b->x1) {
+            if (x1 < b->x1) b->x1 = x1;
+            if (x2 > b->x2) b->x2 = x2;
+            return;
+        }
+    }
+
+    if (s_dirty_n < LV_PORT_MAX_DIRTY) {
+        s_dirty[s_dirty_n].x1 = x1;
+        s_dirty[s_dirty_n].y1 = y1;
+        s_dirty[s_dirty_n].x2 = x2;
+        s_dirty[s_dirty_n].y2 = y2;
+        s_dirty_n++;
+    } else {
+        s_dirty_overflow = 1;
+    }
+}
+
 static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px) {
     int w = (int)(area->x2 - area->x1 + 1);
+    int h = (int)(area->y2 - area->y1 + 1);
     const uint32_t *src = (const uint32_t *)px;
-    for (int y = area->y1; y <= area->y2; y++) {
-        uint32_t *dst = FB + (uint32_t)y * (uint32_t)W + (uint32_t)area->x1;
-        for (int x = 0; x < w; x++) dst[x] = src[x];
-        src += w;
+    if (w > 0 && h > 0) {
+        if (area->x1 == 0 && w == W && (((uint32_t)W * 4u) % 16u) == 0u) {
+            memcpy(FB + (size_t)(uint32_t)area->y1 * (size_t)(uint32_t)W,
+                   src, (size_t)w * (size_t)h * 4u);
+        } else {
+            size_t row_bytes = (size_t)w * 4u;
+            /* LV_DRAW_BUF_STRIDE_ALIGN=16: kaynak satir adimi w*4'ten buyuk olabilir
+             * (w%4!=0 ise). Eski "src += w" burada kayma/gurultu uretiyordu. */
+            size_t src_stride_px = (size_t)lv_draw_buf_width_to_stride((uint32_t)w,
+                                        lv_display_get_color_format(disp)) / 4u;
+            uint32_t *dst = FB + (size_t)(uint32_t)area->y1 * (size_t)(uint32_t)W + (size_t)(uint32_t)area->x1;
+            for (int y = 0; y < h; y++) {
+                memcpy(dst, src, row_bytes);
+                dst += W;
+                src += src_stride_px;
+            }
+        }
     }
-    /* Kirli bolge birlesimi (performans): sunum yalnizca bu alani kopyalar. */
-    if (area->x1 < s_dx1) s_dx1 = area->x1;
-    if (area->y1 < s_dy1) s_dy1 = area->y1;
-    if (area->x2 > s_dx2) s_dx2 = area->x2;
-    if (area->y2 > s_dy2) s_dy2 = area->y2;
+    /* Kirli bolgeler (performans): ayrik dikdortgenler veya birlesim. */
+    dirty_add_box(area->x1, area->y1, area->x2, area->y2);
     lv_display_flush_ready(disp);
 }
 
@@ -57,7 +117,36 @@ int lv_port_take_dirty(int *x, int *y, int *w, int *h) {
     if (h) *h = s_dy2 - s_dy1 + 1;
     s_dx1 = s_dy1 = 1 << 20;
     s_dx2 = s_dy2 = -1;
+    s_dirty_n = 0;
+    s_dirty_overflow = 0;
     return 1;
+}
+
+int lv_port_take_dirty_list(lv_port_rect_t *out, int max_rects) {
+    if (s_dx1 > s_dx2 || s_dy1 > s_dy2) return 0;
+    int count = 0;
+    if (out && max_rects > 0) {
+        if (s_dirty_overflow || s_dirty_n > max_rects || s_dirty_n <= 0) {
+            out[0].x = s_dx1;
+            out[0].y = s_dy1;
+            out[0].w = s_dx2 - s_dx1 + 1;
+            out[0].h = s_dy2 - s_dy1 + 1;
+            count = 1;
+        } else {
+            for (int i = 0; i < s_dirty_n; i++) {
+                out[i].x = s_dirty[i].x1;
+                out[i].y = s_dirty[i].y1;
+                out[i].w = s_dirty[i].x2 - s_dirty[i].x1 + 1;
+                out[i].h = s_dirty[i].y2 - s_dirty[i].y1 + 1;
+            }
+            count = s_dirty_n;
+        }
+    }
+    s_dx1 = s_dy1 = 1 << 20;
+    s_dx2 = s_dy2 = -1;
+    s_dirty_n = 0;
+    s_dirty_overflow = 0;
+    return count;
 }
 
 static void read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
@@ -127,6 +216,7 @@ void lv_port_init(asi_t *asi) {
     lv_display_t *disp = lv_display_create(W, H);
     s_buf_cap = (uint32_t)LV_PORT_MAX_W * LV_PORT_BUF_ROWS * 4u;
     s_buf = asi->mem->alloc(s_buf_cap);
+    if (!s_buf) return;
     uint32_t buf_bytes = (uint32_t)W * LV_PORT_BUF_ROWS * 4u;
     if (buf_bytes > s_buf_cap) buf_bytes = s_buf_cap;
     lv_display_set_buffers(disp, s_buf, NULL, buf_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
@@ -161,6 +251,12 @@ void lv_port_set_resolution(int w, int h) {
     W = w;
     H = h;
     if (A && A->gfx && A->gfx->framebuffer) FB = A->gfx->framebuffer();
+
+    /* Eski cozunurlukten kalan sinir disi kirli dikdortgenleri temizle. */
+    s_dx1 = s_dy1 = 1 << 20;
+    s_dx2 = s_dy2 = -1;
+    s_dirty_n = 0;
+    s_dirty_overflow = 0;
 
     lv_display_set_resolution(disp, w, h);
 

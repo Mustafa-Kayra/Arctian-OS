@@ -51,7 +51,7 @@ typedef struct {
     void        *user;
 } wolf_ev_t;
 
-#define WOLF_MAX_EV 128
+#define WOLF_MAX_EV 512
 
 /* ---- Madde 37: oturum (session) duzeni ----
  * Eskiden her sey tek bir kuresel durumdaydi; ikinci bir .wlf penceresi
@@ -63,7 +63,7 @@ typedef struct {
  * ID almayan API cagrilari (root, win_title, fs, timer...) "simdiki
  * oturum"a isler; bu, API'nin dogal kullanimindan (uygulama kendi
  * olay/zamanlayici baglaminda) dogru belirlenir. */
-#define WOLF_MAX_LINE 8
+#define WOLF_MAX_LINE 12
 #define WOLF_LINE_MAXPTS 512
 #define WOLF_MAX_CANVAS 8
 #define WOLF_CANVAS_MAXPX (512 * 512)
@@ -481,7 +481,7 @@ static wolf_id h_input_multi(wolf_id p, int x, int y, int w, int h, const char *
     lv_obj_set_pos(t, x, y);
     lv_obj_set_size(t, w, h);
     lv_textarea_set_one_line(t, false);
-    lv_textarea_set_max_length(t, 3900);
+    lv_textarea_set_max_length(t, 32768);
     if (ph) lv_textarea_set_placeholder_text(t, ph);
     lv_obj_set_style_radius(t, 0, 0);
     lv_obj_set_style_bg_opa(t, LV_OPA_TRANSP, 0);
@@ -560,8 +560,12 @@ static void h_ta_wrap(wolf_id id, const char *before, const char *after) {
     if (cut > L) cut = L;
     if (end > L) end = L;
 
-    static char tmp[4100];
-    int n = 0, cap = (int)sizeof(tmp);
+    int need = L + bl + al + 1;
+    static char fallback_tmp[4100];
+    int heap_alloc = (s_asi && s_asi->mem && s_asi->mem->alloc && s_asi->mem->free);
+    char *tmp = heap_alloc ? (char *)s_asi->mem->alloc((size_t)need) : fallback_tmp;
+    if (!tmp) return;
+    int n = 0, cap = heap_alloc ? need : (int)sizeof(fallback_tmp);
 #define WRAP_PUTC(c) do { if (n < cap - 1) tmp[n++] = (char)(c); } while (0)
     for (int i = 0; i < cut; i++) WRAP_PUTC(txt[i]);
     for (int i = 0; i < bl; i++) WRAP_PUTC(before[i]);
@@ -570,11 +574,12 @@ static void h_ta_wrap(wolf_id id, const char *before, const char *after) {
     for (int i = end; i < L; i++) WRAP_PUTC(txt[i]);
     tmp[n] = 0;
 #undef WRAP_PUTC
-    if (n >= cap - 1) return;   /* sigmadi: metne dokunmayi birak */
+    if (n >= cap - 1) { if (heap_alloc) s_asi->mem->free(tmp); return; }   /* sigmadi: metne dokunmayi birak */
     lv_textarea_set_text(ta, tmp);
     /* imlec: secim sarmalandiysa sonuna, boslukta imler arasina */
     int cbytes = cut + bl + (sel ? (b - a) + al : 0);
     lv_textarea_set_cursor_pos(ta, utf_chars(tmp, cbytes));
+    if (heap_alloc) s_asi->mem->free(tmp);
 }
 
 /* Liste: LVGL'in deprecated lv_list'i yerine kendi dikey akisimiz.
@@ -787,12 +792,22 @@ static void slot_free_tree(lv_obj_t *root, int incl_self) {
         if (!hit) continue;
         s_cur->slot[i].used = 0;
         s_cur->slot[i].obj = 0;
+        wolf_id wid = (wolf_id)(s_cur->idx * WOLF_MAX_WIDGETS + i + 1);
         for (int k = 0; k < s_cur->ev_click_n; k++)
-            if (s_cur->ev_click[k].wid == s_cur->idx * WOLF_MAX_WIDGETS + i + 1)
+            if (s_cur->ev_click[k].wid == wid) {
+                s_cur->ev_click[k].wid = 0;
                 s_cur->ev_click[k].cb = 0;
+            }
         for (int k = 0; k < s_cur->ev_change_n; k++)
-            if (s_cur->ev_change[k].wid == s_cur->idx * WOLF_MAX_WIDGETS + i + 1)
+            if (s_cur->ev_change[k].wid == wid) {
+                s_cur->ev_change[k].wid = 0;
                 s_cur->ev_change[k].cb = 0;
+            }
+        for (int k = 0; k < s_cur->ev_enter_n; k++)
+            if (s_cur->ev_enter[k].wid == wid) {
+                s_cur->ev_enter[k].wid = 0;
+                s_cur->ev_enter[k].cb = 0;
+            }
     }
 }
 
@@ -806,24 +821,33 @@ static void h_clear(wolf_id id) {
 static void h_destroy(wolf_id id) {
     wolf_slot_t *s = slot_of(id);
     if (!s) return;
-    anim_release_obj(s->obj);
-    slot_free_tree(s->obj, 1);
-    lv_obj_delete(s->obj);
+    lv_obj_t *obj = s->obj;
+    anim_release_obj(obj);
+    slot_free_tree(obj, 1);
+    if (obj) lv_obj_delete(obj);
     for (int i = 0; i < s_ev_click_n; i++)
-        if (s_ev_click[i].wid == id) s_ev_click[i].cb = 0;
+        if (s_ev_click[i].wid == id) { s_ev_click[i].wid = 0; s_ev_click[i].cb = 0; }
     for (int i = 0; i < s_ev_change_n; i++)
-        if (s_ev_change[i].wid == id) s_ev_change[i].cb = 0;
+        if (s_ev_change[i].wid == id) { s_ev_change[i].wid = 0; s_ev_change[i].cb = 0; }
+    for (int i = 0; i < s_ev_enter_n; i++)
+        if (s_ev_enter[i].wid == id) { s_ev_enter[i].wid = 0; s_ev_enter[i].cb = 0; }
 }
 
 static void h_on_click(wolf_id id, wolf_event_fn cb, void *user) {
     wolf_slot_t *s = slot_of(id);
     if (!s || !cb) return;
-    int found = -1;
-    for (int i = 0; i < s_ev_click_n; i++)
+    int found = -1, free_i = -1;
+    for (int i = 0; i < s_ev_click_n; i++) {
         if (s_ev_click[i].wid == id) { found = i; break; }
+        if (s_ev_click[i].wid == 0 && free_i < 0) free_i = i;
+    }
     if (found < 0) {
-        if (s_ev_click_n >= WOLF_MAX_EV) return;
-        found = s_ev_click_n++;
+        if (free_i >= 0) {
+            found = free_i;
+        } else {
+            if (s_ev_click_n >= WOLF_MAX_EV) return;
+            found = s_ev_click_n++;
+        }
         s_ev_click[found].wid = id;
         /* LV olayi ilk kayitta ve YALNIZ once baglanir. Not: duz panel
          * sinifi LVGL'de varsayilan olarak CLICKABLE oldugundan bayrak
@@ -839,34 +863,48 @@ static void h_on_click(wolf_id id, wolf_event_fn cb, void *user) {
 
 static void h_on_enter(wolf_id id, wolf_event_fn cb, void *user) {
     if (!slot_of(id) || !cb) return;
+    int free_i = -1;
     for (int i = 0; i < s_ev_enter_n; i++) {
         if (s_ev_enter[i].wid == id) {
             s_ev_enter[i].cb = cb;
             s_ev_enter[i].user = user;
             return;
         }
+        if (s_ev_enter[i].wid == 0 && free_i < 0) free_i = i;
     }
-    if (s_ev_enter_n >= WOLF_MAX_EV) return;
-    s_ev_enter[s_ev_enter_n].wid = id;
-    s_ev_enter[s_ev_enter_n].cb = cb;
-    s_ev_enter[s_ev_enter_n].user = user;
-    s_ev_enter_n++;
+    int idx;
+    if (free_i >= 0) {
+        idx = free_i;
+    } else {
+        if (s_ev_enter_n >= WOLF_MAX_EV) return;
+        idx = s_ev_enter_n++;
+    }
+    s_ev_enter[idx].wid = id;
+    s_ev_enter[idx].cb = cb;
+    s_ev_enter[idx].user = user;
 }
 
 static void h_on_change(wolf_id id, wolf_event_fn cb, void *user) {
     if (!slot_of(id) || !cb) return;
+    int free_i = -1;
     for (int i = 0; i < s_ev_change_n; i++) {
         if (s_ev_change[i].wid == id) {
             s_ev_change[i].cb = cb;
             s_ev_change[i].user = user;
             return;
         }
+        if (s_ev_change[i].wid == 0 && free_i < 0) free_i = i;
     }
-    if (s_ev_change_n >= WOLF_MAX_EV) return;
-    s_ev_change[s_ev_change_n].wid = id;
-    s_ev_change[s_ev_change_n].cb = cb;
-    s_ev_change[s_ev_change_n].user = user;
-    s_ev_change_n++;
+    int idx;
+    if (free_i >= 0) {
+        idx = free_i;
+    } else {
+        if (s_ev_change_n >= WOLF_MAX_EV) return;
+        idx = s_ev_change_n++;
+    }
+    s_ev_change[idx].wid = id;
+    s_ev_change[idx].cb = cb;
+    s_ev_change[idx].user = user;
 }
 
 /* ------------------------------------------------------------------ */
@@ -882,8 +920,14 @@ static void list_row_cb(lv_event_t *e) {
     s_cur = &s_sess[((uint32_t)id - 1u) / WOLF_MAX_WIDGETS];
     int idx = (int)lv_obj_get_index(row);
     s->text[0] = 's'; s->text[1] = 'e'; s->text[2] = 'l'; s->text[3] = ':';
-    s->text[4] = (char)('0' + (idx % 10));
-    s->text[5] = 0;
+    {
+        char tmp[16];
+        int n = 0, o = 4, v = idx;
+        if (v < 0) v = 0;
+        do { tmp[n++] = (char)('0' + (v % 10)); v /= 10; } while (v && n < 15);
+        while (n > 0 && o < WOLF_MAX_TEXT - 1) s->text[o++] = tmp[--n];
+        s->text[o] = 0;
+    }
     for (int i = 0; i < s_ev_click_n; i++)
         if (s_ev_click[i].wid == id && s_ev_click[i].cb)
             s_ev_click[i].cb(id, s_ev_click[i].user);
@@ -935,8 +979,12 @@ static int h_list_selected(wolf_id id) {
     if (!s || s->kind != 5) return -1;
     /* h_list_item_cb secimi s->text icinde tutar: "sel:<indeks>" */
     if (s->text[0] == 's' && s->text[1] == 'e' && s->text[2] == 'l' &&
-        s->text[3] == ':')
-        return (int)(s->text[4] - '0');
+        s->text[3] == ':' && s->text[4] >= '0' && s->text[4] <= '9') {
+        int v = 0;
+        for (int i = 4; s->text[i] >= '0' && s->text[i] <= '9'; i++)
+            v = v * 10 + (s->text[i] - '0');
+        return v;
+    }
     return -1;
 }
 
@@ -1370,7 +1418,6 @@ static void h_style(wolf_id id, int prop, int value, int flags) {
 /* ABI v2: poligon cizgisi (lv_line)                                   */
 /* ------------------------------------------------------------------ */
 
-#define WOLF_MAX_LINE   12
 static wolf_line_t *line_entry(wolf_id id) {
     wolf_slot_t *s = slot_of(id);
     if (!s || s->kind != 11) return 0;
@@ -1474,7 +1521,7 @@ static void cv_del_cb(lv_event_t *e) {
 }
 
 static wolf_id h_canvas(wolf_id p, int x, int y, int w, int h) {
-    if (w < 1 || h < 1 || w * h > WOLF_CANVAS_MAXPX) return 0;
+    if (w <= 0 || h <= 0 || w > WOLF_CANVAS_MAXPX || h > WOLF_CANVAS_MAXPX || (int64_t)w * (int64_t)h > (int64_t)WOLF_CANVAS_MAXPX) return 0;
     if (!s_asi || !s_asi->mem) return 0;
     int k = -1;
     for (int i = 0; i < WOLF_MAX_CANVAS; i++) if (!s_cv[i].used) { k = i; break; }
@@ -1495,8 +1542,7 @@ static wolf_id h_canvas(wolf_id p, int x, int y, int w, int h) {
     lv_obj_add_event_cb(cv, cv_del_cb, LV_EVENT_DELETE,
                         (void *)(intptr_t)(s_cur->idx * WOLF_MAX_CANVAS + k + 1));
     wolf_id cid = slot_new(cv, 13);
-    if (!cid) {          /* slot havuzu dolu: tamponu burada birak */
-        lv_obj_delete(cv);   /* DELETE olayi used=1 iken calisir ve birakir */
+    if (!cid) {          /* slot_new zaten lv_obj_delete(cv) cagirdi */
         if (s_cv[k].used) {
             s_cv[k].used = 0;
             if (s_asi && s_asi->mem) s_asi->mem->free(buf);
@@ -2009,7 +2055,7 @@ static void sess_body_del_cb(lv_event_t *e) {
 static wolf_sess_t *sess_acquire(lv_obj_t *body) {
     wolf_sess_t *s = 0;
     for (int i = 0; i < WOLF_MAX_SESS; i++)
-        if (!s_sess[i].dead) { s = &s_sess[i]; break; }
+        if (s_sess[i].dead || !s_sess[i].body) { s = &s_sess[i]; break; }
     if (!s) {
         /* yer yok: en eski oturumu geri al (penceresiyle birlikte
          * gecersiz sayilir; eskiden her pencereyi sifirlamak gibi) */
@@ -2025,6 +2071,7 @@ static wolf_sess_t *sess_acquire(lv_obj_t *body) {
     s->n = 0;
     s->ev_click_n = 0;
     s->ev_change_n = 0;
+    s->ev_enter_n = 0;
     s->trans_n = 0;
     s->anim_n = 0;
     s->on_resize = 0;

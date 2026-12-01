@@ -219,7 +219,10 @@ static void intel_fill_rect(gpu_drv_t *drv, int x, int y, int w, int h, uint32_t
 
     intel_gpu_priv_t *ig = (intel_gpu_priv_t *)drv->priv;
     if (ig && ig->bcs_ready && (w * h >= 4096)) {
-        if (intel_bcs_color_blt(drv, x, y, w, h, color) == 0)
+        uint32_t bcs_color = drv->rgbx8
+            ? ((color & 0xFF00FF00u) | ((color & 0x00FF0000u) >> 16) | ((color & 0x000000FFu) << 16))
+            : color;
+        if (intel_bcs_color_blt(drv, x, y, w, h, bcs_color) == 0)
             return;
     }
     gpu_lfb_fill_rect(drv, x, y, w, h, color);
@@ -260,13 +263,33 @@ int gpu_intel_probe(const gpu_pci_info_t *info, gpu_drv_t *out,
     const arctian_bootinfo_t *bi = arctian_bootinfo();
     int width = req_w, height = req_h, pitch = req_w * 4, bpp = 32;
     uint64_t fb_phys = vram_phys;
+    bool fb_rgbx8 = false;
     if (arctian_bootinfo_valid(bi)) {
         fb_phys = (uint64_t)bi->fb_phys;
         width   = (int)bi->width;
         height  = (int)bi->height;
         pitch   = bi->pitch ? (int)bi->pitch : (width * 4);
         bpp     = bi->bpp ? (int)bi->bpp : 32;
-        if (bi->fb_size && bi->fb_size > vram_size) vram_size = bi->fb_size;
+        uint64_t bi_sz = (uint64_t)bi->fb_size;
+        if (bi->fb_phys == 0xFFFFFFFFu || arctian_bootinfo_is_uefi(bi)) {
+            const volatile uint32_t *ui32 = (const volatile uint32_t *)(uintptr_t)0x7100u;
+            if (ui32[0] == 0x49464555u && ui32[1] >= 0x60u) {
+                uint64_t uefi_fb = *(const volatile uint64_t *)(uintptr_t)(0x7100u + 0x50u);
+                uint64_t uefi_sz = *(const volatile uint64_t *)(uintptr_t)(0x7100u + 0x58u);
+                if (uefi_fb != 0 && (bi->fb_phys == 0xFFFFFFFFu || arctian_bootinfo_is_uefi(bi)))
+                    fb_phys = uefi_fb;
+                if (uefi_sz != 0 && (bi->fb_size == 0xFFFFFFFFu || arctian_bootinfo_is_uefi(bi)))
+                    bi_sz = uefi_sz;
+            }
+        }
+        if (bi->struct_size >= 0x1Cu) {
+            if (bi->format == ARCTIAN_PIXFMT_RGBX8 || bi->format == ARCTIAN_PIXFMT_RGBA8 ||
+                (bi->format == ARCTIAN_PIXFMT_UNKNOWN &&
+                 bi->red_mask == 0x000000FFu && bi->blue_mask == 0x00FF0000u)) {
+                fb_rgbx8 = true;
+            }
+        }
+        if (bi_sz && bi_sz > vram_size) vram_size = bi_sz;
     }
 
     /* Safe read-only inspection of active display pipe (A/B/C) */
@@ -292,7 +315,19 @@ int gpu_intel_probe(const gpu_pci_info_t *info, gpu_drv_t *out,
                 }
             }
         }
+    }
 
+    if (fb_phys == 0 || fb_phys == 0xFFFFFFFFull) return -2;
+    if (vram_size == 0) vram_size = 32ull * 1024ull * 1024ull;
+
+    uint64_t map_vram = vram_size;
+    if (map_vram > INTEL_VRAM_MAP_CAP) map_vram = INTEL_VRAM_MAP_CAP;
+    if (map_vram < (uint64_t)pitch * (uint64_t)height)
+        map_vram = (uint64_t)pitch * (uint64_t)height;
+
+    if (vmm_map_wc_range(fb_phys, map_vram) != 0) return -3;
+
+    if (s_intel.mmio) {
         /* Probe if BIOS/UEFI left BCS0 ring active & idle (never force-enable
          * uninitialized GT forcewake domains on bare metal to avoid hangs). */
         uint32_t bcs_ctl = intel_rd32(&s_intel, INTEL_BCS_RING_CTL);
@@ -302,7 +337,10 @@ int gpu_intel_probe(const gpu_pci_info_t *info, gpu_drv_t *out,
             uint32_t rstart = intel_rd32(&s_intel, INTEL_BCS_RING_START) & ~0xFFFu;
             uint32_t rlen = (((bcs_ctl >> 12) & 0x1FFu) + 1u) * 4096u;
             if (head == tail && rstart && rlen >= 4096u && rlen <= 65536u &&
-                vram_phys && rstart < vram_size && s_intel.plane_linear) {
+                (rlen & (rlen - 1u)) == 0u &&
+                vram_phys && vram_phys == fb_phys &&
+                (uint64_t)rstart + (uint64_t)rlen <= map_vram &&
+                s_intel.plane_linear) {
                 s_intel.bcs_ring_virt = (uint32_t *)(uintptr_t)(vram_phys + (uint64_t)rstart);
                 s_intel.bcs_ring_size = rlen;
                 s_intel.bcs_tail      = tail;
@@ -310,16 +348,6 @@ int gpu_intel_probe(const gpu_pci_info_t *info, gpu_drv_t *out,
             }
         }
     }
-
-    if (fb_phys == 0) return -2;
-    if (vram_size == 0) vram_size = 32ull * 1024ull * 1024ull;
-
-    uint64_t map_vram = vram_size;
-    if (map_vram > INTEL_VRAM_MAP_CAP) map_vram = INTEL_VRAM_MAP_CAP;
-    if (map_vram < (uint64_t)pitch * (uint64_t)height)
-        map_vram = (uint64_t)pitch * (uint64_t)height;
-
-    if (vmm_map_wc_range(fb_phys, map_vram) != 0) return -3;
 
     out->vendor_id  = info->pci.vendor;
     out->device_id  = info->pci.device;
@@ -338,6 +366,7 @@ int gpu_intel_probe(const gpu_pci_info_t *info, gpu_drv_t *out,
     out->pitch      = pitch;
     out->bpp        = bpp;
     out->wc_active  = vmm_pat_enabled() != 0;
+    out->rgbx8      = fb_rgbx8;
     out->front_page = 0;
     out->page_stride_y = (uint32_t)height;
 

@@ -26,6 +26,17 @@ static void serial_hex(uint64_t v) {
     for (int i = 60; i >= 0; i -= 4) serial_putc(d[(v >> i) & 0xF]);
 }
 
+static int isr_canonical_addr(uint64_t va) {
+    return (va < 0x0000800000000000ull) || (va >= 0xFFFF800000000000ull);
+}
+
+static int isr_addr_mapped(vmm_space_t sp, uint64_t va) {
+    if (!sp || va < 0x1000ull) return 0;
+    if (va + 7ull < va) return 0;
+    if (!isr_canonical_addr(va) || !isr_canonical_addr(va + 7ull)) return 0;
+    return (vmm_translate(sp, va) != 0) && (vmm_translate(sp, va + 7ull) != 0);
+}
+
 // Registered IRQ handler table (IRQ 0-15)
 static irq_handler_t irq_handlers[16] = { NULL };
 
@@ -154,6 +165,8 @@ void isr_handler(registers_t *regs) {
          * bozuk oldugunu ve cagiran zinciri tek seri satirindan okumak
          * icin. rsp, az once cozumlenen tuzak cercevesiyle ayni yiginda. */
         if (int_no != 14 && (regs->cs & 3u) == 0) {
+            serial_puts(" err=");
+            serial_hex(regs->err_code);
             serial_puts(" rdi=");
             serial_hex(regs->rdi);
             serial_puts(" rsp=");
@@ -161,9 +174,16 @@ void isr_handler(registers_t *regs) {
             serial_puts(" rbp=");
             serial_hex(regs->rbp);
             serial_puts("\n[isr]  stk");
+            vmm_space_t cur_sp = vmm_current();
             for (int si = 0; si < 24; si++) {
+                uint64_t off = (uint64_t)si * 8ull;
+                if (regs->rsp + off < regs->rsp ||
+                    !isr_addr_mapped(cur_sp, regs->rsp + off)) {
+                    serial_puts(" <unmapped>");
+                    break;
+                }
                 if (si && (si % 8) == 0) serial_puts("\n[isr]      ");
-                uint64_t w = *(volatile uint64_t *)(regs->rsp + (uint64_t)si * 8);
+                uint64_t w = *(volatile uint64_t *)(regs->rsp + off);
                 serial_puts(" ");
                 serial_hex(w);
             }

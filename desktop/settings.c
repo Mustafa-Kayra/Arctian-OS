@@ -26,11 +26,23 @@ int kv_get_int(const char *k, int def) {
 }
 
 
+static int is_win_geom_key(const char *k) {
+    return k && k[0] == 'w' && k[1] == 'i' && k[2] == 'n' && k[3] == '_';
+}
+
 void kv_set(const char *k, const char *v) {
     int i = kv_find(k);
     if (i < 0) {
-        if (s_kv_n >= SET_KV_MAX) return;
-        i = s_kv_n++;
+        if (s_kv_n < SET_KV_MAX) {
+            i = s_kv_n++;
+        } else {
+            /* Pencere geometrileri dolu olsa bile sistem ayarlarini koru */
+            if (is_win_geom_key(k)) return;
+            for (int j = 0; j < s_kv_n; j++) {
+                if (is_win_geom_key(s_kv[j].k)) { i = j; break; }
+            }
+            if (i < 0) return;
+        }
         bin_copy(s_kv[i].k, (int)sizeof(s_kv[i].k), k);
     }
     bin_copy(s_kv[i].v, (int)sizeof(s_kv[i].v), v);
@@ -67,7 +79,7 @@ void settings_load(void) {
     if (g_asi && g_asi->fs && g_asi->fs->find && g_asi->fs->read) {
         void *h = g_asi->fs->find(0, "settings.cfg");
         if (h) {
-            char buf[1600];
+            static char buf[12288];
             uint32_t r = g_asi->fs->read(h, buf, sizeof(buf) - 1);
             buf[r] = 0;
             uint32_t i = 0;
@@ -96,15 +108,15 @@ void settings_load(void) {
 
 void settings_save(void) {
     if (!g_asi || !g_asi->fs || !g_asi->fs->create) return;
-    char buf[1800];
+    static char buf[12288];
     int n = 0;
     for (int i = 0; i < s_kv_n; i++) {
         const char *p = s_kv[i].k;
-        while (*p && n < 1790) buf[n++] = *p++;
-        if (n < 1790) buf[n++] = '=';
+        while (*p && n < (int)sizeof(buf) - 16) buf[n++] = *p++;
+        if (n < (int)sizeof(buf) - 16) buf[n++] = '=';
         p = s_kv[i].v;
-        while (*p && n < 1790) buf[n++] = *p++;
-        if (n < 1790) buf[n++] = '\n';
+        while (*p && n < (int)sizeof(buf) - 16) buf[n++] = *p++;
+        if (n < (int)sizeof(buf) - 16) buf[n++] = '\n';
     }
     void *h = g_asi->fs->create(0, "settings.cfg", 0);
     if (h) g_asi->fs->write(h, buf, (uint32_t)n);
@@ -216,8 +228,12 @@ void shell_rebuild(void) {
     /* Ekran temizlenmeden once: siradaki yukleme zamanlayicisi silinmis
      * perdeye yazmasin, yarim acilis "acik uygulama" olarak kalmasin. */
     launch_rebuild_reset();
+    dsk_loading_hide();
+    qc_destroy();
+    if (g_taskbar) lv_anim_delete(g_taskbar, NULL);
 
     lv_obj_clean(lv_screen_active());
+    dsk_icon_cache_prune();
 
     g_start_menu = 0; g_taskbar = 0; g_wallpaper = 0;
     tb_reset_objects();   /* gorev cubugu statik isaretcileri (0.6) */
@@ -253,8 +269,56 @@ void shell_apply_resolution(int idx) {
     if (g_asi->gfx->set_mode(g_res_opts[idx].w, g_res_opts[idx].h) != 0) return;
     int aw = g_asi->gfx->width(), ah = g_asi->gfx->height();
     if (aw == ow && ah == oh) return;
+
     lv_port_set_resolution(aw, ah);
-    shell_rebuild();
+    ui_scale_refresh();
+
+    /* Gecici acilir menuleri kapat; acik pencereler korunur. */
+    dsk_loading_hide();
+    tb_menu_close();
+    net_panel_close();
+    bat_panel_close();
+    if (g_cal_overlay) { lv_obj_delete(g_cal_overlay); g_cal_overlay = 0; }
+    menu_close();
+    dialog_close();
+    rubber_hide();
+    qc_destroy();
+
+    if (g_taskbar)    { lv_anim_delete(g_taskbar, NULL); lv_obj_delete(g_taskbar); g_taskbar = 0; }
+    tb_topbar_destroy();
+    if (g_start_menu) { lv_obj_delete(g_start_menu); g_start_menu = 0; }
+    if (g_icon_layer) { lv_obj_delete(g_icon_layer); g_icon_layer = 0; }
+
+    tb_reset_objects();
+    g_dicon_count = 0; g_sel_count = 0;
+    g_tb_clock = 0; g_date_label = 0; g_clock_label = 0; g_power_label = 0;
+    g_tb_logo = 0; g_tb_search = 0; g_tb_sep1 = 0; g_tb_sep2 = 0; g_tb_sep3 = 0;
+    g_tb_ai = 0;
+    g_tb_apps_cont = 0; g_tb_status = 0; g_tb_menu = 0;
+    for (int i = 0; i < TB_MAX_ICONS; i++) g_tb[i].btn = 0;
+    g_tb_n = 0;
+    g_modal = 0;
+
+    lv_obj_t *scr = lv_screen_active();
+    build_wallpaper();
+    build_desktop_icons();
+    if (g_icon_layer) {
+        int wi = 0;
+        if (g_wallpaper && lv_obj_get_parent(g_wallpaper) == scr)
+            wi = lv_obj_get_index(g_wallpaper);
+        lv_obj_move_to_index(g_icon_layer, wi + 1);
+    }
+
+    build_start_menu(scr);
+    build_taskbar(scr);
+    if (g_taskbar && kv_get_int("safe_mode", 0))
+        lv_obj_set_style_blur_backdrop(g_taskbar, false, 0);
+
+    win_relayout_for_resolution(aw, ah);
+    dsk_icon_cache_prune();
+    update_app_indicators();
+    qc_reinit();
+    build_cursor();
 }
 
 

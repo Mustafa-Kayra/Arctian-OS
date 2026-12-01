@@ -16,7 +16,8 @@
 #define TERM_TAB_BG  0x2B2B2B
 #define TERM_FG      0xCCCCCC
 #define TERM_PROMPT  0xE6E6E6
-#define TERM_STORE_URL "http://45.143.99.75:8090"
+#define TERM_STORE_URL \
+    "https://github.com/withermen/Arctian-OS/releases/download/apps-v1/catalog.txt"
 
 static char  g_log[TERM_LOG_MAX];
 static int   g_log_len;
@@ -688,9 +689,11 @@ static void cmd_cat(const char *name) {
 static void cmd_rm(const char *name) {
     if (!name[0]) { term_puts("Kullanim: rm <dosya>\n"); return; }
     if (!g_asi || !g_asi->fs || !g_asi->fs->remove) { term_puts("Desteklenmiyor\n"); return; }
-    if (g_asi->fs->find && !g_asi->fs->find(0, name)) { term_puts("Bulunamadi: "); term_puts(name); term_putc('\n'); return; }
-    g_asi->fs->remove(name);
-    term_puts("Silindi: "); term_puts(name); term_putc('\n');
+    char p[192];
+    path_resolve(p, sizeof(p), name);
+    if (g_asi->fs->find && !g_asi->fs->find(0, p)) { term_puts("Bulunamadi: "); term_puts(p); term_putc('\n'); return; }
+    g_asi->fs->remove(p);
+    term_puts("Silindi: "); term_puts(p); term_putc('\n');
 }
 
 /* mv <kaynak> <hedef> — AFS'de yerel rename yok; kopyala + sil ile yapilir.
@@ -1330,7 +1333,6 @@ static int feed_find(const char *body, uint32_t len, const char *id, char *out, 
             have = 1; curid[0] = 0; curpkg[0] = 0;
             continue;
         }
-        if (!have) continue;
         uint32_t eq = ls;
         while (eq < le && body[eq] != '=') eq++;
         if (eq >= le) continue;
@@ -1338,6 +1340,16 @@ static int feed_find(const char *body, uint32_t len, const char *id, char *out, 
         int kl = (int)(eq - ls);
         const char *v = body + eq + 1;
         int vl = (int)(le - eq - 1);
+        if (!have) {
+            if (body[ls] == '#') continue;
+            char kid[64];
+            pct_dec(kid, sizeof(kid), k, kl);
+            if (eq_ci(kid, id)) {
+                pct_dec(out, cap, v, vl);
+                return 0;
+            }
+            continue;
+        }
         if (key_is(k, kl, "id")) pct_dec(curid, sizeof(curid), v, vl);
         else if (key_is(k, kl, "package")) pct_dec(curpkg, sizeof(curpkg), v, vl);
     }
@@ -1351,20 +1363,17 @@ static int feed_find(const char *body, uint32_t len, const char *id, char *out, 
 }
 
 static void cmd_pkg_install(const char *id) {
-    if (!g_asi || !g_asi->net || !g_asi->net->http_get) { term_puts("Ag servisi yok\n"); return; }
+    if (!g_asi || !g_asi->net || (!g_asi->net->http_get && !g_asi->net->https_get)) {
+        term_puts("Ag servisi yok\n"); return;
+    }
     if (!arctian_store || !arctian_store->install) { term_puts("Magaza yok\n"); return; }
 
-    char url[160];
-    int u = 0;
-    const char *base = TERM_STORE_URL;
-    while (*base && u < 150) url[u++] = *base++;
-    const char *fp = "/v1/feed";
-    while (*fp && u < 159) url[u++] = *fp++;
-    url[u] = 0;
-
+    const char *url = TERM_STORE_URL;
     term_puts("Paket dizini aliniyor...\n"); term_flush();
     uint32_t flen = 0;
-    const char *feed = g_asi->net->http_get(url, &flen);
+    const char *feed = starts_with(url, "https://")
+        ? (g_asi->net->https_get ? g_asi->net->https_get(url, &flen) : 0)
+        : (g_asi->net->http_get  ? g_asi->net->http_get(url, &flen)  : 0);
     if (!feed || !flen) { term_puts("Sunucuya ulasilamadi\n"); return; }
 
     char pkg[512];
@@ -1374,17 +1383,24 @@ static void cmd_pkg_install(const char *id) {
 
     char purl[640];
     int pu = 0;
-    if (starts_with(pkg, "http")) {
+    if (starts_with(pkg, "http://") || starts_with(pkg, "https://")) {
         int k = 0; while (pkg[k] && pu < 639) purl[pu++] = pkg[k++];
     } else {
-        base = TERM_STORE_URL; while (*base && pu < 600) purl[pu++] = *base++;
+        const char *base = TERM_STORE_URL;
+        int last_slash = -1;
+        for (int i = 0; base[i]; i++) if (base[i] == '/') last_slash = i;
+        int lim = (last_slash > 8) ? last_slash : slen(base);
+        for (int i = 0; i < lim && pu < 600; i++) purl[pu++] = base[i];
+        if (pkg[0] != '/' && pu < 639) purl[pu++] = '/';
         int k = 0; while (pkg[k] && pu < 639) purl[pu++] = pkg[k++];
     }
     purl[pu] = 0;
 
     term_puts("Indiriliyor: "); term_puts(purl); term_putc('\n'); term_flush();
     uint32_t blen = 0;
-    const char *body = g_asi->net->http_get(purl, &blen);
+    const char *body = starts_with(purl, "https://")
+        ? (g_asi->net->https_get ? g_asi->net->https_get(purl, &blen) : 0)
+        : (g_asi->net->http_get  ? g_asi->net->http_get(purl, &blen)  : 0);
     if (!body || !blen) { term_puts("Indirme basarisiz\n"); return; }
 
     char err[96]; err[0] = 0;
@@ -1544,7 +1560,8 @@ static int path_is_abs(const char *n) {
 static void path_normalize(char *s) {
     char out[192];
     int o = 0;
-    out[o++] = 'C';
+    char drv = (s[0] && s[1] == ':') ? s[0] : 'C';
+    out[o++] = drv;
     out[o++] = ':';
     int i = 0;
     if (s[0] && s[1] == ':') {
@@ -3001,9 +3018,20 @@ static void sh_run(asi_t *asi, const char *raw) {
     static char parts[8][512];
     int np = 1, p = 0;
     parts[0][0] = 0;
+    int in_sq = 0, in_dq = 0;
     for (int i = 0; line[i]; i++) {
-        if (line[i] == '|' && np < 8) { parts[np - 1][p] = 0; np++; p = 0; continue; }
-        if (p < 511) parts[np - 1][p++] = line[i];
+        char c = line[i];
+        if (c == '\\' && !in_sq && line[i + 1]) {
+            if (p < 510) { parts[np - 1][p++] = c; parts[np - 1][p++] = line[i + 1]; }
+            i++;
+            continue;
+        }
+        if (c == '\'' && !in_dq) in_sq = !in_sq;
+        else if (c == '"' && !in_sq) in_dq = !in_dq;
+        if (c == '|' && !in_sq && !in_dq && np < 8) {
+            parts[np - 1][p] = 0; np++; p = 0; continue;
+        }
+        if (p < 511) parts[np - 1][p++] = c;
     }
     parts[np - 1][p] = 0;
 
@@ -3732,7 +3760,7 @@ static void term_complete(lv_obj_t *ta) {
 
     /* ilk kelime mi? */
     int space = -1;
-    for (int i = 0; i < len; i++) if (txt[i] == ' ') { space = i; break; }
+    for (int i = 0; i < len; i++) if (txt[i] == ' ') space = i;
 
     if (space < 0) {
         const char *only = 0;
@@ -3753,12 +3781,12 @@ static void term_complete(lv_obj_t *ta) {
         return;
     }
 
-    /* dosya adi tamamlama (ilk komuttan sonraki kelime) */
+    /* dosya adi tamamlama (son bosluktan sonraki kelime) */
     const char *pre = txt + space + 1;
     if (!pre[0]) return;
     char cand[128];
+    cand[0] = 0;
     int found = 0;
-    const char *one = 0;
     if (g_asi && g_asi->fs && g_asi->fs->count_dir && g_asi->fs->list_dir) {
         int dn = g_asi->fs->count_dir(g_cwd);
         for (int i = 0; i < dn; i++) {
@@ -3766,7 +3794,7 @@ static void term_complete(lv_obj_t *ta) {
             if (g_asi->fs->list_dir(g_cwd, i, nm, sizeof(nm), &isd) != 0) continue;
             if (!str_prefix(nm, pre)) continue;
             found++;
-            one = nm;
+            if (found == 1) cstr_copy(cand, sizeof(cand), nm);
         }
     }
     if (found == 1) {
@@ -3774,14 +3802,23 @@ static void term_complete(lv_obj_t *ta) {
         cstr_copy(full, sizeof(full), txt);
         int k = space + 1;
         full[k] = 0;
-        cstr_copy(full + k, sizeof(full) - k, one);
+        cstr_copy(full + k, sizeof(full) - k, cand);
         lv_textarea_set_text(ta, full);
         lv_textarea_set_cursor_pos(ta, LV_TEXTAREA_CURSOR_LAST);
-    } else if (found > 1) {
+    } else if (found > 1 && g_asi && g_asi->fs && g_asi->fs->count_dir && g_asi->fs->list_dir) {
         term_puts("\n");
+        int dn = g_asi->fs->count_dir(g_cwd);
+        for (int i = 0; i < dn; i++) {
+            char nm[128]; int isd = 0;
+            if (g_asi->fs->list_dir(g_cwd, i, nm, sizeof(nm), &isd) != 0) continue;
+            if (!str_prefix(nm, pre)) continue;
+            term_puts(nm);
+            if (isd) term_putc('/');
+            term_puts("  ");
+        }
+        term_putc('\n');
         term_flush();
     }
-    (void)cand;
 }
 
 static void term_del_cb(lv_event_t *e) {

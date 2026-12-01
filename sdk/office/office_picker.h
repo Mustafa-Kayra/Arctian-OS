@@ -369,7 +369,9 @@ static void op_confirm_cb(wolf_id w, void *u)
     if (has_colon) {
         op_scpy(full, sizeof(full), nm);
     } else if (nm[0] == '/') {
-        op_scpy(full, sizeof(full), "C:");
+        full[0] = (g_op_dir[0] && g_op_dir[1] == ':') ? g_op_dir[0] : 'C';
+        full[1] = ':';
+        full[2] = 0;
         op_scat(full, sizeof(full), nm);
     } else {
         op_join_path(g_op_dir, nm, full, sizeof(full));
@@ -402,10 +404,10 @@ static void op_up_cb(wolf_id w, void *u)
 {
     (void)w; (void)u;
     op_norm_dir(g_op_dir);
-    if (op_streq_ci(g_op_dir, "C:/")) return;
+    if (op_streq_ci(g_op_dir, "C:/") || op_streq_ci(g_op_dir, "D:/")) return;
     int n = op_slen(g_op_dir);
     while (n > 3 && g_op_dir[n - 1] != '/') n--;
-    if (n <= 3) op_scpy(g_op_dir, sizeof(g_op_dir), "C:/");
+    if (n <= 3) g_op_dir[3] = 0;
     else g_op_dir[n - 1] = 0;
     g_op_page = 0;
     op_scan_dir();
@@ -500,9 +502,9 @@ static void op_build_modal(void)
     op_lab(xbtn, 0, (op_S(28) - op_F(13) - 6) / 2, 32, "×", 13, 0xE8EAEE, 1);
 
     /* Hızlı klasör çipleri */
-    static const char *C_DIR[4] = { "C:/belgeler", "C:/masaustu", "C:/indirilenler", "C:/" };
-    static const char *C_LBL[4] = { "Belgeler", "Masaüstü", "İndirilenler", "C:/" };
-    static const int C_W[4]     = { 84, 88, 96, 48 };
+    static const char *C_DIR[5] = { "C:/belgeler", "C:/masaustu", "C:/indirilenler", "C:/", "D:/" };
+    static const char *C_LBL[5] = { "Belgeler", "Masaüstü", "İndirilenler", "C:/", "D:/ (USB)" };
+    static const int C_W[5]     = { 78, 82, 90, 42, 74 };
 
     wolf_id upb = wolf_panel(box, op_S(20), op_S(64), op_S(64), op_S(26));
     op_style_box(upb, 0x0F1115, 100, op_S(6), 0x333A47);
@@ -511,7 +513,7 @@ static void op_build_modal(void)
     op_lab(upb, 0, (op_S(26) - op_F(11) - 6) / 2, 64, "↑ Üst", 11, 0xC9CED8, 1);
 
     int cx = 92;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         wolf_id cb = wolf_panel(box, op_S(cx), op_S(64), op_S(C_W[i]), op_S(26));
         op_style_box(cb, 0x0F1115, 100, op_S(6), 0x333A47);
         wolf_set_click(cb, 1); op_hov(cb, 0x262B35);

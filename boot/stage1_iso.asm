@@ -77,18 +77,27 @@ start:
 .done:
     ; HDD yolunda stage1 diski 0x10000..0x90000'e okuyup ustunu sifirlar.
     ; ISO yolunda BIOS bu bolgeyi doldurmaz; bazi BIOS'lar (VirtualBox)
-    ; kalinti birakir. Ayni durumu saglamak icin payload ustunu sifirla.
-    mov bx, 0x3000
+    ; kalinti birakir. Payload sonrasindan 0x90000'e kadar 4KB dilimlerle sifirla.
+    xor ax, ax
+    mov ds, ax
+    mov eax, [payload_bytes]
+    add eax, 0x0FFF
+    shr eax, 4
+    and ax, 0xFF00
+    add ax, 0x1000
+    mov bx, ax
 .clear_seg:
+    cmp bx, 0x9000
+    jae .clear_done
     mov es, bx
     xor di, di
-    mov cx, 0x8000
+    mov cx, 0x0800
     xor ax, ax
     cld
     rep stosw
-    add bx, 0x1000
-    cmp bx, 0x9000
-    jb .clear_seg
+    add bx, 0x0100
+    jmp .clear_seg
+.clear_done:
 
     mov ax, 0x1000
     mov ds, ax

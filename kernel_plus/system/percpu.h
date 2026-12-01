@@ -26,8 +26,10 @@ typedef struct {
 
 _Static_assert(__builtin_offsetof(percpu_t, syscall_kstack) == 0, "syscall_kstack=0");
 _Static_assert(__builtin_offsetof(percpu_t, syscall_usp) == 8, "syscall_usp=8");
+_Static_assert(__builtin_offsetof(percpu_t, index) == 20, "index=20");
 
 void      percpu_init(void);                    /* BSP'yi kaydeder */
+void      percpu_bind_gs(uint32_t index);       /* GS_BASE/KERNEL_GS_BASE bagla */
 percpu_t *percpu_by_apic(uint32_t apic_id);
 percpu_t *percpu_by_index(uint32_t index);
 percpu_t *percpu_self(void);                    /* bilinmiyorsa NULL */

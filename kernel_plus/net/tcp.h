@@ -25,12 +25,17 @@
 
 #define TCP_MAX_CONNECTIONS   64
 #define TCP_RETRANSMIT_TIMEOUT 1000
-#define TCP_WINDOW_SIZE       8192
+#define TCP_RTO_MIN           200u
+#define TCP_RTO_MAX           30000u
+#define TCP_WINDOW_SIZE       131072u  /* 128 KB dinamik dairesel TX halkasi (2^n) */
+#define TCP_TXBUF_SIZE        TCP_WINDOW_SIZE
+#define TCP_TXBUF_MASK        (TCP_TXBUF_SIZE - 1u)
 #define TCP_MSS               1460
 #define TCP_RXBUF_SIZE        (128u * 1024u)  /* F3: kmalloc dairesel halka (2^n) */
 #define TCP_RXBUF_MASK        (TCP_RXBUF_SIZE - 1u)
 #define TCP_WSCALE_SHIFT      3   /* F3: pencere olcegi (x8) */
 #define TCP_OOO_SLOTS         8   /* F2: dinamik OOO yeniden siralama yuvalari */
+#define TCP_LISTEN_BACKLOG    8   /* coklu bekleyen baglanti kuyrugu */
 
 typedef struct {
     uint16_t src_port;
@@ -59,13 +64,14 @@ typedef struct {
     uint8_t  retransmit_count;
     uint32_t retransmit_timer;
     uint32_t last_activity;
-    uint8_t  send_buffer[TCP_WINDOW_SIZE];
-    uint16_t send_buf_len;
+    uint8_t *send_buffer;      /* kmalloc(TCP_TXBUF_SIZE), alloc_conn'da */
+    uint32_t send_buf_head;    /* dairesel TX halkasi basi */
+    uint32_t send_buf_len;
     uint8_t *recv_buffer;      /* F3: kmalloc(TCP_RXBUF_SIZE), alloc_conn'da */
-    uint32_t recv_buf_head;   /* mutlak offset; bosalinca 0'a doner */
+    uint32_t recv_buf_head;    /* mutlak offset; bosalinca 0'a doner */
     uint32_t recv_buf_tail;
     bool     is_client;
-    int8_t   child_id;        /* dinleyici: bekleyen baglanti (-1 = yok) */
+    int8_t   child_ids[TCP_LISTEN_BACKLOG]; /* dinleyici: bekleyen baglantilar (-1 = yok) */
     uint32_t peer_window;     /* karsi tarafin son bildirdigi pencere (bayt, olcekli) */
     uint32_t last_adv_win;    /* F3: bizim son bildirdigimiz alim penceresi (bayt) */
     uint8_t  wscale_shift;    /* F3: bizim SYN'de bildirdigimiz olcek */
@@ -83,19 +89,35 @@ typedef struct {
     uint32_t recover_seq;     /* RFC 6582 'recover' sira numarasi */
     uint32_t fin_seq;         /* FIN'in beklendigi sira numarasi */
     void    *ooo;             /* dinamik OOO tamponu (yalniz gerekince kmalloc) */
+    /* RFC 6298 Jacobson SRTT/RTTVAR + soket secenekleri */
+    uint32_t srtt8;           /* 8 * SRTT (ms) */
+    uint32_t rttvar4;         /* 4 * RTTVAR (ms) */
+    uint32_t rto_ms;          /* mevcut RTO (ms) */
+    uint8_t  rtt_valid;       /* 1 = ilk RTT ornegi alindi */
+    uint8_t  rtt_measuring;   /* 1 = aktif Karn RTT olcumu var */
+    uint32_t rtt_seq;         /* olcum yapilan verinin bitis sira numarasi */
+    uint32_t rtt_ts;          /* olcum baslangic zaman damgasi (ms) */
+    uint8_t  nodelay;         /* TCP_NODELAY */
+    uint8_t  keepalive;       /* SO_KEEPALIVE */
+    uint8_t  keepalive_probes;/* gonderilen bos keepalive yoklama sayisi */
+    uint32_t keepalive_ts;    /* son keepalive yoklama zamani (ms) */
 } tcp_connection_t;
 
 void tcp_init(void);
 void tcp_10_selftest(void);
 int  tcp_connect(const uint8_t dst_ip[4], uint16_t dst_port);
+int  tcp_connect_async(const uint8_t dst_ip[4], uint16_t dst_port);
 int  tcp_listen(uint16_t port);
 int  tcp_accept(int listen_id);
+bool tcp_has_pending_accept(int listen_id);
 bool tcp_send(int conn_id, const uint8_t *data, uint16_t length);
 int  tcp_receive(int conn_id, uint8_t *buf, uint16_t buf_size);
 bool tcp_close(int conn_id);
 void tcp_abort(int conn_id);   /* el sikismasiz/zamanasimli slotu serit */
 int  tcp_state(int conn_id);
 uint32_t tcp_rx_avail(int conn_id);
+void tcp_set_nodelay(int conn_id, bool enable);
+void tcp_set_keepalive(int conn_id, bool enable);
 void tcp_poll(void);
 void tcp_flush_acks(void);
 bool tcp_receive_packet(const uint8_t *src_ip, const uint8_t *packet, uint16_t length);

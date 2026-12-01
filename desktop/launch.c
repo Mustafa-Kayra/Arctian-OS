@@ -96,6 +96,7 @@ void recover_disarm(void) {
  * kalan baglamla bir uygulamayi "acik" birakirdi; buradan iptal ediliyor
  * (temizlik, cokme yolundaki handle_app_crash ile ayni). */
 void launch_rebuild_reset(void) {
+    dsk_loading_hide();
     if (!g_launch_timer) return;     /* beklemede acilis yok */
     lv_timer_delete(g_launch_timer);
     g_launch_timer = 0;
@@ -111,7 +112,7 @@ void launch_rebuild_reset(void) {
 void loading_done_cb(lv_timer_t *timer) {
     app_ctx_t *c = (app_ctx_t *)lv_timer_get_user_data(timer);
     create_window(c->title, 520, 340);
-    lv_obj_delete(c->overlay);
+    if (c->overlay) lv_obj_delete(c->overlay);
     lv_free(c);
     lv_timer_delete(timer);
     recover_disarm();
@@ -159,7 +160,7 @@ void open_app(const char *title) {
     recover_prepare(title);
     g_launch_overlay = ov;
     g_launch_ctx = c;
-    g_launch_timer = lv_timer_create(loading_done_cb, 2000, c);
+    g_launch_timer = lv_timer_create(loading_done_cb, 16, c);
 }
 
 
@@ -225,7 +226,14 @@ void run_app_done(lv_timer_t *t) {
     }
 
     const arctian_app_t *a = app_get(c->idx);
-    if (!a) { lv_obj_delete(c->overlay); lv_free(c); lv_timer_delete(t); return; }
+    if (!a) {
+        if (c->overlay) lv_obj_delete(c->overlay);
+        dsk_loading_hide();
+        lv_free(c);
+        lv_timer_delete(t);
+        recover_disarm();
+        return;
+    }
     int ww = a->win_w > 240 ? a->win_w : 560;
     int wh = a->win_h > 180 ? a->win_h : 380;
     g_pending_caps = dyn_perms_for(c->idx);
@@ -323,7 +331,8 @@ void run_app_done(lv_timer_t *t) {
     if (kp0 && lv_indev_get_group(kp0) != g_before)
         win_set_focus_group(win, lv_indev_get_group(kp0));
     if (g_asi && g_asi->system && g_asi->system->recover_end) g_asi->system->recover_end();
-    lv_obj_delete(c->overlay);
+    if (c->overlay) lv_obj_delete(c->overlay);
+    dsk_loading_hide();
     lv_free(c);
     lv_timer_delete(t);
     g_launch_win = 0;
@@ -394,16 +403,23 @@ void open_registry_app(int idx) {
             lv_obj_move_foreground(r->win);
             return;
         }
-        /* WPE WebKit tarayicisi diskte mevcutsa dogrudan onu baslat;
-         * yoksa asagidaki yerlesik tarayiciya guvenle dus. */
+        /* WPE WebKit tarayicisi (C:/webkit.elf) diskte mevcutsa dogrudan onu
+         * baslat; yoksa temiz bir uyari penceresi goster. */
         if (title_eq(a0->name, "browser")) {
+            static const char *const kBrPrefix = "Arctian Browser";
             for (int j = 0; j < MAX_WINS; j++) {
                 winrec_t *r = g_recs[j];
-                if (!r || !r->win || !title_eq(r->title, "Arctian Browser (WebKit 2.44)"))
-                    continue;
+                if (!r || !r->win) continue;
+                int match = 1;
+                for (int k = 0; kBrPrefix[k]; k++) {
+                    if (r->title[k] != kBrPrefix[k]) { match = 0; break; }
+                }
+                if (!match) continue;
+                if (r->ws != g_ws) workspace_switch(r->ws - g_ws);
                 if (lv_obj_has_flag(r->win, LV_OBJ_FLAG_HIDDEN))
                     lv_obj_remove_flag(r->win, LV_OBJ_FLAG_HIDDEN);
                 lv_obj_move_foreground(r->win);
+                tb_adaptive_sync();
                 return;
             }
             if (g_asi && g_asi->fs && g_asi->posix && g_asi->posix->spawn_elf_path) {
@@ -416,52 +432,40 @@ void open_registry_app(int idx) {
                     have_wk = 1;
                 }
                 if (have_wk) {
+                    dsk_loading_show("Tarayıcı başlatılıyor...");
                     char *wk_argv[2] = { "/webkit.elf", 0 };
                     if (g_asi->posix->spawn_elf_path("/webkit.elf", wk_argv, 1) >= 0)
                         return;
+                    dsk_loading_hide();
                 }
             }
-        }
-    }
-    if (idx >= arctian_app_count) {
-        char err[96];
-        if (arctian_dyn_preload(idx - arctian_app_count, err, sizeof(err)) != 0) {
-            show_error_window("Uygulama acilamadi", err);
+            show_error_window("Tarayıcı", "Arctian Web Tarayıcısı (C:/webkit.elf) bulunamadı.");
             return;
         }
     }
-    lv_obj_t *ov = lv_obj_create(lv_screen_active());
-    base_obj(ov, ADL_BG, 0, ADL_BG);
-    lv_obj_set_size(ov, LV_PCT(100), LV_PCT(100));
-    lv_obj_align(ov, LV_ALIGN_CENTER, 0, 0);
-    lv_obj_set_style_bg_opa(ov, LV_OPA_80, 0);
-
-    lv_obj_t *arc = lv_arc_create(ov);
-    lv_obj_set_size(arc, 84, 84);
-    lv_obj_align(arc, LV_ALIGN_CENTER, 0, -18);
-    lv_arc_set_range(arc, 0, 100);
-    lv_obj_remove_flag(arc, LV_OBJ_FLAG_CLICKABLE);
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, arc);
-    lv_anim_set_values(&a, 0, 100);
-    lv_anim_set_duration(&a, 900);
-    lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
-    lv_anim_set_exec_cb(&a, (lv_anim_exec_xcb_t)lv_arc_set_value);
-    lv_anim_start(&a);
-
-    lv_obj_t *txt = label(ov, "Yukleniyor...", ADL_TEXT_DIM);
-    lv_obj_align(txt, LV_ALIGN_CENTER, 0, 42);
-
+    if (idx >= arctian_app_count) {
+        dsk_loading_show("Uygulama açılıyor...");
+        char err[96];
+        if (arctian_dyn_preload(idx - arctian_app_count, err, sizeof(err)) != 0) {
+            dsk_loading_hide();
+            show_error_window("Uygulama acilamadi", err);
+            return;
+        }
+    } else {
+        dsk_loading_show("Uygulama açılıyor...");
+    }
+    /* 1.2 performans: tam ekran yari-seffaf yukleme perdesi ve 2x tam ekran
+     * cizim maliyeti kaldirildi; uygulamalar tek karede aninda acilir. */
     runctx_t *c = (runctx_t *)lv_malloc(sizeof(runctx_t));
+    if (!c) { dsk_loading_hide(); return; }
     c->idx = idx;
-    c->overlay = ov;
+    c->overlay = 0;
     const arctian_app_t *la = app_get(idx);
     recover_prepare(la ? la->title : "Uygulama");
     if (idx >= arctian_app_count) g_crash_dyn = idx - arctian_app_count;
-    g_launch_overlay = ov;
+    g_launch_overlay = 0;
     g_launch_ctx = c;
-    g_launch_timer = lv_timer_create(run_app_done, 2000, c);
+    g_launch_timer = lv_timer_create(run_app_done, 1, c);
 }
 
 
@@ -578,6 +582,7 @@ void show_crash_dialog(const char *title, const char *reason) {
 
 
 void handle_app_crash(int code) {
+    dsk_loading_hide();
     if (g_launch_timer) { lv_timer_delete(g_launch_timer); g_launch_timer = 0; }
     if (g_launch_overlay) { lv_obj_delete(g_launch_overlay); g_launch_overlay = 0; }
     if (g_launch_win) { destroy_win_obj(g_launch_win); g_launch_win = 0; }

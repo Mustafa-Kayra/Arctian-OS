@@ -23,6 +23,7 @@ typedef enum {
 
 #define AMOD_FLAG_REQUIRED  0x00000001u /* yoksa sistem acilmaz */
 #define AMOD_FLAG_RELOC     0x00000002u /* gelecekte relocation destegi */
+#define AMOD_FLAG_LZ4       (1u << 8)   /* govde LZ4 ham blok ile sikistirilmis */
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;                 /* AMOD_MAGIC */

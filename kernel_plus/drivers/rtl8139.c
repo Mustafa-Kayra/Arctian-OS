@@ -22,6 +22,7 @@
 #define CR_RST               (1 << 4)
 #define CR_RE                (1 << 3)
 #define CR_TE                (1 << 2)
+#define CR_BUFE              (1 << 0)
 
 #define RTL8139_IMR          0x3C
 #define RTL8139_ISR          0x3E
@@ -34,7 +35,6 @@
 #define RCR_AM               (1 << 2)
 #define RCR_AB               (1 << 3)
 #define RCR_WRAP             (1 << 7)
-#define RCR_BUFE             (0x0000)
 
 #define RTL8139_TCR          0x40
 #define TCR_IFG_MASK         0x03
@@ -66,25 +66,48 @@ typedef struct {
 static rtl8139_dev_t rtl;
 
 __attribute__((aligned(4)))
-static uint8_t rx_buf_mem[RX_BUF_SIZE + 16];
+static uint8_t rx_buf_mem[RX_BUF_SIZE + 16 + 1536];
 
 __attribute__((aligned(4)))
 static uint8_t tx_buf_mem[4][TX_BUF_SIZE];
+
+static void rtl8139_advance_rx(uint16_t pkt_len) {
+    uint16_t new_offset = (rtl.rx_offset + pkt_len + 4 + 3) & ~3;
+    if (new_offset >= RX_BUF_SIZE) new_offset -= RX_BUF_SIZE;
+    rtl.rx_offset = new_offset;
+    outw(rtl.io_base + RTL8139_CAPR, (uint16_t)(rtl.rx_offset - 16));
+}
+
+static void rtl8139_reset_rx(void) {
+    outb(rtl.io_base + RTL8139_COMMAND, CR_TE);
+    memset(rx_buf_mem, 0, sizeof(rx_buf_mem));
+    rtl.rx_offset = 0;
+    outl(rtl.io_base + RTL8139_RBSTART, (uint32_t)(uintptr_t)rx_buf_mem);
+    outw(rtl.io_base + RTL8139_CAPR, 0xFFF0);
+    outb(rtl.io_base + RTL8139_COMMAND, CR_RE | CR_TE);
+}
 
 static void rtl8139_irq_handler(void) {
     uint16_t isr = inw(rtl.io_base + RTL8139_ISR);
     outw(rtl.io_base + RTL8139_ISR, isr);
 
     if (isr & INT_ROK) {
-        while (1) {
+        while ((inb(rtl.io_base + RTL8139_COMMAND) & CR_BUFE) == 0) {
             uint8_t *rx = &rx_buf_mem[rtl.rx_offset];
             uint16_t status = *((volatile uint16_t *)(rx));
             uint16_t length = *((volatile uint16_t *)(rx + 2));
 
-            if (status & 0x0001) break;
+            if (!(status & 0x0001) || length < 4 || length > 1536) {
+                if (length >= 4 && length <= 1536) {
+                    rtl8139_advance_rx(length);
+                    continue;
+                }
+                rtl8139_reset_rx();
+                break;
+            }
 
             if (!(status & (1 << 13)) && !(status & (1 << 14)) &&
-                length > 14 && length <= NET_PKT_MAX) {
+                length > 14 && length <= 1536) {
                 if (net_if.queue_count < NET_RING_SIZE) {
                     uint16_t q_idx = net_if.rx_head;
                     memcpy(net_if.pkts[q_idx].data, rx + 4, length - 4);
@@ -95,10 +118,7 @@ static void rtl8139_irq_handler(void) {
                 }
             }
 
-            uint16_t new_offset = (rtl.rx_offset + length + 4 + 3) & ~3;
-            if (new_offset >= RX_BUF_SIZE) new_offset -= RX_BUF_SIZE;
-            rtl.rx_offset = new_offset;
-            outw(rtl.io_base + RTL8139_CAPR, (uint16_t)(rtl.rx_offset - 16));
+            rtl8139_advance_rx(length);
         }
     }
 
@@ -156,7 +176,7 @@ void rtl8139_init(net_controller_t *nc) {
 
     outb(rtl.io_base + RTL8139_CONFIG1, 0x00);
 
-    uint32_t rcr = RCR_AB | RCR_AM | RCR_APM | RCR_AAP | (2 << 11);
+    uint32_t rcr = RCR_AB | RCR_AM | RCR_APM | RCR_AAP | RCR_WRAP | (0 << 11);
     outl(rtl.io_base + RTL8139_RCR, rcr);
 
     outl(rtl.io_base + RTL8139_TCR, 0x03000700);
@@ -204,13 +224,22 @@ bool rtl8139_receive_packet(void *ctx, uint8_t *buf, uint16_t *length) {
     (void)ctx;
     if (!rtl.active) return false;
 
+    if ((inb(rtl.io_base + RTL8139_COMMAND) & CR_BUFE) != 0) return false;
+
     uint8_t *rx = &rx_buf_mem[rtl.rx_offset];
     uint16_t status = *((volatile uint16_t *)(rx));
-
-    if (status & 0x0001) return false;
-
     uint16_t pkt_len = *((volatile uint16_t *)(rx + 2));
-    if (pkt_len > 14 && pkt_len <= NET_PKT_MAX) {
+
+    if (!(status & 0x0001) || pkt_len < 4 || pkt_len > 1536) {
+        if (pkt_len >= 4 && pkt_len <= 1536) {
+            rtl8139_advance_rx(pkt_len);
+        } else {
+            rtl8139_reset_rx();
+        }
+        return false;
+    }
+
+    if (pkt_len > 14 && !(status & (1 << 13)) && !(status & (1 << 14))) {
         uint16_t data_len = pkt_len - 4;
 
         if (buf && length && *length >= data_len) {
@@ -220,24 +249,16 @@ bool rtl8139_receive_packet(void *ctx, uint8_t *buf, uint16_t *length) {
             *length = data_len;
         }
 
-        uint16_t new_offset = (rtl.rx_offset + pkt_len + 4 + 3) & ~3;
-        if (new_offset >= RX_BUF_SIZE) new_offset -= RX_BUF_SIZE;
-        rtl.rx_offset = new_offset;
-        outw(rtl.io_base + RTL8139_CAPR, (uint16_t)(rtl.rx_offset - 16));
+        rtl8139_advance_rx(pkt_len);
         return true;
     }
 
-    uint16_t new_offset = (rtl.rx_offset + pkt_len + 4 + 3) & ~3;
-    if (new_offset >= RX_BUF_SIZE) new_offset -= RX_BUF_SIZE;
-    rtl.rx_offset = new_offset;
-    outw(rtl.io_base + RTL8139_CAPR, (uint16_t)(rtl.rx_offset - 16));
+    rtl8139_advance_rx(pkt_len);
     return false;
 }
 
 bool rtl8139_has_packet(void *ctx) {
     (void)ctx;
     if (!rtl.active) return false;
-    uint8_t *rx = &rx_buf_mem[rtl.rx_offset];
-    uint16_t status = *((volatile uint16_t *)(rx));
-    return !(status & 0x0001);
+    return (inb(rtl.io_base + RTL8139_COMMAND) & CR_BUFE) == 0;
 }

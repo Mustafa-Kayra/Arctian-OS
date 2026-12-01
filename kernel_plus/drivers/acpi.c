@@ -482,7 +482,7 @@ static void smbus_probe(void) {
         for (int slot = 0; slot < 32 && !s_smb_base; slot++) {
             for (int f = 0; f < 8; f++) {
                 uint16_t ven = pci_config_readw((uint8_t)bus, (uint8_t)slot, (uint8_t)f, 0x00);
-                if (ven == 0xFFFF) break;
+                if (ven == 0xFFFF) { if (f == 0) break; continue; }
                 uint8_t cls = pci_config_readb((uint8_t)bus, (uint8_t)slot, (uint8_t)f, 0x0B);
                 uint8_t sub = pci_config_readb((uint8_t)bus, (uint8_t)slot, (uint8_t)f, 0x0A);
                 if (cls == 0x0C && sub == 0x05) {

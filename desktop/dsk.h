@@ -109,7 +109,7 @@ extern int g_icon_big;          /* 1 = buyuk simge modu (kv: bigicons) */
 #define MAX_DYN_APPS   32
 #define DYN_FNAME_LEN  40
 
-#define SET_KV_MAX 32
+#define SET_KV_MAX 96
 #define RES_OPT_N        4
 #define RES_DEFAULT_IDX  0   /* 1280x720 (HD) varsayilan */
 
@@ -148,6 +148,7 @@ typedef struct {
      * icin ("onceki boyuta don"). 0 = henuz kayit yok. */
     int  max_saved_w, max_saved_h, max_saved_x, max_saved_y;
     int  max_saved_r, max_saved_tb_r;
+    int  snap_side; /* 0=yok, 1=sol, 2=sag (Down tusu ile geri yukleme icin) */
     /* Pencere acilirken uygulamanin bagladigi klavye grubu. Pencere one
      * geldiginde kabuk bu grubu geri yukler (odak eski uygulamada kalmaz). */
     lv_group_t *fgroup;
@@ -400,6 +401,22 @@ lv_obj_t *make_app_icon(lv_obj_t *parent, const arctian_app_t *a, int size);
 void update_app_indicators(void);
 void win_close_rec(winrec_t *r);
 
+/* 1.2 UX: Hafif, canli yukleme animasyonu (donma hissini onler) */
+void dsk_loading_show(const char *msg);
+void dsk_loading_pump(void);
+void dsk_loading_hide(void);
+void dsk_loading_tick(void);
+void dsk_icon_cache_prune(void);
+
+/* 1.2 Bombasi: Adaptif Dock <-> Ince Ustbar gecisi (tam ekran/maksimize) */
+int  win_max_active(void);
+const char *win_max_active_title(void);
+int  tb_topbar_height(void);
+void tb_topbar_set_clock(const char *txt);
+void tb_topbar_destroy(void);
+void tb_topbar_set_locked(int locked);
+void tb_adaptive_sync(void);
+
 /* Hareketi azalt (kv 'motion' tersi): 1 ise acilis/kapanma animasyonlari
  * atlanip son deger aninda uygulanir. settings.c tarafindan tanimlanir. */
 extern int g_reduce_motion;
@@ -412,6 +429,8 @@ void win_resize_poll(void);
 int  win_resize_is_active(void);
 /* Global snap kisayolu kancasi: 20=sol, 21=sag, 22=maks/geri, 23=geri */
 void win_snap_hotkey(int hk);
+/* cozunurluk degisince acik pencereleri yeni sinirlara sigdir + relayout */
+void win_relayout_for_resolution(int aw, int ah);
 /* boyut degisince icerigin yeniden yerlesmesi icin uygulama kaydi */
 void win_set_relayout(lv_obj_t *win, void (*cb)(lv_obj_t *));
 /* Pencere kaydini verilen LVGL nesnesinden bulur (wlf_host kullanir). */
@@ -506,6 +525,8 @@ winrec_t *win_at(int x, int y);   /* nokta uzerindeki pencere (yoksa 0) */
 /* Hizli Ayarlar + OSD + bildirim merkezi      */
 void qc_init(void);               /* panelleri/perde katmanlarini kurar */
 void qc_reinit(void);             /* kabuk yeniden kurulunca cagrilir */
+void qc_destroy(void);            /* yikici olmayan yeniden kurulum oncesi temizlik */
+void qc_close_panels(void);       /* acik hizli ayar/bildirim panellerini gizle */
 void qc_show_quick(void);         /* hizli ayarlar panelini ac/kapa */
 void qc_show_notif(void);         /* bildirim merkezini ac/kapa */
 void qc_osd(const char *label, int pct);  /* 1.5 sn ses/parlaklik gostergesi */

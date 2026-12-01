@@ -356,12 +356,31 @@ void pci_scan_network_controllers(void) {
                          device == PCI_DEV_E1000_I219LM10 ||
                          device == PCI_DEV_E1000_I219V10 ||
                          device == PCI_DEV_E1000_I219LM17 ||
-                         device == PCI_DEV_E1000_I219V17 ||
-                         device == PCI_DEV_I225_LM ||
-                         device == PCI_DEV_I225_IT ||
-                         device == PCI_DEV_I226_LM ||
-                         device == PCI_DEV_I226_V)) {
+                         device == PCI_DEV_E1000_I219V17)) {
                         nc->net_type = NET_TYPE_E1000;
+                    } else if (vendor == PCI_VENDOR_INTEL &&
+                               (device == PCI_DEV_IGB_82576 ||
+                                device == PCI_DEV_IGB_82580 ||
+                                device == PCI_DEV_IGB_I350 ||
+                                device == PCI_DEV_IGB_I210 ||
+                                device == PCI_DEV_IGB_I210_FIBER ||
+                                device == PCI_DEV_IGB_I210_SERDES ||
+                                device == PCI_DEV_IGB_I210_FLASH ||
+                                device == PCI_DEV_IGB_I211 ||
+                                device == PCI_DEV_I225 ||
+                                device == PCI_DEV_I225_LM ||
+                                device == PCI_DEV_I225_IT ||
+                                device == PCI_DEV_I226_LM ||
+                                device == PCI_DEV_I226_V)) {
+                        nc->net_type = NET_TYPE_IGB;
+                    } else if (vendor == PCI_VENDOR_VMWARE &&
+                               device == PCI_DEV_VMXNET3) {
+                        nc->net_type = NET_TYPE_VMXNET3;
+                    } else if ((vendor == PCI_VENDOR_REALTEK && device == PCI_DEV_NE2K_RTL8029) ||
+                               (vendor == PCI_VENDOR_WINBOND && device == PCI_DEV_NE2K_W89C940)) {
+                        nc->net_type = NET_TYPE_NE2K;
+                    } else if (vendor == PCI_VENDOR_DEC && device == PCI_DEV_DEC_21143) {
+                        nc->net_type = NET_TYPE_TULIP;
                     } else if (vendor == PCI_VENDOR_REALTEK &&
                                device == PCI_DEV_RTL8139) {
                         nc->net_type = NET_TYPE_RTL8139;
@@ -493,6 +512,10 @@ void pci_init(void) {
             case NET_TYPE_RTL8139: type_str = "RTL8139"; break;
             case NET_TYPE_RTL8169: type_str = "RTL8169"; break;
             case NET_TYPE_PCNET: type_str = "PCnet"; break;
+            case NET_TYPE_VMXNET3: type_str = "VMXNET3"; break;
+            case NET_TYPE_IGB: type_str = "Intel-IGB"; break;
+            case NET_TYPE_NE2K: type_str = "NE2000-PCI"; break;
+            case NET_TYPE_TULIP: type_str = "DEC-Tulip"; break;
             case NET_TYPE_WIFI: type_str = "WiFi"; break;
             default: type_str = "Bilinmeyen"; break;
         }

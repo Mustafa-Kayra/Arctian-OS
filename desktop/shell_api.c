@@ -135,12 +135,43 @@ typedef struct {
     lv_timer_t *tm;
 } toast_t;
 
+#define TOAST_MAX 8
+static lv_obj_t *s_toast_boxes[TOAST_MAX];
+static int       s_toast_n = 0;
+
+static void toast_relayout(void) {
+    int base_y = TB_BH + TB_Y_OFF + 16;
+    int step = 84 + 10;
+    for (int i = 0; i < s_toast_n; i++) {
+        if (s_toast_boxes[i]) {
+            lv_obj_align(s_toast_boxes[i], LV_ALIGN_BOTTOM_RIGHT, -24,
+                         -(base_y + i * step));
+        }
+    }
+}
+
+static void toast_untrack(lv_obj_t *box) {
+    int found = 0;
+    for (int i = 0; i < s_toast_n; i++) {
+        if (s_toast_boxes[i] == box) {
+            for (int j = i; j < s_toast_n - 1; j++)
+                s_toast_boxes[j] = s_toast_boxes[j + 1];
+            s_toast_boxes[--s_toast_n] = 0;
+            found = 1;
+            break;
+        }
+    }
+    if (found) toast_relayout();
+}
+
 static void toast_free(toast_t *tt) {
     if (tt && g_asi && g_asi->mem && g_asi->mem->free) g_asi->mem->free(tt);
 }
 
 static void toast_obj_del_cb(lv_event_t *e) {
+    lv_obj_t *obj = lv_event_get_target(e);
     toast_t *tt = (toast_t *)lv_event_get_user_data(e);
+    toast_untrack(obj);
     if (!tt) return;
     tt->box = 0;
     if (tt->tm) { lv_timer_delete(tt->tm); tt->tm = 0; }
@@ -159,6 +190,9 @@ static void toast_del_cb(lv_timer_t *t) {
 
 void arctian_notify(const char *title, const char *msg) {
     qc_notify_add(title, msg);   /* bildirim merkezi yigini */
+    if (s_toast_n >= TOAST_MAX && s_toast_boxes[s_toast_n - 1])
+        lv_obj_delete(s_toast_boxes[s_toast_n - 1]);
+
     toast_t *tt = 0;
     if (g_asi && g_asi->mem && g_asi->mem->alloc)
         tt = (toast_t *)g_asi->mem->alloc(sizeof(toast_t));
@@ -174,7 +208,6 @@ void arctian_notify(const char *title, const char *msg) {
     lv_obj_set_style_shadow_width(box, 18, 0);
     lv_obj_set_style_shadow_color(box, lv_color_hex(0), 0);
     lv_obj_set_style_shadow_opa(box, 120, 0);
-    lv_obj_align(box, LV_ALIGN_BOTTOM_RIGHT, -24, -(TB_BH + TB_Y_OFF + 16));
 
     lv_obj_t *t1 = label(box, title ? title : "Bildirim", ADL_TEXT);
     lv_obj_set_pos(t1, 14, 12);
@@ -183,10 +216,16 @@ void arctian_notify(const char *title, const char *msg) {
     lv_obj_set_width(t2, 290);
     lv_label_set_long_mode(t2, LV_LABEL_LONG_DOT);
 
+    if (s_toast_n < TOAST_MAX) {
+        for (int i = s_toast_n; i > 0; i--) s_toast_boxes[i] = s_toast_boxes[i - 1];
+        s_toast_boxes[0] = box;
+        s_toast_n++;
+    }
+    toast_relayout();
     lv_obj_move_foreground(box);
-    if (!tt) return;         /* bellek yok: bildirim ekranda kalir, cosmez */
-    tt->box = box;
     lv_obj_add_event_cb(box, toast_obj_del_cb, LV_EVENT_DELETE, tt);
+    if (!tt) return;         /* bellek yok: bildirim ekranda kalir, cokmez */
+    tt->box = box;
     tt->tm = lv_timer_create(toast_del_cb, 4000, tt);
     lv_timer_set_repeat_count(tt->tm, 1);
 }
@@ -211,6 +250,16 @@ int arctian_shell_shift_down(void) {
 
 
 void lock_hide_desktop(int hide) {
+    if (hide) {
+        tb_menu_close();
+        net_panel_close();
+        bat_panel_close();
+        qc_close_panels();
+        if (g_cal_overlay) { lv_obj_delete(g_cal_overlay); g_cal_overlay = 0; }
+        menu_close();
+        dialog_close();
+        help_close();
+    }
     lv_obj_t *objs[4 + MAX_WINS];
     int n = 0;
     if (g_icon_layer) objs[n++] = g_icon_layer;
@@ -222,6 +271,7 @@ void lock_hide_desktop(int hide) {
         if (hide) lv_obj_add_flag(objs[i], LV_OBJ_FLAG_HIDDEN);
         else if (!(g_start_menu && objs[i] == g_start_menu)) lv_obj_remove_flag(objs[i], LV_OBJ_FLAG_HIDDEN);
     }
+    tb_topbar_set_locked(hide);
 }
 
 

@@ -45,8 +45,16 @@ static const uint8_t *table_ptr(uint64_t addr, uint64_t size) {
     return (const uint8_t *)(uintptr_t)addr;
 }
 
-/* RSDP: 0xE0000-0xFFFFF, 16 bayt hizali, ilk 20 baytin checksum'i. */
+/* RSDP: UEFI yolunda 0x7100 (arctian_uefiinfo_t), BIOS yolunda 0xE0000-0xFFFFF. */
 static const uint8_t *find_rsdp(void) {
+    const uint32_t *ui = (const uint32_t *)(uintptr_t)0x7100u;
+    if (ui[0] == 0x49464555u) {
+        uint64_t r = *(const uint64_t *)(uintptr_t)(0x7100u + 0x28u);
+        if (r) {
+            const uint8_t *p = table_ptr(r, 64);
+            if (p && mem_eq(p, "RSD PTR ", 8) && acpi_checksum(p, 20)) return p;
+        }
+    }
     for (uint32_t a = 0xE0000; a < 0x100000; a += 16) {
         const uint8_t *p = (const uint8_t *)(uintptr_t)a;
         if (mem_eq(p, "RSD PTR ", 8) && acpi_checksum(p, 20)) return p;
@@ -62,7 +70,7 @@ static const uint8_t *sdt_find(const uint8_t *sdt, const char *sig) {
     int entsize = mem_eq(sdt, "XSDT", 4) ? 8 : 4;
     for (uint32_t off = 36; off + (uint32_t)entsize <= len; off += entsize) {
         uint64_t addr = (entsize == 8) ? rd64(sdt + off) : rd32(sdt + off);
-        if (!addr || addr > 0xFFFFFFFFull) continue;
+        if (!addr) continue;
         const uint8_t *t = table_ptr(addr, 0x1000);
         if (mem_eq(t, sig, 4)) {
             uint32_t tl = rd32(t + 4);
@@ -80,7 +88,7 @@ static const uint8_t *find_madt(void) {
     uint8_t rev = rsdp[15];
     if (rev >= 2) {
         uint64_t xsdt = rd64(rsdp + 24);
-        if (xsdt && xsdt <= 0xFFFFFFFFull) {
+        if (xsdt) {
             const uint8_t *t = table_ptr(xsdt, 0x1000);
             if (mem_eq(t, "XSDT", 4)) {
                 uint32_t tl = rd32(t + 4);

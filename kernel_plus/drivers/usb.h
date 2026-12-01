@@ -204,6 +204,7 @@ extern int usb_device_count;
 void usb_init(void);
 void usb_poll_all(void);
 void usb_msd_scan(void);
+void usb_net_probe_device(int dev_idx);
 int usb_control_transfer(usb_device_t *dev, usb_setup_packet_t *setup, uint8_t *data, int dir);
 int usb_bulk_transfer(usb_device_t *dev, int ep_addr, void *data, int len, int dir);
 

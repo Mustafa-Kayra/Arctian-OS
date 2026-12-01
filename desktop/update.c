@@ -440,29 +440,87 @@ int update_check(void) {
     return 0;
 }
 
-/* ---- 0.8.2: sistem dosyalari (cekirdek guncellemesi) -> B yuvasi ----
+/* ---- 0.8.2 / 1.2: sistem dosyalari -> pasif yuva (A<->B ping-pong) ----
  * Manifestodaki kind=system dosyalari RAM'e alinmadan diske akirilir
- * (net->download_raw). AMOD basligi burada uretilir; B tablosu tum veri
- * yazildiktan, yuva gecisi tablo yazildiktan SONRA yapilir. Herhangi bir
- * adimda elektrik kesilse eski yuva gecerliligini korur. */
-static uint8_t  s_btab[512];
-static uint32_t s_b_next;
-static int      s_b_cnt;
+ * (net->download_raw). AMOD basligi burada uretilir; hedef yuvanin tablosu
+ * tum veri yazildiktan, yuva gecisi tablo yazildiktan SONRA yapilir.
+ * Herhangi bir adimda elektrik kesilse etkin yuva gecerliligini korur. */
+static uint8_t        s_btab[512];
+static module_entry_t s_atab[MAX_MODULES];
+static int            s_atab_cnt;
+static module_entry_t s_new_mods[MAX_MODULES];
+static uint32_t       s_a_write_start;
+static uint32_t       s_b_next;
+static uint32_t       s_b_end;
+static int            s_b_cnt;
+static int            s_target_slot;
 
 static void sys_prepare(void) {
     for (int i = 0; i < 512; i++) s_btab[i] = 0;
-    s_b_next = SLOTB_DATA_LBA;
+    for (int i = 0; i < MAX_MODULES; i++) {
+        for (uint32_t b = 0; b < sizeof(module_entry_t); b++) {
+            ((uint8_t *)&s_atab[i])[b] = 0;
+            ((uint8_t *)&s_new_mods[i])[b] = 0;
+        }
+    }
+    s_atab_cnt = 0;
     s_b_cnt = 0;
+    s_target_slot = (slot_active() == SLOT_B) ? SLOT_A : SLOT_B;
+
+    if (s_target_slot == SLOT_B) {
+        s_b_next = SLOTB_DATA_LBA;
+        s_b_end  = SLOTB_MAX_END;
+        s_a_write_start = SLOTB_DATA_LBA;
+        return;
+    }
+
+    /* Hedef SLOT_A (su an SLOT_B'den calisiliyor): taban A tablosunu oku,
+     * install modulunu yerinde koru ve onun hemen arkasindan yaz. */
+    s_b_next = MODULE_DATA_START_LBA;
+    s_b_end  = SLOTB_TABLE_LBA;
+    if (s_asi && s_asi->storage && s_asi->storage->read_sectors) {
+        uint8_t sb_buf[512];
+        if (s_asi->storage->read_sectors(SUPERBLOCK_LBA, 1, sb_buf) == 0) {
+            superblock_t sb;
+            for (uint32_t b = 0; b < sizeof(sb); b++) ((uint8_t *)&sb)[b] = sb_buf[b];
+            if (sb.magic == SUPERBLOCK_MAGIC &&
+                sb.module_count > 0 && sb.module_count <= MAX_MODULES &&
+                sb.module_tab_sectors > 0 &&
+                sb.module_tab_sectors <= (MAX_MODULES * (uint32_t)sizeof(module_entry_t) + 511u) / 512u) {
+                uint8_t raw_tab[MAX_MODULES * 64];
+                if (s_asi->storage->read_sectors(sb.module_tab_lba, sb.module_tab_sectors, raw_tab) == 0) {
+                    s_atab_cnt = (int)sb.module_count;
+                    for (int i = 0; i < s_atab_cnt; i++) {
+                        for (uint32_t b = 0; b < sizeof(module_entry_t); b++)
+                            ((uint8_t *)&s_atab[i])[b] = raw_tab[(uint32_t)i * 64u + b];
+                        s_atab[i].name[31] = 0;
+                        if (u_eq(s_atab[i].name, "install") &&
+                            s_atab[i].image_lba >= MODULE_DATA_START_LBA &&
+                            s_atab[i].image_sectors > 0 &&
+                            s_atab[i].image_lba + s_atab[i].image_sectors <= MODULE_DATA_START_LBA + 8192u) {
+                            uint32_t end_lba = s_atab[i].image_lba + s_atab[i].image_sectors;
+                            if (end_lba > s_b_next) s_b_next = end_lba;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    s_a_write_start = s_b_next;
 }
 
 static int sys_install(const update_file_t *f, const char *url,
                        char *err, int errcap) {
     if (!s_asi->net->download_raw) { u_cpy(err, errcap, "Cekirdek eski: ham indirme yok"); return -1; }
     if (!s_asi->storage || !s_asi->storage->write_sectors) { u_cpy(err, errcap, "Disk yazma yok"); return -1; }
-    if (s_b_cnt >= 7) { u_cpy(err, errcap, "B tablosu dolu"); return -1; }
+    int max_cnt = (s_target_slot == SLOT_B) ? 7 : (MAX_MODULES - 1);
+    if (s_b_cnt >= max_cnt) { u_cpy(err, errcap, "Sistem tablosu dolu"); return -1; }
     if (!f->load) { u_cpy(err, errcap, "Sistem kaydinda adres yok"); return -1; }
     uint32_t body_secs = (f->size + 511u) / 512u;
-    if (s_b_next + 1u + body_secs > SLOTB_MAX_END) { u_cpy(err, errcap, "B yuvasi dolu"); return -1; }
+    if (s_b_next + 1u + body_secs > s_b_end) {
+        u_cpy(err, errcap, (s_target_slot == SLOT_A) ? "A yuvasi dolu" : "B yuvasi dolu");
+        return -1;
+    }
 
     uint32_t size = 0, crc = 0;
     int rc = s_asi->net->download_raw(url, s_b_next + 1u, &size, &crc);
@@ -470,6 +528,11 @@ static int sys_install(const update_file_t *f, const char *url,
     if (rc != 0) { u_cpy(err, errcap, "Akisli indirme hatasi"); return -1; }
     if (f->size && size != f->size) { u_cpy(err, errcap, "Boyut uyusmuyor"); return -1; }
     if (f->crc && crc != f->crc) { u_cpy(err, errcap, "CRC dogrulama hatasi"); return -1; }
+    body_secs = (size + 511u) / 512u;
+    if (s_b_next + 1u + body_secs > s_b_end) {
+        u_cpy(err, errcap, (s_target_slot == SLOT_A) ? "A yuvasi dolu" : "B yuvasi dolu");
+        return -1;
+    }
 
     uint8_t sec[512];
     for (int i = 0; i < 512; i++) sec[i] = 0;
@@ -501,11 +564,38 @@ static int sys_install(const update_file_t *f, const char *url,
     e.image_size = size;
     e.entry_off = 0;
     e.checksum = crc;
-    uint8_t *g = s_btab + 8 + (size_t)s_b_cnt * 64u;
-    for (uint32_t i = 0; i < sizeof(e); i++) g[i] = ((const uint8_t *)&e)[i];
+    s_new_mods[s_b_cnt] = e;
+    if (s_target_slot == SLOT_B) {
+        uint8_t *g = s_btab + 8 + (size_t)s_b_cnt * 64u;
+        for (uint32_t i = 0; i < sizeof(e); i++) g[i] = ((const uint8_t *)&e)[i];
+    }
     s_b_cnt++;
     s_b_next += 1u + body_secs;
     return 0;
+}
+
+static int u_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int u_verify_sha256(const uint8_t *buf, uint32_t len, const char *hex) {
+    if (!buf || !hex) return -1;
+    uint8_t exp[32];
+    for (int i = 0; i < 32; i++) {
+        int hi = u_hex_nibble(hex[i * 2]);
+        int lo = u_hex_nibble(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return -1;
+        exp[i] = (uint8_t)((hi << 4) | lo);
+    }
+    if (hex[64] != 0) return -1;
+    uint8_t got[32];
+    sig_sha256(buf, len, got);
+    uint8_t diff = 0;
+    for (int i = 0; i < 32; i++) diff |= (uint8_t)(got[i] ^ exp[i]);
+    return diff == 0 ? 0 : -1;
 }
 
 static int is_kernel_elf_entry(const update_file_t *f) {
@@ -518,7 +608,8 @@ static int is_kernel_elf_entry(const update_file_t *f) {
 }
 
 static int esp_update_from_url(const char *url, uint32_t expected_size,
-                               uint32_t expected_crc, char *err, int errcap) {
+                               uint32_t expected_crc, const char *expected_sha256,
+                               char *err, int errcap) {
     if (!s_asi || !s_asi->system || !s_asi->system->esp_update_kernel) return 0;
     int pr = s_asi->system->esp_update_kernel(0, 0);
     if (pr == 1) return 0; /* BIOS-only disk: ESP yok, guvenli atla */
@@ -552,6 +643,11 @@ static int esp_update_from_url(const char *url, uint32_t expected_size,
         u_cpy(err, errcap, "KERNEL.ELF CRC hatasi");
         return -1;
     }
+    if (expected_sha256 && u_verify_sha256((const uint8_t *)buf, len, expected_sha256) != 0) {
+        s_asi->mem->free(buf);
+        u_cpy(err, errcap, "KERNEL.ELF SHA-256 hatasi");
+        return -1;
+    }
     int urc = s_asi->system->esp_update_kernel(buf, len);
     s_asi->mem->free(buf);
     if (urc < 0) {
@@ -563,23 +659,79 @@ static int esp_update_from_url(const char *url, uint32_t expected_size,
 
 static int sys_finish(char *err, int errcap) {
     if (!s_b_cnt) return 0;
-    for (int b = 0; b < 4; b++) {
-        s_btab[b]     = (uint8_t)(SLOTB_TABLE_MAGIC >> (8 * b));
-        s_btab[4 + b] = (uint8_t)((uint32_t)s_b_cnt >> (8 * b));
+    if (s_target_slot == SLOT_B) {
+        for (int b = 0; b < 4; b++) {
+            s_btab[b]     = (uint8_t)(SLOTB_TABLE_MAGIC >> (8 * b));
+            s_btab[4 + b] = (uint8_t)((uint32_t)s_b_cnt >> (8 * b));
+        }
+        if (s_asi->storage->write_sectors(SLOTB_TABLE_LBA, 1, s_btab) != 0) {
+            u_cpy(err, errcap, "B tablosu yazilamadi"); return -1;
+        }
+    } else {
+        module_entry_t out_tab[MAX_MODULES];
+        int out_cnt = 0;
+        for (int i = 0; i < s_atab_cnt && out_cnt < MAX_MODULES; i++) {
+            int replaced = 0;
+            for (int j = 0; j < s_b_cnt; j++) {
+                if (u_eq(s_atab[i].name, s_new_mods[j].name)) { replaced = 1; break; }
+            }
+            if (replaced) continue;
+            uint32_t oe = s_atab[i].image_lba + s_atab[i].image_sectors;
+            int overlaps = (oe > s_a_write_start && s_atab[i].image_lba < s_b_next);
+            if (overlaps && !u_eq(s_atab[i].name, "install")) continue;
+            out_tab[out_cnt++] = s_atab[i];
+        }
+        for (int j = 0; j < s_b_cnt && out_cnt < MAX_MODULES; j++) {
+            out_tab[out_cnt++] = s_new_mods[j];
+        }
+        uint32_t tab_secs = ((uint32_t)out_cnt * (uint32_t)sizeof(module_entry_t) + 511u) / 512u;
+        if (tab_secs == 0) tab_secs = 1;
+        uint8_t tab_buf[MAX_MODULES * 64];
+        for (uint32_t b = 0; b < sizeof(tab_buf); b++) tab_buf[b] = 0;
+        for (int i = 0; i < out_cnt; i++) {
+            for (uint32_t b = 0; b < sizeof(module_entry_t); b++)
+                tab_buf[(uint32_t)i * 64u + b] = ((const uint8_t *)&out_tab[i])[b];
+        }
+        if (s_asi->storage->write_sectors(MODULE_TABLE_LBA, tab_secs, tab_buf) != 0) {
+            u_cpy(err, errcap, "A tablosu yazilamadi"); return -1;
+        }
+        uint8_t sb_buf[512];
+        for (int b = 0; b < 512; b++) sb_buf[b] = 0;
+        superblock_t sb;
+        for (uint32_t b = 0; b < sizeof(sb); b++) ((uint8_t *)&sb)[b] = 0;
+        if (s_asi->storage->read_sectors &&
+            s_asi->storage->read_sectors(SUPERBLOCK_LBA, 1, sb_buf) == 0) {
+            for (uint32_t b = 0; b < sizeof(sb); b++) ((uint8_t *)&sb)[b] = sb_buf[b];
+        }
+        if (sb.magic != SUPERBLOCK_MAGIC) {
+            sb.magic = SUPERBLOCK_MAGIC;
+            sb.version = SUPERBLOCK_VERSION;
+            sb.header_size = (uint16_t)sizeof(superblock_t);
+            sb.flags = SB_FLAG_INSTALLED;
+            sb.state_lba = STATE_LBA;
+            sb.reserved = 0;
+        }
+        sb.flags |= SB_FLAG_INSTALLED;
+        sb.module_count = (uint32_t)out_cnt;
+        sb.module_tab_lba = MODULE_TABLE_LBA;
+        sb.module_tab_sectors = tab_secs;
+        sb.checksum = amod_checksum((const uint8_t *)&sb, (uint32_t)(sizeof(superblock_t) - 4u));
+        for (int b = 0; b < 512; b++) sb_buf[b] = 0;
+        for (uint32_t b = 0; b < sizeof(sb); b++) sb_buf[b] = ((const uint8_t *)&sb)[b];
+        if (s_asi->storage->write_sectors(SUPERBLOCK_LBA, 1, sb_buf) != 0) {
+            u_cpy(err, errcap, "Superblock yazilamadi"); return -1;
+        }
     }
-    if (s_asi->storage->write_sectors(SLOTB_TABLE_LBA, 1, s_btab) != 0) {
-        u_cpy(err, errcap, "B tablosu yazilamadi"); return -1;
-    }
-    /* Sistem dosyalari daima B bolgesine yazilir; gecis hedefi bu yuzden
-     * generik slot_switch_pending DEGIL, dogrudan B'dir (B uzerinden
-     * calisan sistemde switch A'ya, yani eski cekirdege donerdi). */
+
+    /* Hedef pasif yuvayi (A<->B ping-pong) etkinlestir; masaustune ulasmazsa
+     * media_boot_attempt() otomatik olarak onceki yuvaya geri doner. */
     slot_state_t s;
     if (slot_read(&s) != 0) {
         s.active = SLOT_A; s.pending = 0xFF; s.boot_ok = 1; s.tries = 0;
     }
-    s.active = SLOT_B;
+    s.active = (uint8_t)s_target_slot;
     s.pending = 0xFF;
-    s.boot_ok = 0;               /* masaustuune ulasirsa 1 olur */
+    s.boot_ok = 0;               /* masaustune ulasirsa 1 olur */
     s.tries = 1;
     if (slot_write(&s) != 0) { u_cpy(err, errcap, "Yuva gecisi basarisiz"); return -1; }
     if (s_asi && s_asi->system && s_asi->system->esp_update_kernel) {
@@ -611,7 +763,7 @@ int update_apply(void) {
         u_set_state(UPDATE_UPTODATE, "Sistem guncel");
         return 0;
     }
-    if (s_man.count <= 0) {
+    if (s_man.count <= 0 && !s_man.has_image) {
         u_set_state(UPDATE_ERROR, "Manifestoda kurulacak modul yok");
         return -1;
     }
@@ -620,7 +772,7 @@ int update_apply(void) {
         return -1;
     }
     u_set_state(UPDATE_DOWNLOADING, "Indiriliyor...");
-    s_st.total = s_man.count;
+    s_st.total = s_man.count > 0 ? s_man.count : 1;
     sys_prepare();
 
     int installed = 0;                           /* gercekten kurulan modul */
@@ -652,7 +804,7 @@ int update_apply(void) {
                     u_set_state(UPDATE_ERROR, serr[0] ? serr : "Sistem kurulum hatasi");
                     return -7;
                 }
-                int erc = esp_update_from_url(url, f->size, f->crc, serr, sizeof(serr));
+                int erc = esp_update_from_url(url, f->size, f->crc, 0, serr, sizeof(serr));
                 if (erc < 0) {
                     u_set_state(UPDATE_ERROR, serr[0] ? serr : "UEFI ESP kurulum hatasi");
                     return -7;
@@ -694,7 +846,7 @@ int update_apply(void) {
         u_cat(iurl, sizeof(iurl), s_man.image.package);
         char ierr[72];
         ierr[0] = 0;
-        int irc = esp_update_from_url(iurl, s_man.image.size, 0, ierr, sizeof(ierr));
+        int irc = esp_update_from_url(iurl, s_man.image.size, 0, s_man.image.sha256, ierr, sizeof(ierr));
         if (irc < 0) {
             u_set_state(UPDATE_ERROR, ierr[0] ? ierr : "UEFI ESP imaj hatasi");
             return -8;
@@ -728,7 +880,10 @@ int update_apply(void) {
 
     char m[96];
     if (s_b_cnt) {
-        u_cpy(m, sizeof(m), "Sistem dosyalari B yuvasinda; yeniden baslatin");
+        u_cpy(m, sizeof(m),
+              (s_target_slot == SLOT_A)
+                  ? "Sistem dosyalari A yuvasinda; yeniden baslatin"
+                  : "Sistem dosyalari B yuvasinda; yeniden baslatin");
     } else {
         u_cpy(m, sizeof(m), "Guncellendi: ");
         u_cat(m, sizeof(m), s_man.version);

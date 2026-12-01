@@ -336,6 +336,7 @@ static void oom_refresh_ram_bar(void) {
         tot_b = mi.heap_total;
     }
 
+    if (tot_b == 0) tot_b = 1;
     uint64_t used_mb = used_b / (1024ull * 1024ull);
     uint64_t tot_mb = tot_b / (1024ull * 1024ull);
     if (tot_mb == 0) tot_mb = 1;
@@ -590,6 +591,10 @@ void oom_ui_init(void) {
     s_manual = 0;
     s_sel = 0;
     s_killed_any = 0;
+    /* OOM aninda font ayirmamak icin acilista merkezi onbellekten hazirla */
+    if (!s_f_title) s_f_title = adl_font_get(20);
+    if (!s_f_sub)   s_f_sub   = adl_font_get(13);
+    if (!s_f_small) s_f_small = adl_font_get(12);
 }
 
 int oom_ui_is_open(void) {
@@ -638,9 +643,9 @@ void oom_ui_enter(int manual) {
 
     oom_log("[oom-ui] entering RAM Doldu! recovery screen (apps frozen)\n");
 
-    if (!s_f_title) s_f_title = lv_tiny_ttf_create_data(font_ttf, font_ttf_len, 20);
-    if (!s_f_sub)   s_f_sub   = lv_tiny_ttf_create_data(font_ttf, font_ttf_len, 13);
-    if (!s_f_small) s_f_small = lv_tiny_ttf_create_data(font_ttf, font_ttf_len, 12);
+    if (!s_f_title) s_f_title = adl_font_get(20);
+    if (!s_f_sub)   s_f_sub   = adl_font_get(13);
+    if (!s_f_small) s_f_small = adl_font_get(12);
 
     int sw = (g_asi && g_asi->gfx && g_asi->gfx->width) ? g_asi->gfx->width() : 1280;
     int sh = (g_asi && g_asi->gfx && g_asi->gfx->height) ? g_asi->gfx->height() : 720;

@@ -3,6 +3,41 @@
 Sürüm numarasının tek kaynağı [`version.json`](version.json)'dur; Makefile derleme
 anında okuyup `ARCTIAN_VERSION` olarak gömer.
 
+## 1.2 — Gerçek PC Stabilizasyonu, 60 FPS Masaüstü, RO-ELF 3× RAM Diyeti, USB Tethering & Güvenli OTA
+
+**Boot, UEFI Live-USB RAMDisk & OVMF Çok Çekirdek (SMP) (`boot/`, `kernel_plus/system/`, `lib/media.c`)**
+
+- `boot/uefi/loader.c` & `uefi_info.h`: UEFI Canlı ISO'da `0x7100` `ARCTIAN_UEFIINFO_MAGIC` ezilmesi giderildi (`ARCTIAN_UEFI_FLAG_LIVECD` bayrağına taşındı); UEFI `ExitBootServices` öncesi `INSTALL.BIN`/`KPLUS.BIN`/`DESKTOP.BIN` RAMDisk staging ile gerçek PC'de USB/AHCI/NVMe canlı kurulum desteği eklendi.
+- `kernel_plus/system/cpu.c`: UEFI RSDP (`0x7100+0x28`) ve 64-bit >4 GB XSDT/MADT desteğiyle OVMF UEFI üzerinde tam çok çekirdek (`[smp] AP online=3/3`) açıldı.
+- `boot/stage2.asm`, `stage1_iso.asm`, `tools/arctianpack.py`: BIOS `0x7000..0x7050` tam sıfırlama, ISO önyükleme tavanı `0x20000` → `0x40000`, `Makefile` içinde zorunlu `efi` + `OUT_DIR` + `?=`, `kernel_plus`/`desktop` linker BSS `ASSERT` korumaları ve `.github/workflows/{ci,release}.yml` eklendi.
+
+**Çekirdek Güvenliği, SMP, RO-ELF Sayfa Önbelleği & `vfork` (`main_kernel/`, `kernel_plus/`)**
+
+- `CR0.WP=1`, `IA32_EFER.NXE=1`, 64-bit AP `CR3` yükleme (`ap_trampoline.asm`), `#DF`/`#NMI` için çekirdek başına 8 KB `IST1` yığınları (`percpu_gdt.c`, `idt.c`) ve `isr.c` sınır denetimli yığın dökümü.
+- `percpu.c`: `percpu_self_index()` içindeki 4× `cpuid` VMEXIT fırtınası kaldırıldı → anlık `%gs:20` okuma.
+- `sched.c` & `paging.c`: `on_cpu` runqueue yarışı düzeltildi, AP ACK beklemeli `smp_tlb_shootdown_all()`, toplu aralık TLB temizliği ve `VMM_PCPU_MAX_CPUS=64`.
+- `posix_proc.c` & `posix_elf.c`: Çıkan `pthread` 32 KB yığın sızıntısı ve `futex_waiter_t` sızıntısı giderildi; **Salt-Okunur (RO) ELF Sayfa Önbelleği** (3 WPE WebKit sürecinde `.text`/`.rodata` paylaşımı) + gerçek `vfork` (`CLONE_VFORK`) + `posix_proc_t` `uid/gid/cap_mask` + `NR_statx` eklendi.
+
+**Depolama, AFS v7 Akışlı Yazma, FAT32 ESP & AES-256-XTS (`lib/`, `kernel_plus/system/`)**
+
+- `lib/afs.c`: Disk formatını bozmadan `afs_write_at`, atomik `afs_rename_replace` ve >120 kirli sektörde parçalı günlük (`v7_commit`) eklendi; `posix_fd.c`'deki **4 MiB yazma tavanı** kaldırıldı, `ftruncate` ve 255 bayt `getdents64` düzeltildi; `caps.c` fail-closed yapıldı.
+- `lib/blockdev.c`: IRQ-güvenli `s_bk` kilidi, 448 KiB önbellek (`BC_BYPASS=512`), 32 sektör ardışık ön-okuma.
+- `lib/fat32.c`, `blk_nvme.c`, `blk_ahci.c`, `blk_ata.c`: GPT EFI System Partition GUID (`C12A7328-...`) eşleştirmesi, çökme-güvenli FAT32 küme silme sırası, 4Kn NVMe RMW desteği, AHCI timeout hata dönüşü ve 64-bit ATA LBA48 DMA.
+- `kernel_plus/system/diskcrypt.c`: Gerçek 512-bit **AES-256-XTS** (`keybits=512`), HMAC-SHA256 doğrulayıcı (açık `SHA256(key)` kaldırıldı), 64-bit LBA sınırları ve `volatile` bellek temizleme.
+
+**Gerçek PC Donanım, Girdi, Ağ, USB Tethering & Güvenli OTA (`kernel_plus/drivers/`, `net/`, `desktop/update.c`)**
+
+- `gpu_intel.c` & `gpu_nvidia.c`: >4 GB UEFI GOP (`0x7150`) ve `RGBX8`/`BGRX8` kanal eşleştirmesi; `hda.c` çoklu denetleyicide analog ses önceliği; `acpi.c` SMBus çoklu-fonksiyon düzeltmesi.
+- `usb.c`, `usb_xhci.c`, `keyboard.c`: USB klavyede `0xE0` yön/AltGr tuşlarının yutulması giderildi, dinamik xHCI scratchpad, kompozit USB arayüzleri, `TR-F` klavyede ters `Ctrl+C`/`Ctrl+V` düzeltmesi, `Win` tap/chord ayrımı ve kısayol bazlı debounce.
+- `tcp.c`, `posix_sock.c`, `net.c`, `ath9k.c`, `usb_net.c`: 128 KB dinamik TCP TX halkası, Jacobson SRTT/RTTVAR, 8'li `listen()` kuyruğu, `net_lock`, `isock_poll` dinleyici düzeltmesi, `memcpy` loopback, `ath9k` 64-bit `pn`/MIC düzeltmesi, çoklu-NIC önceliği ve **USB CDC-ECM/RNDIS Tethering**; `roots.c` (`659 KB` → `8.3 KB`) + çalışma zamanı `C:/etc/ssl/certs/ca-certificates.crt` birleşimi.
+- `desktop/update.c`, `boot/uefi/fs.c`, `main_kernel/loader.c`: Gerçek **A↔B Slot ping-pong**, `@image` SHA-256 doğrulaması, UEFI `KERNEL.OLD` yedek/geri alma, LZ4 AMOD açıcı, `ARCTIAN_SIGN_KEY` desteği ve eski `798 KB` `desktop/apps/browser/` çıkarımı (`desktop.bin` -476 KB).
+
+**60 FPS Masaüstü, Hayalet Fare Düzeltmesi, Uygulamalar & WebKit 1.2 (`desktop/`, `sdk/`)**
+
+- **Performans & Hayalet Fare:** `wallpaper.c` tema/renk değişiminde `lv_layer_sys()` üzerinde kalan hayalet fare giderildi; `launch.c`'deki **2.000 ms yapay uygulama açılış beklemesi `16 ms`'ye indirildi**; `LV_DEF_REFR_PERIOD 16` (60 FPS), `LV_PORT_BUF_ROWS 160`, `memcpy` flush, gölge önbelleği (`256`), çoklu kirli dikdörtgen listesi ve aktif boyutlandırmada 60 Hz / gölge optimizasyonu.
+- **Kabuk & Uygulamalar:** Merkezi `adl_font_get` önbelleği (OOM sırasında TTF ayırmama), yıkıcı olmayan `shell_apply_resolution`, Gece Modu görünür kehribar tonu, `"vol"`/`"volume"` birleşimi, `SET_KV_MAX=96`, `Ctrl+Shift+*` yutulma düzeltmesi, Ayarlar `"Kur"` düzeltmesi + Güvenlik Duvarı UI, Dosya Yöneticisi USB Güvenli Çıkar + ZIP önizleme, `Medya` otomatik sonraki parça, `Metin` 512 KB, `Terminal` çoklu Tab tamamlama, Ofis `.wlf` (`32 KB`, `idx % 10`, `D:/` seçici, `Sahne` sunum modu).
+- **WebKit 1.2 & Fontlar:** `on_wpe_frame` sekme bazlı kare yalıtımı, yerleşik **Reklam/İzleyici Engelleyici (`WebKitUserContentFilterStore`)**, `Ctrl+Tab`/`Ctrl+R`/`Alt+Ok`/`F12` Inspector/`Ctrl+Shift+N` Gizli Sekme/`Ctrl+M` Sessiz, `posix_win` sürükleme yakalama ve `Unifont.otf` + `/etc/fonts/fonts.conf` CJK/Emoji desteği.
+
 ## 1.1 — UEFI/Dual-Boot Kurulum, AFS v7, xHCI USB 3.0, Masaüstü UX & Günlük Uygulamalar
 
 Güncel 1.1 durum özeti: [docs/1.0-durum.md](docs/1.0-durum.md).

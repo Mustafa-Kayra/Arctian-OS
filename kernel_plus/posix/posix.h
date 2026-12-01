@@ -466,6 +466,13 @@ typedef struct {
 typedef struct posix_proc posix_proc_t;
 typedef struct posix_thr  posix_thr_t;
 
+#ifndef CAP_GFX
+#define CAP_GFX   (1u << 3)
+#endif
+#ifndef CAP_AUDIO
+#define CAP_AUDIO (1u << 4)
+#endif
+
 struct posix_proc {
     int          used;
     int          pid;
@@ -473,6 +480,14 @@ struct posix_proc {
     volatile int state;      /* 0=unused, 1=alive, 2=zombie */
     int          exit_code;
     int          nthreads;
+    uint16_t     uid;
+    uint16_t     euid;
+    uint16_t     gid;
+    uint16_t     egid;
+    uint32_t     cap_mask;
+    int          vfork_active;    /* 1 = vfork cocugu ebeveyn space/vmas odunc aldi */
+    volatile int vfork_done;      /* 1 = execve veya exit tamamladi */
+    sched_tid_t  exit_sched_tid;  /* zombi kalan ana thread'in bicilmesi icin */
     spinlock_t   lock;
     vmm_space_t  space;
     uint64_t     brk_base;
@@ -484,13 +499,14 @@ struct posix_proc {
     char         cwd[192];
     char         exe_path[192];
     char         name[48];
-    waitq_t      wait_wq;    /* wait4 bekleyen ebeveynler */
+    waitq_t      wait_wq;    /* wait4 / vfork bekleyen ebeveynler */
 };
 
 struct posix_thr {
-    int           used;
+    int           used;      /* 0=bos, 1=aktif, 2=cikti (sched_reap bekliyor) */
     int           tid;
     sched_tid_t   sched_tid;
+    volatile int  start_gate; /* 1 = sched_tid atandi, trampoline baslayabilir */
     posix_proc_t *proc;
     uint64_t      fs_base;
     uint64_t      clear_child_tid;  /* CLONE_CHILD_CLEARTID adresi */
@@ -550,6 +566,7 @@ int posix_elf_load_afs(posix_proc_t *p, void *afs_handle, uint64_t size,
                        char *const argv[], int argc,
                        char *const envp[], int envc,
                        posix_elf_info_t *out);
+void posix_elf_cache_reclaim(void);
 
 /* Proc & Thread (posix_proc.c) */
 posix_thr_t  *posix_cur_thr(void);
@@ -594,6 +611,8 @@ int64_t posix_sys_openat(posix_proc_t *p, int dirfd, uint64_t path_va, int flags
 int64_t posix_sys_close(posix_proc_t *p, int fd);
 int64_t posix_sys_read(posix_proc_t *p, int fd, uint64_t buf_va, uint64_t len);
 int64_t posix_sys_write(posix_proc_t *p, int fd, uint64_t buf_va, uint64_t len);
+int64_t posix_sys_pread64(posix_proc_t *p, int fd, uint64_t buf_va, uint64_t len, int64_t off);
+int64_t posix_sys_pwrite64(posix_proc_t *p, int fd, uint64_t buf_va, uint64_t len, int64_t off);
 int64_t posix_sys_readv(posix_proc_t *p, int fd, uint64_t iov_va, int iovcnt);
 int64_t posix_sys_writev(posix_proc_t *p, int fd, uint64_t iov_va, int iovcnt);
 int64_t posix_sys_lseek(posix_proc_t *p, int fd, int64_t off, int whence);

@@ -6,40 +6,69 @@
 #include "kernel.h"
 #include <stdarg.h>
 
-// Bellek kopyalama
+// Hizli x86-64 bellek kopyalama (64-bit QWORD + rep movsb, IRQ-guvenli)
 void* memcpy(void* dest, const void* src, size_t n) {
     uint8_t* d = (uint8_t*)dest;
     const uint8_t* s = (const uint8_t*)src;
-
-    for (size_t i = 0; i < n; i++) {
-        d[i] = s[i];
+    if (n >= 16u) {
+        size_t q = n >> 3;
+        size_t r = n & 7u;
+        __asm__ volatile(
+            "cld\n\t"
+            "rep movsq\n\t"
+            "mov %3, %%rcx\n\t"
+            "rep movsb"
+            : "+D"(d), "+S"(s), "+c"(q)
+            : "r"(r)
+            : "memory"
+        );
+        return dest;
     }
-
+    while (n--) *d++ = *s++;
     return dest;
 }
 
-// Bellek doldurma
+// Hizli x86-64 bellek doldurma (64-bit QWORD + rep stosb, IRQ-guvenli)
 void* memset(void* s, int c, size_t n) {
     uint8_t* p = (uint8_t*)s;
-
-    for (size_t i = 0; i < n; i++) {
-        p[i] = (uint8_t)c;
+    uint8_t b = (uint8_t)c;
+    if (n >= 16u) {
+        uint64_t pat = (uint64_t)b * 0x0101010101010101ull;
+        size_t q = n >> 3;
+        size_t r = n & 7u;
+        __asm__ volatile(
+            "cld\n\t"
+            "rep stosq\n\t"
+            "mov %3, %%rcx\n\t"
+            "rep stosb"
+            : "+D"(p), "+c"(q)
+            : "a"(pat), "r"(r)
+            : "memory"
+        );
+        return s;
     }
-
+    while (n--) *p++ = b;
     return s;
 }
 
-// Bellek karşılaştırma
+// Hizli 64-bit bellek karşılaştırma
 int memcmp(const void* s1, const void* s2, size_t n) {
+    typedef uint64_t u64u __attribute__((aligned(1), may_alias));
     const uint8_t* p1 = (const uint8_t*)s1;
     const uint8_t* p2 = (const uint8_t*)s2;
-
-    for (size_t i = 0; i < n; i++) {
-        if (p1[i] != p2[i]) {
-            return p1[i] - p2[i];
+    while (n >= 8u) {
+        uint64_t a = *(const u64u*)p1;
+        uint64_t b = *(const u64u*)p2;
+        if (a != b) {
+            unsigned idx = (unsigned)__builtin_ctzll(a ^ b) >> 3;
+            return (int)p1[idx] - (int)p2[idx];
         }
+        p1 += 8; p2 += 8; n -= 8;
     }
-
+    while (n--) {
+        if (*p1 != *p2) return (int)*p1 - (int)*p2;
+        p1++; p2++;
+    }
     return 0;
 }
 

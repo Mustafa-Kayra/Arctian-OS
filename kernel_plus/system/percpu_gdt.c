@@ -1,5 +1,6 @@
 /* CPU basina GDT + TSS. bkz. percpu_gdt.h. */
 #include "percpu_gdt.h"
+#include "percpu.h"
 #include "serial.h"
 
 _Static_assert(sizeof(tss64_t) == 104, "tss64_t 104 bayt olmali");
@@ -27,6 +28,7 @@ typedef struct {
 } __attribute__((packed)) dtable_ptr_t;
 
 uint8_t s_bsp_stack[16384] __attribute__((aligned(16)));
+static uint8_t s_ist1_stacks[CPU_MAX_APICS][8192] __attribute__((aligned(16)));
 
 static tss64_t  s_tss[CPU_MAX_APICS] __attribute__((aligned(16)));
 static gdt64_t  s_gdt[CPU_MAX_APICS] __attribute__((aligned(16)));
@@ -55,6 +57,7 @@ void gdt_init_cpu(uint32_t index, uint64_t rsp0) {
     uint8_t *raw = (uint8_t *)t;
     for (uint32_t i = 0; i < sizeof(*t); i++) raw[i] = 0;
     t->rsp0 = rsp0;
+    t->ist1 = (uint64_t)(uintptr_t)&s_ist1_stacks[index][sizeof(s_ist1_stacks[index])];
     t->iomap_base = (uint16_t)sizeof(tss64_t);    /* IO bitmap yok */
 
     gdt64_t *g = &s_gdt[index];
@@ -80,6 +83,9 @@ void gdt_init_cpu(uint32_t index, uint64_t rsp0) {
         : "ax", "memory");
 
     __asm__ volatile ("ltr %0" :: "r"((uint16_t)GDT_SEL_TSS) : "memory");
+
+    /* mov %%ax, %%gs GS_BASE'i sifirlar; percpu hazirsa bu CPU'nun GS'ini bagla */
+    percpu_bind_gs(index);
 
     /* CS'yi far return ile tazele: gizli tanim onbellegi yeni GDT'den okunsun. */
     __asm__ volatile (

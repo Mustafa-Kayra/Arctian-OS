@@ -43,11 +43,11 @@ typedef struct {
 } __attribute__((packed)) elf64_phdr_t;
 
 #define PT_LOAD 1u
+#define EFI_BUFFER_TOO_SMALL 0x8000000000000005ull
 
 extern const UINT8 uefi_handoff_stub[];
 extern const UINT8 uefi_handoff_stub_end[];
 
-static UINT8 s_mmap_buf[32768] __attribute__((aligned(16)));
 static UINT64 s_extra_pts[16][512] __attribute__((aligned(4096)));
 
 static void u_memmove(void *dst, const void *src, UINT64 n) {
@@ -170,6 +170,15 @@ static void build_identity_pagetables(const elf64_ehdr_t *eh, const UINT8 *img,
         UINT64 fsz = fb_size ? fb_size : (16ull * 1024ull * 1024ull);
         map_range_2m(&al, pml4, fb_phys, fb_phys, fsz, 0x8Bull); /* P|RW|PWT|PS */
     }
+
+    /* Canli ISO modulleri >1 GB bolgeye dusmusse kimlik eslemesini kur. */
+    const arctian_uefiinfo_t *ui = arctian_uefiinfo();
+    for (UINTN i = 0; i < ARCTIAN_UEFI_LIVE_MOD_MAX; i++) {
+        UINT64 pa = ui->live_mods[i].phys_addr;
+        UINT64 sz = ui->live_mods[i].size;
+        if (pa != 0 && sz != 0 && pa + sz > 0x40000000ull)
+            map_range_2m(&al, pml4, pa, pa, sz, 0x83ull);
+    }
 }
 
 void uefi_boot_kernel(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *st) {
@@ -237,26 +246,63 @@ void uefi_boot_kernel(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *st) {
         return;
     }
 
+    typedef EFI_STATUS (EFIAPI *uefi_alloc_pages_fn)(UINT32 Type, UINT32 MemoryType,
+                                                     UINTN Pages,
+                                                     EFI_PHYSICAL_ADDRESS *Memory);
+    typedef EFI_STATUS (EFIAPI *uefi_free_pages_fn)(EFI_PHYSICAL_ADDRESS Memory,
+                                                    UINTN Pages);
+    uefi_alloc_pages_fn ap = (uefi_alloc_pages_fn)bs->AllocatePages;
+    uefi_free_pages_fn fp = (uefi_free_pages_fn)bs->FreePages;
+
+    UINTN mmap_pages = 16; /* 64 KiB baslangic */
+    EFI_PHYSICAL_ADDRESS mmap_pa = 0x3FEFFFFFull; /* main_kernel <0x3FF00000 kurali */
+    if (!ap) {
+        serial_puts("ARCTIAN-UEFI-JUMP: AllocatePages eksik\r\n");
+        return;
+    }
+    if (ap(1 /* AllocateMaxAddress */, 2 /* EfiLoaderData */, mmap_pages, &mmap_pa) != EFI_SUCCESS) {
+        mmap_pa = 0;
+        if (ap(0 /* AllocateAnyPages */, 2 /* EfiLoaderData */, mmap_pages, &mmap_pa) != EFI_SUCCESS) {
+            serial_puts("ARCTIAN-UEFI-JUMP: mmap AllocatePages hatasi\r\n");
+            return;
+        }
+    }
+
     if (bs->SetWatchdogTimer)
         bs->SetWatchdogTimer(0, 0, 0, 0);
 
     /* GetMemoryMap + ExitBootServices: UEFI sartnamesine gore MapKey
-     * degisirse birkac kez tekrar dene. */
+     * degisirse veya tampon kucukse yeniden ayirip tekrar dene. */
     EFI_STATUS ebs_st = 1;
-    for (int tries = 0; tries < 5; tries++) {
-        UINTN mmap_sz = sizeof(s_mmap_buf);
+    for (int tries = 0; tries < 8; tries++) {
+        UINTN mmap_sz = mmap_pages * 4096u;
         UINTN map_key = 0;
         UINTN desc_sz = 0;
         UINT32 desc_ver = 0;
-        EFI_STATUS ms = bs->GetMemoryMap(&mmap_sz, s_mmap_buf, &map_key,
-                                         &desc_sz, &desc_ver);
+        EFI_STATUS ms = bs->GetMemoryMap(&mmap_sz, (void *)(uintptr_t)mmap_pa,
+                                         &map_key, &desc_sz, &desc_ver);
+        if (ms == EFI_BUFFER_TOO_SMALL) {
+            UINTN need_pages = (mmap_sz + 8191u) / 4096u;
+            if (fp) fp(mmap_pa, mmap_pages);
+            mmap_pages = need_pages;
+            mmap_pa = 0x3FEFFFFFull;
+            if (ap(1 /* AllocateMaxAddress */, 2 /* EfiLoaderData */, mmap_pages, &mmap_pa) != EFI_SUCCESS) {
+                mmap_pa = 0;
+                if (ap(0 /* AllocateAnyPages */, 2 /* EfiLoaderData */, mmap_pages, &mmap_pa) != EFI_SUCCESS) {
+                    serial_puts("ARCTIAN-UEFI-JUMP: mmap genisletme hatasi\r\n");
+                    return;
+                }
+            }
+            continue;
+        }
         if (ms != EFI_SUCCESS) {
             serial_puts("ARCTIAN-UEFI-JUMP: GetMemoryMap st=");
             serial_hex(ms);
             serial_puts("\r\n");
+            if (fp) fp(mmap_pa, mmap_pages);
             return;
         }
-        ui->memmap_addr = (uint64_t)(uintptr_t)s_mmap_buf;
+        ui->memmap_addr = (uint64_t)mmap_pa;
         ui->memmap_bytes = (uint64_t)mmap_sz;
         ui->memmap_desc_size = (uint32_t)desc_sz;
         ui->memmap_count = desc_sz ? (uint32_t)(mmap_sz / desc_sz) : 0;
@@ -269,6 +315,7 @@ void uefi_boot_kernel(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *st) {
         serial_puts("ARCTIAN-UEFI-JUMP: ExitBootServices st=");
         serial_hex(ebs_st);
         serial_puts("\r\n");
+        if (fp) fp(mmap_pa, mmap_pages);
         return;
     }
 

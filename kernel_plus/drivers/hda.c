@@ -192,7 +192,25 @@ static void hda_udelay(uint32_t us) {
     for (uint32_t i = 0; i < us * 40u; i++) __asm__ volatile("pause");
 }
 
-static bool hda_find_pci(pci_device_t *out, pci_bar_t *bar0) {
+#define HDA_MAX_CONTROLLERS 8
+
+typedef struct {
+    pci_device_t dev;
+    pci_bar_t    bar0;
+    int          score;
+} hda_pci_cand_t;
+
+static int hda_score_controller(const pci_device_t *dev) {
+    /* GPU HDMI/DP audio controllers are secondary to analog PCH/FCH audio. */
+    if (dev->vendor == PCI_VENDOR_NVIDIA || dev->vendor == 0x1002u)
+        return 1;
+    if (dev->bus == 0 && (dev->vendor == PCI_VENDOR_INTEL || dev->vendor == PCI_VENDOR_AMD))
+        return (dev->slot >= 0x10u) ? 4 : 3;
+    return 2;
+}
+
+static int hda_find_pci_candidates(hda_pci_cand_t *cands, int max_cands) {
+    int count = 0;
     for (int b = 0; b < 256; b++) {
         for (int s = 0; s < 32; s++) {
             if (pci_config_readw((uint8_t)b, (uint8_t)s, 0, 0) == 0xFFFFu) continue;
@@ -205,23 +223,34 @@ static bool hda_find_pci(pci_device_t *out, pci_bar_t *bar0) {
                 uint8_t cls = (uint8_t)((rc >> 24) & 0xFFu);
                 uint8_t sub = (uint8_t)((rc >> 16) & 0xFFu);
                 if (cls != 0x04u || sub != 0x03u) continue;
+                if (count >= max_cands) continue;
 
-                out->bus = (uint8_t)b;
-                out->slot = (uint8_t)s;
-                out->func = (uint8_t)f;
-                out->vendor = vendor;
-                out->device = pci_config_readw((uint8_t)b, (uint8_t)s, (uint8_t)f, 0x02u);
-                out->class_code = cls;
-                out->subclass = sub;
-                out->prog_if = (uint8_t)((rc >> 8) & 0xFFu);
-                out->rev_id = (uint8_t)(rc & 0xFFu);
-                out->irq = pci_config_readb((uint8_t)b, (uint8_t)s, (uint8_t)f, PCI_CONFIG_INTERRUPT);
-                *bar0 = pci_read_bar((uint8_t)b, (uint8_t)s, (uint8_t)f, 0);
-                return true;
+                hda_pci_cand_t c;
+                memset(&c, 0, sizeof(c));
+                c.dev.bus        = (uint8_t)b;
+                c.dev.slot       = (uint8_t)s;
+                c.dev.func       = (uint8_t)f;
+                c.dev.vendor     = vendor;
+                c.dev.device     = pci_config_readw((uint8_t)b, (uint8_t)s, (uint8_t)f, 0x02u);
+                c.dev.class_code = cls;
+                c.dev.subclass   = sub;
+                c.dev.prog_if    = (uint8_t)((rc >> 8) & 0xFFu);
+                c.dev.rev_id     = (uint8_t)(rc & 0xFFu);
+                c.dev.irq        = pci_config_readb((uint8_t)b, (uint8_t)s, (uint8_t)f, PCI_CONFIG_INTERRUPT);
+                c.bar0           = pci_read_bar((uint8_t)b, (uint8_t)s, (uint8_t)f, 0);
+                c.score          = hda_score_controller(&c.dev);
+
+                int pos = count;
+                while (pos > 0 && cands[pos - 1].score < c.score) {
+                    cands[pos] = cands[pos - 1];
+                    pos--;
+                }
+                cands[pos] = c;
+                count++;
             }
         }
     }
-    return false;
+    return count;
 }
 
 static uint16_t hda_pick_ring_size(uint8_t reg_val, uint8_t *sz_bits_out) {
@@ -233,8 +262,11 @@ static uint16_t hda_pick_ring_size(uint8_t reg_val, uint8_t *sz_bits_out) {
 }
 
 static int hda_setup_corb_rirb(void) {
-    s_hda.cmd_frame_pa = vmm_alloc_frame();
-    if (!s_hda.cmd_frame_pa) return -1;
+    if (!s_hda.cmd_frame_pa) {
+        s_hda.cmd_frame_pa = vmm_alloc_frame();
+        if (!s_hda.cmd_frame_pa) return -1;
+    }
+    memset((void *)(uintptr_t)s_hda.cmd_frame_pa, 0, HDA_PAGE_BYTES);
 
     uint64_t corb_pa = s_hda.cmd_frame_pa;
     uint64_t rirb_pa = s_hda.cmd_frame_pa + 2048ull;
@@ -704,37 +736,38 @@ static void hda_set_all_dac_fmt(uint16_t fmt) {
     }
 }
 
-int hda_init(void) {
+static int hda_try_controller(const hda_pci_cand_t *cand) {
+    const pci_device_t *dev = &cand->dev;
+    const pci_bar_t *bar0 = &cand->bar0;
+    if (bar0->is_io || bar0->address == 0) return -2;
+
+    uint64_t saved_cmd_pa = s_hda.cmd_frame_pa;
     memset(&s_hda, 0, sizeof(s_hda));
     s_hda.volume = 80;
     s_hda.rate = 48000u;
+    s_hda.cmd_frame_pa = saved_cmd_pa;
 
-    pci_device_t dev;
-    pci_bar_t bar0;
-    if (!hda_find_pci(&dev, &bar0)) return -1;
-    if (bar0.is_io || bar0.address == 0) return -2;
+    uint64_t msz = bar0->size ? bar0->size : 0x4000u;
+    if (vmm_map_mmio_range(bar0->address, msz) != 0)
+        mmio_map(bar0->address, msz);
 
-    uint64_t msz = bar0.size ? bar0.size : 0x4000u;
-    if (vmm_map_mmio_range(bar0.address, msz) != 0)
-        mmio_map(bar0.address, msz);
-
-    pci_enable_bus_mastering(dev.bus, dev.slot, dev.func);
+    pci_enable_bus_mastering(dev->bus, dev->slot, dev->func);
     {
-        uint16_t cmd = pci_config_readw(dev.bus, dev.slot, dev.func, PCI_CONFIG_COMMAND);
-        pci_config_writew(dev.bus, dev.slot, dev.func, PCI_CONFIG_COMMAND, (uint16_t)(cmd | PCI_CMD_INT_DISABLE));
+        uint16_t cmd = pci_config_readw(dev->bus, dev->slot, dev->func, PCI_CONFIG_COMMAND);
+        pci_config_writew(dev->bus, dev->slot, dev->func, PCI_CONFIG_COMMAND, (uint16_t)(cmd | PCI_CMD_INT_DISABLE));
     }
     /* Clear TCSEL bits [2:0] to ensure TC0 */
-    uint8_t tcsel = pci_config_readb(dev.bus, dev.slot, dev.func, 0x44u);
-    pci_config_writeb(dev.bus, dev.slot, dev.func, 0x44u, (uint8_t)(tcsel & ~0x07u));
+    uint8_t tcsel = pci_config_readb(dev->bus, dev->slot, dev->func, 0x44u);
+    pci_config_writeb(dev->bus, dev->slot, dev->func, 0x44u, (uint8_t)(tcsel & ~0x07u));
 
-    s_hda.bus = dev.bus;
-    s_hda.slot = dev.slot;
-    s_hda.func = dev.func;
-    s_hda.irq = dev.irq;
-    s_hda.vendor = dev.vendor;
-    s_hda.device = dev.device;
-    s_hda.mmio_base = bar0.address;
-    s_hda.mmio = (volatile uint8_t *)(uintptr_t)bar0.address;
+    s_hda.bus = dev->bus;
+    s_hda.slot = dev->slot;
+    s_hda.func = dev->func;
+    s_hda.irq = dev->irq;
+    s_hda.vendor = dev->vendor;
+    s_hda.device = dev->device;
+    s_hda.mmio_base = bar0->address;
+    s_hda.mmio = (volatile uint8_t *)(uintptr_t)bar0->address;
 
     uint16_t gcap = hda_r16(HDA_REG_GCAP);
     s_hda.iss = (uint8_t)((gcap >> 8) & 0x0Fu);
@@ -773,7 +806,36 @@ int hda_init(void) {
             }
         }
     }
-    if (!codec_ok) return -7;
+    if (!codec_ok) {
+        if (s_hda.corb_active) {
+            hda_w8(HDA_REG_CORBCTL, 0u);
+            hda_w8(HDA_REG_RIRBCTL, 0u);
+            s_hda.corb_active = false;
+        }
+        return -7;
+    }
+    return 0;
+}
+
+int hda_init(void) {
+    memset(&s_hda, 0, sizeof(s_hda));
+    s_hda.volume = 80;
+    s_hda.rate = 48000u;
+
+    hda_pci_cand_t cands[HDA_MAX_CONTROLLERS];
+    int count = hda_find_pci_candidates(cands, HDA_MAX_CONTROLLERS);
+    if (count <= 0) return -1;
+
+    int rc = -1;
+    for (int i = 0; i < count; i++) {
+        rc = hda_try_controller(&cands[i]);
+        if (rc == 0) break;
+        serial_printf("[hda] skip %02X:%02X.%X (%04X:%04X) rc=%d\n",
+                      (unsigned)cands[i].dev.bus, (unsigned)cands[i].dev.slot,
+                      (unsigned)cands[i].dev.func, (unsigned)cands[i].dev.vendor,
+                      (unsigned)cands[i].dev.device, rc);
+    }
+    if (rc != 0) return rc;
 
     /* Allocate BDL frame and PCM DMA pages via vmm_alloc_frame() */
     s_hda.bdl_pa = vmm_alloc_frame();

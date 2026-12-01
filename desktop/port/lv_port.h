@@ -8,9 +8,18 @@
 void lv_port_init(asi_t *asi);
 void lv_port_tick_advance(uint32_t ms);
 
+#define LV_PORT_MAX_DIRTY 16
+
+typedef struct {
+    int x, y, w, h;
+} lv_port_rect_t;
+
 /* Biriken kirli dikdortgeni alir (ekran koordinati) ve sifirlar.
  * 1 = gecerli alan var, 0 = bu karede cizim yok (sunum gerekmez). */
 int  lv_port_take_dirty(int *x, int *y, int *w, int *h);
+
+/* En fazla max_rects ayrik kirli dikdortgeni dondurur ve sifirlar. */
+int  lv_port_take_dirty_list(lv_port_rect_t *out, int max_rects);
 
 void lv_port_set_resolution(int w, int h);
 

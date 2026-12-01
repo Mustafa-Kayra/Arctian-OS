@@ -8,13 +8,13 @@ uint32_t *scale_hq(const uint32_t *src, int sw, int sh, int dw, int dh) {
     if (!d) return 0;
     if (dw >= sw && dh >= sh) {
         for (int y = 0; y < dh; y++) {
-            int fy = ((2 * y + 1) * sh * 128) / dh - 128;
+            int fy = (int)(((2L * (long)y + 1L) * (long)sh * 128L) / (long)dh - 128L);
             if (fy < 0) fy = 0;
             if (fy > (sh - 1) * 256) fy = (sh - 1) * 256;
             int y0 = fy >> 8, ty = fy & 255;
             int y1 = y0 + 1 < sh ? y0 + 1 : y0;
             for (int x = 0; x < dw; x++) {
-                int fx = ((2 * x + 1) * sw * 128) / dw - 128;
+                int fx = (int)(((2L * (long)x + 1L) * (long)sw * 128L) / (long)dw - 128L);
                 if (fx < 0) fx = 0;
                 if (fx > (sw - 1) * 256) fx = (sw - 1) * 256;
                 int x0 = fx >> 8, tx = fx & 255;
@@ -224,14 +224,21 @@ void build_cursor(void) {
     if (S < 20) S = 20;
     if (S > 72) S = 72;
 
-    /* Kabuk yeniden kurulurken ekranla birlikte bu tuval de silinir; eski
-     * isaretciyi diri sanip erken donmek imleci hic cizmemek demekti
-     * (olcek ayni kalsa bile). Nesil farkinda isaretcileri unutuyoruz. */
-    if (s_gen != g_shell_gen) { s_cursor = 0; s_size = 0; s_gen = g_shell_gen; }
+    /* Imlec lv_indev_set_cursor() ile lv_layer_sys() katmanina tasinir;
+     * lv_obj_clean(lv_screen_active()) onu SILMEZ. Eskiden g_shell_gen
+     * degistiginde s_cursor=0 yapilinca eski imlec ekranda donup kaliyordu! */
+    if (s_gen != g_shell_gen) s_gen = g_shell_gen;
 
     if (s_cursor) {
-        if (s_size == S) return;          /* ayni olcek: yeniden kurma */
-        lv_obj_delete(s_cursor);          /* cozunurluk degisti: yenile */
+        if (s_size == S) {
+            lv_indev_t *indev = lv_port_get_indev();
+            if (indev) lv_indev_set_cursor(indev, s_cursor);
+            lv_obj_move_foreground(s_cursor);
+            return;
+        }
+        lv_indev_t *indev = lv_port_get_indev();
+        if (indev) lv_indev_set_cursor(indev, NULL);
+        lv_obj_delete(s_cursor);
         s_cursor = NULL;
     }
 

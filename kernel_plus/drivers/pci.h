@@ -23,6 +23,9 @@
 #define PCI_VENDOR_BOCHS    0x1234
 #define PCI_VENDOR_VIRTIO   0x1AF4
 #define PCI_VENDOR_QEMU     0x1B36
+#define PCI_VENDOR_VMWARE   0x15AD
+#define PCI_VENDOR_WINBOND  0x1050
+#define PCI_VENDOR_DEC      0x1011
 
 #define PCI_CLASS_DISPLAY        0x03
 #define PCI_SUBCLASS_VGA         0x00
@@ -107,6 +110,18 @@
 #define PCI_DEV_RTL8169          0x8169
 #define PCI_DEV_RTL8125          0x8125
 #define PCI_DEV_I225             0x15F3
+#define PCI_DEV_VMXNET3          0x07B0
+#define PCI_DEV_IGB_82576        0x10C9
+#define PCI_DEV_IGB_82580        0x150E
+#define PCI_DEV_IGB_I350         0x1521
+#define PCI_DEV_IGB_I210         0x1533
+#define PCI_DEV_IGB_I210_FIBER   0x1536
+#define PCI_DEV_IGB_I210_SERDES  0x1537
+#define PCI_DEV_IGB_I210_FLASH   0x157B
+#define PCI_DEV_IGB_I211         0x1539
+#define PCI_DEV_NE2K_RTL8029     0x8029
+#define PCI_DEV_NE2K_W89C940     0x0940
+#define PCI_DEV_DEC_21143        0x0019
 
 #define PCI_BAR_TYPE_IO          0x01
 #define PCI_BAR_TYPE_MEMORY     0x00
@@ -187,6 +202,10 @@ extern net_controller_t net_controllers[8];
 #define NET_TYPE_WIFI      2
 #define NET_TYPE_PCNET    3
 #define NET_TYPE_RTL8169  4
+#define NET_TYPE_VMXNET3  6
+#define NET_TYPE_IGB      7
+#define NET_TYPE_NE2K     8
+#define NET_TYPE_TULIP    9
 #define NET_TYPE_UNKNOWN   -1
 
 void pci_init(void);

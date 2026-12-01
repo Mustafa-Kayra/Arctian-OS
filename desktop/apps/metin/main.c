@@ -17,7 +17,7 @@
 #define MT_MAX       12
 #define MT_PATH      200
 #define MT_NAME      64
-#define MT_MAXBYTES  65536
+#define MT_MAXBYTES  524288
 #define MT_UNDO_MAX  24
 #define MT_SNAP_MAX  16384
 
@@ -278,9 +278,18 @@ static void sync_cur_buf(void) {
 
 static char *s_read_file(const char *path) {
     if (!A->fs || !A->fs->read_path || !A->mem || !path || !path[0]) return 0;
-    uint8_t *b = (uint8_t *)A->mem->alloc(MT_MAXBYTES + 1);
+    uint32_t cap = MT_MAXBYTES;
+    if (A->fs->stat) {
+        asi_stat_t st;
+        if (A->fs->stat(path, &st) == 0 && !st.is_dir) {
+            cap = st.size;
+            if (cap > MT_MAXBYTES) cap = MT_MAXBYTES;
+        }
+    }
+    uint8_t *b = (uint8_t *)A->mem->alloc((size_t)cap + 1u);
     if (!b) return 0;
-    uint32_t rd = A->fs->read_path(path, b, MT_MAXBYTES);
+    uint32_t rd = cap ? A->fs->read_path(path, b, cap) : 0;
+    if (rd > cap) rd = cap;
     b[rd] = 0;
     return (char *)b;
 }

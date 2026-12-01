@@ -39,6 +39,10 @@ void idt_init(void) {
     for (int i = 0; i < 32; i++) {
         idt_set_gate(i, isr_stub_table[i], 0x08, IDT_TRAP_GATE);
     }
+    /* IST1: #NMI (2) ve #DF (8) ayri 8 KB yigininda calissin (kernel stack
+     * overflow'da triple fault yerine guvenli tuzak dokumu). */
+    idt[2].ist = 1;
+    idt[8].ist = 1;
 
     // IRQ gates 32-47 (interrupt gates, auto-clears IF)
     for (int i = 0; i < 16; i++) {

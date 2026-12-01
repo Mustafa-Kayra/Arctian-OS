@@ -24,9 +24,71 @@ import sys
 
 AMOD_MAGIC = 0x444F4D41
 AMOD_ABI = 2
+AMOD_FLAG_LZ4 = 1 << 8
 SB_MAGIC = 0x54435241
 SB_VERSION = 1
 SECTOR = 512
+
+
+def _lz4_emit_len(out: bytearray, n: int):
+    while n >= 255:
+        out.append(255)
+        n -= 255
+    out.append(n)
+
+
+def lz4_compress_block(data: bytes) -> bytes:
+    """Ham LZ4 blok sikistirici (lz4 paketi varsa onu kullanir, yoksa saf Python)."""
+    try:
+        import lz4.block  # type: ignore
+        return lz4.block.compress(data, store_size=False)
+    except ImportError:
+        pass
+    n = len(data)
+    out = bytearray()
+    if n < 13:
+        out.append((n if n < 15 else 15) << 4)
+        if n >= 15:
+            _lz4_emit_len(out, n - 15)
+        out.extend(data)
+        return bytes(out)
+    ht = [-1] * 65536
+    ip = 0
+    anchor = 0
+    limit = n - 12
+    ml_limit = n - 5
+    mv = memoryview(data)
+    while ip <= limit:
+        v = int.from_bytes(mv[ip:ip + 4], "little")
+        h = ((v * 2654435761) >> 16) & 0xFFFF
+        ref = ht[h]
+        ht[h] = ip
+        if ref >= 0 and (ip - ref) <= 65535 and mv[ref:ref + 4] == mv[ip:ip + 4]:
+            ml = 4
+            while ip + ml < ml_limit and data[ref + ml] == data[ip + ml]:
+                ml += 1
+            lit_len = ip - anchor
+            tok_lit = lit_len if lit_len < 15 else 15
+            tok_ml = (ml - 4) if (ml - 4) < 15 else 15
+            out.append((tok_lit << 4) | tok_ml)
+            if lit_len >= 15:
+                _lz4_emit_len(out, lit_len - 15)
+            out.extend(mv[anchor:ip])
+            off = ip - ref
+            out.append(off & 0xFF)
+            out.append((off >> 8) & 0xFF)
+            if (ml - 4) >= 15:
+                _lz4_emit_len(out, (ml - 4) - 15)
+            ip += ml
+            anchor = ip
+        else:
+            ip += 1
+    lit_len = n - anchor
+    out.append((lit_len if lit_len < 15 else 15) << 4)
+    if lit_len >= 15:
+        _lz4_emit_len(out, lit_len - 15)
+    out.extend(mv[anchor:n])
+    return bytes(out)
 
 
 def cksum(data: bytes) -> int:
@@ -64,11 +126,13 @@ def elf_bss_size(path: str) -> int:
     return total
 
 
-def build_amod(name, mtype, load_addr, image, bss_size, flags=0):
+def build_amod(name, mtype, load_addr, image, bss_size, flags=0, checksum=None):
+    if checksum is None:
+        checksum = cksum(image)
     hdr = struct.pack(
         "<IHHIIIII32s16sI",
         AMOD_MAGIC, AMOD_ABI, mtype, load_addr, len(image), bss_size, 0,
-        cksum(image),
+        checksum,
         name.encode()[:31].ljust(32, b"\x00"),
         b"0.1".ljust(16, b"\x00"),
         flags,
@@ -76,13 +140,17 @@ def build_amod(name, mtype, load_addr, image, bss_size, flags=0):
     return hdr + b"\x00" * (SECTOR - len(hdr)) + image
 
 
-def build_efi_esp_img(bootx64_path: str, kernel_elf_path: str, out_img: str) -> int:
-    r"""FAT32 EFI System Partition imaji uretir (\EFI\BOOT\BOOTX64.EFI + \EFI\ARCTIAN\KERNEL.ELF)."""
+def build_efi_esp_img(bootx64_path: str, kernel_elf_path: str, out_img: str,
+                      extra_files=None) -> int:
+    r"""FAT32 EFI System Partition imaji uretir (\EFI\BOOT\BOOTX64.EFI + \EFI\ARCTIAN\KERNEL.ELF + canli moduller)."""
     for tool in ("mformat", "mmd", "mcopy"):
         if not shutil.which(tool):
             raise SystemExit(f"  HATA: UEFI ESP imaji icin '{tool}' (mtools) gerekli")
 
+    extra_files = extra_files or []
     need_bytes = os.path.getsize(bootx64_path) + os.path.getsize(kernel_elf_path) + 2 * 1024 * 1024
+    for src_path, _ in extra_files:
+        need_bytes += os.path.getsize(src_path)
     # FAT32 sartnamesi >= 65525 kume (cluster) gerektirir (~33 MB+); OVMF FatDxe
     # 32 MB altindaki zorlanmis FAT32 hacimlerini reddeder.
     mb = max(36, (need_bytes + (1024 * 1024 - 1)) // (1024 * 1024))
@@ -104,6 +172,8 @@ def build_efi_esp_img(bootx64_path: str, kernel_elf_path: str, out_img: str) -> 
     _run(["mcopy", "-o", "-i", out_img, bootx64_path, "::/EFI/BOOT/BOOTX64.EFI"])
     _run(["mcopy", "-o", "-i", out_img, bootx64_path, "::/EFI/ARCTIAN/BOOTX64.EFI"])
     _run(["mcopy", "-o", "-i", out_img, kernel_elf_path, "::/EFI/ARCTIAN/KERNEL.ELF"])
+    for src_path, fat_dst in extra_files:
+        _run(["mcopy", "-o", "-i", out_img, src_path, fat_dst])
     live_flag = out_img + ".livecd"
     with open(live_flag, "wb") as lf:
         lf.write(b"LIVE")
@@ -129,8 +199,8 @@ def build_iso(cfg, stage2, main_kernel, module_payloads, img_bytes=b"", hd_boot=
     stage1_iso = bytearray(read(cfg["boot"]["stage1_iso"]))
 
     payload = bytes(stage2) + main_kernel
-    if len(payload) > 0x20000:
-        raise SystemExit("  HATA: ISO boot payload stage1_iso 0x30000 sinirini asiyor (%d > 131072)" % len(payload))
+    if len(payload) > 0x40000:
+        raise SystemExit("  HATA: ISO boot payload stage1_iso 0x50000 sinirini asiyor (%d > 262144)" % len(payload))
     mag = stage1_iso.find(b"PBYT")
     if mag < 4:
         print("  UYARI: stage1_iso 'PBYT' isareti bulunamadi; ISO payload yamalanmadi")
@@ -175,6 +245,17 @@ def build_iso(cfg, stage2, main_kernel, module_payloads, img_bytes=b"", hd_boot=
         shutil.copyfile(dejavu_src, os.path.join(iso_root, "DEJAVU.TTF"))
         bundled.append(("DEJAVU.TTF", os.path.getsize(dejavu_src)))
 
+    unifont_src = _find_optional_file(
+        "ARCTIAN_FALLBACK_FONT",
+        [
+            "design/font/Unifont.otf",
+            "/usr/share/fonts/opentype/unifont/unifont.otf",
+        ],
+    )
+    if unifont_src:
+        shutil.copyfile(unifont_src, os.path.join(iso_root, "UNIFONT.OTF"))
+        bundled.append(("UNIFONT.OTF", os.path.getsize(unifont_src)))
+
     cacert_src = _find_optional_file(
         "ARCTIAN_CACERT_PEM",
         ["/etc/ssl/certs/ca-certificates.crt", "design/certs/cacert.pem"],
@@ -207,7 +288,12 @@ def build_iso(cfg, stage2, main_kernel, module_payloads, img_bytes=b"", hd_boot=
     tmp_iso = out_iso + ".part"
     if has_uefi:
         efi_img_path = os.path.join(iso_root, "efi.img")
-        efi_bytes = build_efi_esp_img(bootx64_src, kelf_src, efi_img_path)
+        esp_mods = []
+        for fname, _ in module_payloads:
+            src_p = os.path.join(iso_root, fname)
+            if os.path.isfile(src_p):
+                esp_mods.append((src_p, f"::/{fname.upper()}"))
+        efi_bytes = build_efi_esp_img(bootx64_src, kelf_src, efi_img_path, esp_mods)
         os.makedirs(os.path.join(iso_root, "EFI", "BOOT"), exist_ok=True)
         os.makedirs(os.path.join(iso_root, "EFI", "ARCTIAN"), exist_ok=True)
         shutil.copyfile(bootx64_src, os.path.join(iso_root, "EFI", "BOOT", "BOOTX64.EFI"))
@@ -297,12 +383,21 @@ def main():
     module_images = []
     module_entries = []
     module_payloads = []
+    use_lz4 = os.environ.get("ARCTIAN_LZ4") == "1"
     for m in cfg["modules"]:
         image = read(m["bin"])
         bss = elf_bss_size(m["elf"]) if m.get("elf") else 0
         load_addr = int(m["load_addr"], 16)
         flags = m.get("flags", 0)
-        disk = pad(build_amod(m["name"], m["type"], load_addr, image, bss, flags))
+        raw_cksum = cksum(image)
+        payload = image
+        if use_lz4:
+            comp = struct.pack("<I", len(image)) + lz4_compress_block(image)
+            if len(comp) < len(image):
+                payload = comp
+                flags |= AMOD_FLAG_LZ4
+                print(f"  LZ4     : {m['name']:<12} {len(image)} -> {len(payload)} byte")
+        disk = pad(build_amod(m["name"], m["type"], load_addr, payload, bss, flags, raw_cksum))
         sectors = len(disk) // SECTOR
         module_images.append((next_lba, disk))
         module_payloads.append((m.get("iso_name", m["name"] + ".bin"), disk))
@@ -311,7 +406,7 @@ def main():
                 "<32sHHIIIIIII",
                 m["name"].encode()[:31].ljust(32, b"\x00"),
                 m["type"], AMOD_ABI, flags, load_addr, next_lba, sectors,
-                len(image), 0, cksum(image),
+                len(payload), 0, raw_cksum,
             )
         )
         next_lba += sectors

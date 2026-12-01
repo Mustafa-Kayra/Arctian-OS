@@ -164,9 +164,10 @@ std::string find_font_file(const char* override_path) {
         }
     }
     static constexpr const char* kCandidates[] = {
-        "/design/font/DejaVuSans.ttf",
         "/usr/share/fonts/DejaVuSans.ttf",
+        "/design/font/DejaVuSans.ttf",
         "/usr/share/fonts/ttf-dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/Unifont.otf",
         "/mnt/c/Projects/cookie/yedek/design/font/DejaVuSans.ttf",
     };
     for (const char* p : kCandidates) {
@@ -693,12 +694,12 @@ void ArctianWpeBackend::handle_url_key(uint32_t key, uint32_t mods) {
         }
         return;
     }
-    if (key == 19 || key == 0xFF51) { // Left
+    if (key == 20 || key == 0xFF51) { // Left (KBD_KEY_LEFT == 20)
         cursor_pos_ = utf8_prev(url_, cursor_pos_);
         render_chrome();
         return;
     }
-    if (key == 20 || key == 0xFF53) { // Right
+    if (key == 19 || key == 0xFF53) { // Right (KBD_KEY_RIGHT == 19)
         cursor_pos_ = utf8_next(url_, cursor_pos_);
         render_chrome();
         return;

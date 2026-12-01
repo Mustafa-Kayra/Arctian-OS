@@ -4,8 +4,18 @@
 
 _Static_assert(CPU_MAX_APICS > 0, "CPU_MAX_APICS sifir olamaz");
 
+#define MSR_GS_BASE        0xC0000101u
+#define MSR_KERNEL_GS_BASE 0xC0000102u
+
 static percpu_t s_cpu[CPU_MAX_APICS];
 static uint32_t  s_count;
+static volatile uint32_t s_gs_ready;
+
+static inline void percpu_wrmsr64(uint32_t msr, uint64_t val) {
+    uint32_t lo = (uint32_t)val;
+    uint32_t hi = (uint32_t)(val >> 32);
+    __asm__ volatile ("wrmsr" :: "c"(msr), "a"(lo), "d"(hi) : "memory");
+}
 
 static inline void cpuid(uint32_t leaf, uint32_t sub, uint32_t r[4]) {
     __asm__ volatile ("cpuid"
@@ -67,6 +77,16 @@ void percpu_init(void) {
         if (percpu_by_apic(id)) continue;
         add_entry(id, false);
     }
+
+    percpu_bind_gs(0);
+    __atomic_store_n(&s_gs_ready, 1u, __ATOMIC_RELEASE);
+}
+
+void percpu_bind_gs(uint32_t index) {
+    if (index >= s_count) return;
+    uint64_t base = (uint64_t)(uintptr_t)&s_cpu[index];
+    percpu_wrmsr64(MSR_GS_BASE, base);
+    percpu_wrmsr64(MSR_KERNEL_GS_BASE, base);
 }
 
 percpu_t *percpu_by_apic(uint32_t apic_id) {
@@ -81,13 +101,23 @@ percpu_t *percpu_by_index(uint32_t index) {
 }
 
 percpu_t *percpu_self(void) {
+    if (__atomic_load_n(&s_gs_ready, __ATOMIC_ACQUIRE)) {
+        uint32_t idx;
+        __asm__ volatile ("movl %%gs:20, %0" : "=r"(idx));
+        if (idx < s_count) return &s_cpu[idx];
+    }
     /* Bilinmeyen APIC ID'de BSP'ye dusmuyoruz: cagiran acikca karar versin.
      * Sessiz dusme, yeni bir AP'nin BSP verisini ezmesine yol acabilir. */
     return percpu_by_apic(current_apic_id());
 }
 
 uint32_t percpu_self_index(void) {
-    percpu_t *p = percpu_self();
+    if (__atomic_load_n(&s_gs_ready, __ATOMIC_ACQUIRE)) {
+        uint32_t idx;
+        __asm__ volatile ("movl %%gs:20, %0" : "=r"(idx));
+        if (idx < s_count) return idx;
+    }
+    percpu_t *p = percpu_by_apic(current_apic_id());
     /* NULL'da 0 dondurmek BSP ile karisir; UINT32_MAX "bilinmiyor". */
     return p ? p->index : UINT32_MAX;
 }

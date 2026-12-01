@@ -105,6 +105,7 @@ int gpu_nvidia_probe(const gpu_pci_info_t *info, gpu_drv_t *out,
     uint64_t fb_phys = bar1_phys;
     int width = req_w, height = req_h, pitch = req_w * 4, bpp = 32;
     uint64_t vram_size = bar1_size;
+    bool fb_rgbx8 = false;
 
     if (arctian_bootinfo_valid(bi)) {
         fb_phys = (uint64_t)bi->fb_phys;
@@ -112,10 +113,29 @@ int gpu_nvidia_probe(const gpu_pci_info_t *info, gpu_drv_t *out,
         height  = (int)bi->height;
         pitch   = bi->pitch ? (int)bi->pitch : (width * 4);
         bpp     = bi->bpp ? (int)bi->bpp : 32;
-        if (vram_size == 0 && bi->fb_size) vram_size = bi->fb_size;
+        uint64_t bi_sz = (uint64_t)bi->fb_size;
+        if (bi->fb_phys == 0xFFFFFFFFu || arctian_bootinfo_is_uefi(bi)) {
+            const volatile uint32_t *ui32 = (const volatile uint32_t *)(uintptr_t)0x7100u;
+            if (ui32[0] == 0x49464555u && ui32[1] >= 0x60u) {
+                uint64_t uefi_fb = *(const volatile uint64_t *)(uintptr_t)(0x7100u + 0x50u);
+                uint64_t uefi_sz = *(const volatile uint64_t *)(uintptr_t)(0x7100u + 0x58u);
+                if (uefi_fb != 0 && (bi->fb_phys == 0xFFFFFFFFu || arctian_bootinfo_is_uefi(bi)))
+                    fb_phys = uefi_fb;
+                if (uefi_sz != 0 && (bi->fb_size == 0xFFFFFFFFu || arctian_bootinfo_is_uefi(bi)))
+                    bi_sz = uefi_sz;
+            }
+        }
+        if (bi->struct_size >= 0x1Cu) {
+            if (bi->format == ARCTIAN_PIXFMT_RGBX8 || bi->format == ARCTIAN_PIXFMT_RGBA8 ||
+                (bi->format == ARCTIAN_PIXFMT_UNKNOWN &&
+                 bi->red_mask == 0x000000FFu && bi->blue_mask == 0x00FF0000u)) {
+                fb_rgbx8 = true;
+            }
+        }
+        if (vram_size == 0 && bi_sz) vram_size = bi_sz;
     }
 
-    if (fb_phys == 0) return -2;
+    if (fb_phys == 0 || fb_phys == 0xFFFFFFFFull) return -2;
     if (vram_size == 0) vram_size = 64ull * 1024ull * 1024ull;
 
     uint64_t map_vram = vram_size;
@@ -146,6 +166,7 @@ int gpu_nvidia_probe(const gpu_pci_info_t *info, gpu_drv_t *out,
     out->pitch      = pitch;
     out->bpp        = bpp;
     out->wc_active  = vmm_pat_enabled() != 0;
+    out->rgbx8      = fb_rgbx8;
     out->page_count = 1;
     out->front_page = 0;
     out->page_stride_y = (uint32_t)height;

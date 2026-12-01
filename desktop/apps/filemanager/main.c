@@ -1,7 +1,7 @@
 #include "app.h"
 #include "adl_wolf.h"
 #include "lv_port.h"
-#include "png.h"
+#include "imgdec.h"
 #include "miniz.h"
 #include <stdint.h>
 
@@ -54,6 +54,7 @@ static int        list_w;
 static int        s_sort_count;
 static int        s_sort_desc;
 static int        s_usb_present;
+static int        s_usb_ejected;
 static int        s_prev_right;
 static int        s_prev_left;
 static int        s_selected_n;
@@ -76,6 +77,7 @@ static lv_obj_t *det_meta;
 static lv_obj_t *det_prev;
 static lv_obj_t *det_hint;
 static lv_obj_t *det_img;
+static lv_obj_t *det_zip_btn;
 static uint32_t *det_img_buf;
 static lv_obj_t *head_name;
 static lv_obj_t *head_count;
@@ -95,6 +97,7 @@ static int        s_history_n;
 static char       s_crumb_path[FM_CRUMBS][FM_PATH];
 static int        s_crumb_n;
 static lv_obj_t  *nav_btns[FM_NAV];
+static lv_obj_t  *s_usb_eject_btn;
 
 static lv_group_t *g_group;
 static void      (*g_prompt_ok)(const char *);
@@ -150,6 +153,8 @@ static void fm_update_sort_labels(void);
 static int  ent_vis(int i);
 static void fm_zip_compress_sel(void);
 static void fm_zip_extract_sel(void);
+static void fm_zip_preview_sel(void);
+static void fm_usb_eject_cb(lv_event_t *e);
 
 static const char *const NAV_PATH[FM_NAV] = {
     "C:", "C:/apps", "C:/indirilenler", "C:/belgeler", "C:/masaustu", "C:/logs", "D:"
@@ -224,8 +229,10 @@ static int is_text(const char *name) {
            ci_eq(e, "sh") || ci_eq(e, "ini") || ci_eq(e, "csv");
 }
 
-static int is_png_file(const char *name) {
-    return ci_eq(ext_of(name), "png");
+static int is_img_file(const char *name) {
+    const char *e = ext_of(name);
+    return ci_eq(e, "png") || ci_eq(e, "jpg") || ci_eq(e, "jpeg") ||
+           ci_eq(e, "gif") || ci_eq(e, "bmp");
 }
 
 static uint32_t type_color(const char *name) {
@@ -294,11 +301,15 @@ static int fm_path_is_usb(const char *path) {
 }
 
 static void fm_sync_usb(void) {
-    int present = 0;
+    int phys = 0;
     if (A && A->fs && A->fs->stat) {
         asi_stat_t st;
-        present = A->fs->stat("D:/", &st) == 0 && st.is_dir;
+        phys = A->fs->stat("D:/", &st) == 0 && st.is_dir;
     }
+    if (s_usb_ejected) {
+        if (!phys) s_usb_ejected = 0;
+    }
+    int present = (phys && !s_usb_ejected) ? 1 : 0;
     s_usb_present = present;
     if (!present && fm_path_is_usb(cwd)) {
         scpy(cwd, FM_PATH, "C:");
@@ -313,6 +324,35 @@ static void fm_sync_usb(void) {
         if (present) lv_obj_clear_flag(nav_btns[FM_NAV - 1], LV_OBJ_FLAG_HIDDEN);
         else lv_obj_add_flag(nav_btns[FM_NAV - 1], LV_OBJ_FLAG_HIDDEN);
     }
+    if (s_usb_eject_btn) {
+        if (present) lv_obj_clear_flag(s_usb_eject_btn, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(s_usb_eject_btn, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void fm_usb_eject_cb(lv_event_t *e) {
+    (void)e;
+    if (A && A->system && A->system->writeback) A->system->writeback();
+    s_usb_ejected = 1;
+    s_usb_present = 0;
+
+    int keep = 0;
+    for (int i = 0; i < s_history_n; i++) {
+        if (!fm_path_is_usb(s_history[i])) {
+            if (keep != i) scpy(s_history[keep], FM_PATH, s_history[i]);
+            keep++;
+        }
+    }
+    s_history_n = keep;
+
+    if (fm_path_is_usb(cwd)) {
+        scpy(cwd, FM_PATH, "C:");
+        sel = -1;
+        s_selected_n = 0;
+    }
+    arctian_notify("Dosya Yöneticisi", "USB bellek güvenli bir şekilde çıkarılabilir.");
+    refresh();
+    if (status_lbl) lv_label_set_text(status_lbl, "USB bellek güvenli çıkarıldı");
 }
 
 static int fm_count_children(const char *dir) {
@@ -340,15 +380,29 @@ static int fm_char_rank(const char *s, int *bytes) {
         }
         return 0x100 + c;
     }
-    *bytes = 2;
-    if (p[0] == 0xC3 && (p[1] == 0xA7 || p[1] == 0x87)) return 4;
-    if (p[0] == 0xC4 && (p[1] == 0x9F || p[1] == 0x9E)) return 9;
-    if (p[0] == 0xC4 && p[1] == 0xB1) return 11;
-    if (p[0] == 0xC4 && p[1] == 0xB0) return 12;
-    if (p[0] == 0xC3 && (p[1] == 0xB6 || p[1] == 0x96)) return 19;
-    if (p[0] == 0xC5 && (p[1] == 0x9F || p[1] == 0x9E)) return 23;
-    if (p[0] == 0xC3 && (p[1] == 0xBC || p[1] == 0x9C)) return 26;
-    return 0x1000 + ((int)p[0] << 8) + p[1];
+    if (!p[1]) { *bytes = 1; return 0x100 + p[0]; }
+    if ((p[0] & 0xE0) == 0xC0) {
+        *bytes = 2;
+        if (p[0] == 0xC3 && (p[1] == 0xA7 || p[1] == 0x87)) return 4;
+        if (p[0] == 0xC4 && (p[1] == 0x9F || p[1] == 0x9E)) return 9;
+        if (p[0] == 0xC4 && p[1] == 0xB1) return 11;
+        if (p[0] == 0xC4 && p[1] == 0xB0) return 12;
+        if (p[0] == 0xC3 && (p[1] == 0xB6 || p[1] == 0x96)) return 19;
+        if (p[0] == 0xC5 && (p[1] == 0x9F || p[1] == 0x9E)) return 23;
+        if (p[0] == 0xC3 && (p[1] == 0xBC || p[1] == 0x9C)) return 26;
+        return 0x1000 + ((int)p[0] << 8) + p[1];
+    }
+    if ((p[0] & 0xF0) == 0xE0 && p[2]) {
+        *bytes = 3;
+        return 0x10000 + ((int)(p[0] & 0x0F) << 12) + ((int)(p[1] & 0x3F) << 6) + (p[2] & 0x3F);
+    }
+    if ((p[0] & 0xF8) == 0xF0 && p[2] && p[3]) {
+        *bytes = 4;
+        return 0x20000 + ((int)(p[0] & 0x07) << 18) + ((int)(p[1] & 0x3F) << 12)
+             + ((int)(p[2] & 0x3F) << 6) + (p[3] & 0x3F);
+    }
+    *bytes = 1;
+    return 0x100 + p[0];
 }
 
 static int fm_tr_compare(const char *a, const char *b) {
@@ -669,7 +723,7 @@ static void clear_det_img(void) {
     det_img_buf = 0;
 }
 
-static void show_png_thumb(const char *full, uint32_t fsize) {
+static void show_img_thumb(const char *full, uint32_t fsize) {
     if (!A || !A->fs || !A->fs->read_path || !A->mem || !A->mem->alloc) return;
     if (fsize == 0 || fsize > 2u * 1024u * 1024u) {
         lv_label_set_text(det_prev, "Önizleme sınırı aşıldı (>2 MB)");
@@ -680,11 +734,12 @@ static void show_png_thumb(const char *full, uint32_t fsize) {
     uint32_t got = A->fs->read_path(full, raw, fsize);
     uint32_t *px = 0;
     int pw = 0, ph = 0;
-    int rc = (got == fsize) ? png_decode_argb(raw, fsize, A->mem->alloc, A->mem->free, &px, &pw, &ph) : -1;
+    const char *fmt = 0;
+    int rc = (got == fsize) ? imgdec_decode(raw, fsize, A->mem->alloc, A->mem->free, &px, &pw, &ph, &fmt) : -1;
     A->mem->free(raw);
     if (rc != 0 || !px || pw <= 0 || ph <= 0) {
         if (px) A->mem->free(px);
-        lv_label_set_text(det_prev, "PNG çözülemedi");
+        lv_label_set_text(det_prev, "Görsel çözülemedi");
         return;
     }
 
@@ -718,13 +773,20 @@ static void show_png_thumb(const char *full, uint32_t fsize) {
     u2s(nb, sizeof(nb), (uint32_t)pw); scpy(res, sizeof(res), nb);
     scat(res, sizeof(res), " x ");
     u2s(nb, sizeof(nb), (uint32_t)ph); scat(res, sizeof(res), nb);
-    scat(res, sizeof(res), " px PNG");
+    scat(res, sizeof(res), " px ");
+    scat(res, sizeof(res), fmt ? fmt : "Görsel");
     lv_label_set_text(det_prev, res);
+}
+
+static void det_zip_btn_cb(lv_event_t *e) {
+    (void)e;
+    fm_zip_preview_sel();
 }
 
 static void update_detail(void) {
     if (!det_name) return;
     clear_det_img();
+    if (det_zip_btn) lv_obj_add_flag(det_zip_btn, LV_OBJ_FLAG_HIDDEN);
     int n = s_selected_n;
     int single = sel >= 0 && sel < ent_n && n == 1;
     if (!single) {
@@ -779,8 +841,13 @@ static void update_detail(void) {
 
     char full[FM_PATH];
     path_child(cwd, en->rel, 0, full, sizeof(full));
-    if (is_png_file(en->name)) {
-        show_png_thumb(full, en->size);
+    if (is_img_file(en->name)) {
+        show_img_thumb(full, en->size);
+        return;
+    }
+    if (ci_eq(ext_of(en->name), "zip")) {
+        lv_label_set_text(det_prev, "ZIP arşivi — içeriği görmek için tıklayın.");
+        if (det_zip_btn) lv_obj_clear_flag(det_zip_btn, LV_OBJ_FLAG_HIDDEN);
         return;
     }
     if (!is_text(en->name)) { lv_label_set_text(det_prev, "Önizleme yok"); return; }
@@ -1342,6 +1409,7 @@ static void fm_menu_action_cb(lv_event_t *e) {
         case 9: fm_zip_extract_sel(); break;
         case 10: props_cb(0); break;
         case 11: do_paste(); break;
+        case 12: fm_zip_preview_sel(); break;
     }
 }
 
@@ -1445,7 +1513,10 @@ static void fm_menu_show(int x, int y, int empty_space) {
         fm_menu_add_item(context_menu, "Taşı", "Ctrl+X", 5, has_sel, 0);
         fm_menu_separator(context_menu);
         fm_menu_add_item(context_menu, "ZIP olarak sıkıştır", "", 8, has_sel, 0);
-        if (is_zip) fm_menu_add_item(context_menu, "ZIP'i buraya çıkar", "", 9, 1, 0);
+        if (is_zip) {
+            fm_menu_add_item(context_menu, "ZIP İçeriğini Gör", "", 12, 1, 0);
+            fm_menu_add_item(context_menu, "ZIP'i buraya çıkar", "", 9, 1, 0);
+        }
         fm_menu_add_item(context_menu, "Özellikler", "", 10, has_sel, 0);
         fm_menu_separator(context_menu);
         fm_menu_add_item(context_menu, "Sil", "Del", 6, has_sel, 0);
@@ -1652,6 +1723,11 @@ static void build_ui(lv_obj_t *win) {
     lv_obj_set_style_pad_bottom(side_heading, 8, 0);
     for (int i = 0; i < FM_NAV; i++) nav_btns[i] = mk_nav(ui_side, NAV_LABEL[i], NAV_PATH[i]);
 
+    s_usb_eject_btn = mk_btn(ui_side, "USB Güvenli Çıkar", LV_PCT(100), 30, FM_RAISED, fm_usb_eject_cb, 0);
+    lv_obj_set_style_border_width(s_usb_eject_btn, 1, 0);
+    lv_obj_set_style_border_color(s_usb_eject_btn, lv_color_hex(FM_BORDER), 0);
+    lv_obj_add_flag(s_usb_eject_btn, LV_OBJ_FLAG_HIDDEN);
+
     table_head = lv_obj_create(win);
     lv_obj_remove_style_all(table_head);
     lv_obj_set_size(table_head, list_w, head_h);
@@ -1764,6 +1840,9 @@ static void build_ui(lv_obj_t *win) {
     fm_style_font(det_prev, fm_font_small ? fm_font_small : fm_text_font());
     lv_label_set_long_mode(det_prev, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(det_prev, LV_PCT(100));
+
+    det_zip_btn = mk_btn(ui_det, "ZIP İçeriğini Gör", LV_PCT(100), 32, FM_ACCENT, det_zip_btn_cb, 0);
+    lv_obj_add_flag(det_zip_btn, LV_OBJ_FLAG_HIDDEN);
 
     ui_st = lv_obj_create(win);
     lv_obj_remove_style_all(ui_st);
@@ -2057,9 +2136,135 @@ static void fm_zip_extract_sel(void) {
     }
 }
 
+static lv_obj_t *s_props_ov = 0;
+static lv_obj_t *s_zip_ov = 0;
+
 static void props_close_cb(lv_event_t *e) {
     lv_obj_t *ov = (lv_obj_t *)lv_event_get_user_data(e);
-    if (ov) lv_obj_delete(ov);
+    if (!ov) return;
+    if (ov == s_props_ov) s_props_ov = 0;
+    if (ov == s_zip_ov) s_zip_ov = 0;
+    lv_obj_delete(ov);
+}
+
+static void fm_zip_preview_sel(void) {
+    if (sel < 0 || sel >= ent_n || ents[sel].is_dir || !A || !A->mem || !A->mem->alloc) return;
+    char zfull[FM_PATH];
+    path_child(cwd, ents[sel].rel, 0, zfull, sizeof(zfull));
+
+    const int max_entries = 64;
+    mz_zip_info_t *info = (mz_zip_info_t *)A->mem->alloc((size_t)max_entries * sizeof(mz_zip_info_t));
+    if (!info) return;
+    int tot = 0;
+    if (mz_zip_list(A, zfull, info, max_entries, &tot) != 0) {
+        A->mem->free(info);
+        if (status_lbl) lv_label_set_text(status_lbl, "ZIP içeriği okunamadı");
+        return;
+    }
+
+    if (s_zip_ov) { lv_obj_t *old = s_zip_ov; s_zip_ov = 0; lv_obj_delete(old); }
+    lv_obj_t *ov = lv_obj_create(lv_screen_active());
+    s_zip_ov = ov;
+    lv_obj_remove_style_all(ov);
+    lv_obj_set_style_bg_color(ov, lv_color_hex(0), 0);
+    lv_obj_set_style_bg_opa(ov, 150, 0);
+    lv_obj_set_size(ov, LV_PCT(100), LV_PCT(100));
+    lv_obj_align(ov, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_add_flag(ov, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(ov, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *p = lv_obj_create(ov);
+    lv_obj_remove_style_all(p);
+    lv_obj_set_size(p, 560, 400);
+    lv_obj_center(p);
+    lv_obj_set_style_bg_color(p, lv_color_hex(ADL_SURFACE), 0);
+    lv_obj_set_style_bg_opa(p, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(p, 14, 0);
+    lv_obj_set_style_border_width(p, 1, 0);
+    lv_obj_set_style_border_color(p, lv_color_hex(ADL_BORDER), 0);
+    lv_obj_set_style_pad_all(p, 18, 0);
+    lv_obj_set_style_pad_row(p, 10, 0);
+    lv_obj_set_flex_flow(p, LV_FLEX_FLOW_COLUMN);
+    lv_obj_remove_flag(p, LV_OBJ_FLAG_SCROLLABLE);
+
+    char hdr[160], nb[12];
+    scpy(hdr, sizeof(hdr), "ZIP İçeriği — ");
+    scat(hdr, sizeof(hdr), ents[sel].name);
+    scat(hdr, sizeof(hdr), " (");
+    u2s(nb, sizeof(nb), (uint32_t)tot);
+    scat(hdr, sizeof(hdr), nb);
+    scat(hdr, sizeof(hdr), " öge)");
+    lv_obj_t *tl = lv_label_create(p);
+    lv_label_set_text(tl, hdr);
+    lv_label_set_long_mode(tl, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(tl, LV_PCT(100));
+    lv_obj_set_style_text_color(tl, lv_color_hex(ADL_TEXT), 0);
+    fm_style_font(tl, fm_heading_font());
+
+    lv_obj_t *lst = lv_obj_create(p);
+    lv_obj_remove_style_all(lst);
+    lv_obj_set_width(lst, LV_PCT(100));
+    lv_obj_set_flex_grow(lst, 1);
+    lv_obj_set_style_bg_color(lst, lv_color_hex(FM_WINDOW), 0);
+    lv_obj_set_style_bg_opa(lst, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(lst, 8, 0);
+    lv_obj_set_style_border_width(lst, 1, 0);
+    lv_obj_set_style_border_color(lst, lv_color_hex(FM_BORDER), 0);
+    lv_obj_set_style_pad_all(lst, 8, 0);
+    lv_obj_set_style_pad_row(lst, 4, 0);
+    lv_obj_set_flex_flow(lst, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scroll_dir(lst, LV_DIR_VER);
+
+    int lim = tot < max_entries ? tot : max_entries;
+    if (lim == 0) {
+        lv_obj_t *el = lv_label_create(lst);
+        lv_label_set_text(el, "Arşiv boş.");
+        lv_obj_set_style_text_color(el, lv_color_hex(FM_SECONDARY), 0);
+        fm_style_font(el, fm_text_font());
+    } else {
+        for (int i = 0; i < lim; i++) {
+            lv_obj_t *r = lv_obj_create(lst);
+            lv_obj_remove_style_all(r);
+            lv_obj_set_size(r, LV_PCT(100), 24);
+            lv_obj_set_flex_flow(r, LV_FLEX_FLOW_ROW);
+            lv_obj_set_flex_align(r, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            lv_obj_set_style_pad_column(r, 8, 0);
+            lv_obj_remove_flag(r, LV_OBJ_FLAG_SCROLLABLE);
+
+            lv_obj_t *nl = lv_label_create(r);
+            lv_label_set_text(nl, info[i].name);
+            lv_label_set_long_mode(nl, LV_LABEL_LONG_DOT);
+            lv_obj_set_flex_grow(nl, 1);
+            lv_obj_set_style_text_color(nl, lv_color_hex(info[i].is_dir ? 0x60A5FA : ADL_TEXT), 0);
+            fm_style_font(nl, fm_font_small ? fm_font_small : fm_text_font());
+
+            char sz[24];
+            if (info[i].is_dir) scpy(sz, sizeof(sz), "Klasör");
+            else human(sz, sizeof(sz), info[i].uncomp_size);
+            lv_obj_t *sl = lv_label_create(r);
+            lv_label_set_text(sl, sz);
+            lv_obj_set_style_text_color(sl, lv_color_hex(FM_SECONDARY), 0);
+            fm_style_font(sl, fm_font_small ? fm_font_small : fm_text_font());
+        }
+        if (tot > max_entries) {
+            lv_obj_t *ml = lv_label_create(lst);
+            lv_label_set_text(ml, "... (ilk 64 öge gösteriliyor)");
+            lv_obj_set_style_text_color(ml, lv_color_hex(FM_TERTIARY), 0);
+            fm_style_font(ml, fm_font_small ? fm_font_small : fm_text_font());
+        }
+    }
+    A->mem->free(info);
+
+    lv_obj_t *b = lv_button_create(p);
+    lv_obj_set_size(b, 110, 34);
+    lv_obj_set_style_radius(b, 8, 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(ADL_ACCENT), 0);
+    lv_obj_add_event_cb(b, props_close_cb, LV_EVENT_CLICKED, ov);
+    lv_obj_t *bl = lv_label_create(b);
+    lv_label_set_text(bl, "Kapat");
+    lv_obj_set_style_text_color(bl, lv_color_hex(0xFFFFFF), 0);
+    fm_style_font(bl, fm_text_font());
+    lv_obj_center(bl);
 }
 
 static void props_show(void) {
@@ -2075,7 +2280,9 @@ static void props_show(void) {
     int have = 0;
     if (A && A->fs && A->fs->stat) have = (A->fs->stat(full, &st) == 0);
 
+    if (s_props_ov) { lv_obj_t *old = s_props_ov; s_props_ov = 0; lv_obj_delete(old); }
     lv_obj_t *ov = lv_obj_create(lv_screen_active());
+    s_props_ov = ov;
     lv_obj_remove_style_all(ov);
     lv_obj_set_style_bg_color(ov, lv_color_hex(0), 0);
     lv_obj_set_style_bg_opa(ov, 150, 0);
@@ -2376,12 +2583,11 @@ static void fm_del_cb(lv_event_t *e) {
     (void)e;
     prompt_close();
     fm_menu_close();
+    if (s_props_ov) { lv_obj_t *ov = s_props_ov; s_props_ov = 0; lv_obj_delete(ov); }
+    if (s_zip_ov) { lv_obj_t *ov = s_zip_ov; s_zip_ov = 0; lv_obj_delete(ov); }
     clear_det_img();
     if (input_timer) { lv_timer_delete(input_timer); input_timer = 0; }
     if (relayout_timer) { lv_timer_delete(relayout_timer); relayout_timer = 0; }
-    if (fm_font) { lv_tiny_ttf_destroy(fm_font); fm_font = 0; }
-    if (fm_font_small) { lv_tiny_ttf_destroy(fm_font_small); fm_font_small = 0; }
-    if (fm_font_bold) { lv_tiny_ttf_destroy(fm_font_bold); fm_font_bold = 0; }
     if (A && A->mem && A->mem->free) {
         if (ents) A->mem->free(ents);
         if (rows) A->mem->free(rows);
@@ -2390,9 +2596,10 @@ static void fm_del_cb(lv_event_t *e) {
     ents = 0; rows = 0; s_multi = 0; ent_cap = 0;
     path_lbl = 0; crumb_box = 0; table_head = 0; list_box = 0; ui_tb = 0; back_btn = 0;
     context_menu = 0; context_backdrop = 0; fm_body = 0; ui_side = 0; ui_det = 0; ui_st = 0;
-    status_lbl = 0; det_name = 0; det_meta = 0; det_prev = 0; det_hint = 0;
+    status_lbl = 0; det_name = 0; det_meta = 0; det_prev = 0; det_hint = 0; det_zip_btn = 0;
     head_name = 0; head_count = 0;
     for (int i = 0; i < FM_NAV; i++) nav_btns[i] = 0;
+    s_usb_eject_btn = 0; s_usb_ejected = 0;
     s_search = 0; s_rec_btn = 0; s_search_rec = 0; s_filter[0] = 0;
     s_drag_i = -1; s_drag_on = 0; s_cut = 0; s_empty_lbl = 0;
     s_history_n = 0; s_selected_n = 0; s_usb_poll_ticks = 0;
@@ -2403,9 +2610,9 @@ static void fm_del_cb(lv_event_t *e) {
 void app_entry(lv_obj_t *win, asi_t *asi) {
     A = asi;
     fm_body = win;
-    fm_font = lv_tiny_ttf_create_data(font_plex, font_plex_len, 14);
-    fm_font_small = lv_tiny_ttf_create_data(font_plex, font_plex_len, 12);
-    fm_font_bold = lv_tiny_ttf_create_data(font_plex_sb, font_plex_sb_len, 16);
+    if (!fm_font) fm_font = lv_tiny_ttf_create_data(font_plex, font_plex_len, 14);
+    if (!fm_font_small) fm_font_small = lv_tiny_ttf_create_data(font_plex, font_plex_len, 12);
+    if (!fm_font_bold) fm_font_bold = lv_tiny_ttf_create_data(font_plex_sb, font_plex_sb_len, 16);
     fm_ensure_cap(FM_CAP_INIT);
 
     lv_obj_t *shell = lv_obj_get_parent(win);
@@ -2444,7 +2651,7 @@ void app_entry(lv_obj_t *win, asi_t *asi) {
     }
 
     sel = -1; s_last_sel = -1; s_selected_n = 0; s_history_n = 0;
-    s_sort_count = 0; s_sort_desc = 0; s_usb_poll_ticks = 0;
+    s_sort_count = 0; s_sort_desc = 0; s_usb_poll_ticks = 0; s_usb_ejected = 0;
     s_prev_right = 0; s_prev_left = 0; s_op_n = 0; s_cut = 0;
     s_search_rec = 0; s_filter[0] = 0; ent_n = 0;
     scpy(cwd, FM_PATH, "C:");

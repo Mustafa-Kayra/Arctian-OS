@@ -222,12 +222,17 @@ static int add_entry(const char *path, const char *when)
     if (!path[0] || path[0] == '#') return 0;      /* yorum/bos satir */
     for (int i = 1; i < g_n; i++)                  /* tekrar: basi kaydir, aradakini sil */
         if (wolf_streq(g_path[i], path)) {
+            int k0 = g_kind[i];
+            char p0[PLEN];
+            wolf_strcpy(p0, PLEN, path);
             for (int k = i; k > 0; k--) {
                 wolf_strcpy(g_path[k], PLEN, g_path[k - 1]);
                 wolf_strcpy(g_when[k], 20, g_when[k - 1]);
                 g_kind[k] = g_kind[k - 1];
             }
+            wolf_strcpy(g_path[0], PLEN, p0);
             wolf_strcpy(g_when[0], 20, when);
+            g_kind[0] = k0;
             return 1;
         }
     if (wolf_streq(g_path[0], path)) { wolf_strcpy(g_when[0], 20, when); return 1; }

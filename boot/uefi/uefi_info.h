@@ -20,6 +20,18 @@
 /* "UEFI" - kucuk uclu okununca 'U' en dusuk baytta. */
 #define ARCTIAN_UEFIINFO_MAGIC 0x49464555u
 
+#define ARCTIAN_UEFI_FLAG_LIVECD (1u << 0)
+
+#define ARCTIAN_UEFI_LIVE_MOD_MAX     3u
+#define ARCTIAN_UEFI_MOD_INSTALL      0u
+#define ARCTIAN_UEFI_MOD_KPLUS        1u
+#define ARCTIAN_UEFI_MOD_DESKTOP      2u
+
+typedef struct {
+    uint64_t phys_addr;
+    uint64_t size;
+} arctian_uefi_live_mod_t;
+
 typedef struct {
     uint32_t magic;             /* 0x00 ARCTIAN_UEFIINFO_MAGIC */
     uint32_t struct_size;       /* 0x04 sizeof(arctian_uefiinfo_t) */
@@ -34,19 +46,24 @@ typedef struct {
     uint64_t kernel_base;       /* 0x38 okunan dosyanin havuz adresi */
     uint64_t kernel_size;       /* 0x40 dosya boyu (bayt) */
     uint32_t secureboot;        /* 0x48 SecureBoot degiskeni (0/1) */
-    uint32_t _pad0;             /* 0x4C */
+    uint32_t flags;             /* 0x4C ARCTIAN_UEFI_FLAG_* */
     uint64_t fb_phys;           /* 0x50 tam 64-bit GOP FrameBufferBase */
     uint64_t fb_size;           /* 0x58 tam 64-bit GOP FrameBufferSize */
+    arctian_uefi_live_mod_t live_mods[ARCTIAN_UEFI_LIVE_MOD_MAX]; /* 0x60..0x8F */
 } arctian_uefiinfo_t;
 
-_Static_assert(sizeof(arctian_uefiinfo_t) == 0x60,
-               "uefi_info 0x7100-0x7160 arasina sigmali");
+_Static_assert(sizeof(arctian_uefiinfo_t) == 0x90,
+               "uefi_info 0x7100-0x7190 arasina sigmali");
 _Static_assert(__builtin_offsetof(arctian_uefiinfo_t, memmap_key) == 0x20,
                "memmap_key sabit yerinde kalmali");
+_Static_assert(__builtin_offsetof(arctian_uefiinfo_t, flags) == 0x4C,
+               "flags 0x714C adresinde olmali");
 _Static_assert(__builtin_offsetof(arctian_uefiinfo_t, fb_phys) == 0x50,
                "fb_phys 0x7150 adresinde olmali");
 _Static_assert(__builtin_offsetof(arctian_uefiinfo_t, fb_size) == 0x58,
                "fb_size 0x7158 adresinde olmali");
+_Static_assert(__builtin_offsetof(arctian_uefiinfo_t, live_mods) == 0x60,
+               "live_mods 0x7160 adresinde olmali");
 
 static inline arctian_uefiinfo_t *arctian_uefiinfo(void) {
     return (arctian_uefiinfo_t *)(uintptr_t)ARCTIAN_UEFIINFO_ADDR;

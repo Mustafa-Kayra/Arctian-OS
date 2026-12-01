@@ -1,21 +1,21 @@
-# Arctian OS 1.1
+# Arctian OS 1.2
 
 **x86_64 mimarisi için sıfırdan yazılmış, Hibrit BIOS + UEFI önyüklemeli, çok çekirdekli (SMP) masaüstü işletim sistemi.**
 
-Kendi önyükleyicisi (MBR / El Torito / UEFI PE-COFF), kendi 64-bit çekirdeği, **65.536** dosyaya ölçeklenen çoklu-extent **AFS v7** dosya sistemi, **xHCI USB 3.0 + FAT32 RW / exFAT**, kendi **IPv4/IPv6 + TCP NewReno + TLS 1.3** ağ yığını, **VirtIO / Intel / NVIDIA / BGA (VBoxVGA/VMSVGA)** ekran sürücüleri, **Intel HDA / VirtIO-Sound / AC'97** ses + Ring-3 POSIX `/dev/dsp` altyapısı, **LVGL** tabanlı 100% UTF-8 Türkçe masaüstü kabuğu ve **Ring-3 POSIX ELF64 + `.wlf`** uygulama yalıtım katmanı tek depoda, harici bir çekirdek veya Linux katmanı olmadan sıfırdan geliştirilmiştir.
+Kendi önyükleyicisi (MBR / El Torito / UEFI PE-COFF + Live-USB RAMDisk), kendi 64-bit çekirdeği (`CR0.WP` + `NX` + `IST1` + RO-ELF Sayfa Önbelleği), **65.536** dosyaya ölçeklenen çoklu-extent **AFS v7** dosya sistemi (`afs_write_at` + atomik değişim), **xHCI USB 3.0 + FAT32 RW / exFAT**, kendi **IPv4/IPv6 + 128 KB TCP + USB CDC-ECM/RNDIS Tethering + TLS 1.3** ağ yığını, **VirtIO / Intel / NVIDIA / BGA (VBoxVGA/VMSVGA)** ekran sürücüleri, **Intel HDA / VirtIO-Sound / AC'97** ses + Ring-3 POSIX `/dev/dsp` altyapısı, **60 FPS LVGL** tabanlı %100 UTF-8 Türkçe masaüstü kabuğu ve **Ring-3 POSIX ELF64 + `.wlf`** uygulama yalıtım katmanı tek depoda, harici bir çekirdek veya Linux katmanı olmadan sıfırdan geliştirilmiştir.
 
-**Sürüm: 1.1** — tek kaynak: [`version.json`](version.json)
+**Sürüm: 1.2** — tek kaynak: [`version.json`](version.json)
 
-[![İndir — GitHub Releases (Arctian OS 1.1 ISO)](https://img.shields.io/badge/İndir-GitHub%20Releases%20(Hibrit%20BIOS%20%2B%20UEFI%20ISO)-0ea5e9?style=for-the-badge&logo=github)](https://github.com/withermen/Arctian-OS/releases/latest)
+[![İndir — GitHub Releases (Arctian OS 1.2 ISO)](https://img.shields.io/badge/İndir-GitHub%20Releases%20(Hibrit%20BIOS%20%2B%20UEFI%20ISO)-0ea5e9?style=for-the-badge&logo=github)](https://github.com/withermen/Arctian-OS/releases/latest)
 [![Mimari](https://img.shields.io/badge/Mimari-x86__64%20SMP-1e293b?style=for-the-badge)](docs/mimari.md)
 [![Lisans](https://img.shields.io/badge/Lisans-CC%20BY%204.0-22c55e?style=for-the-badge)](LICENSE)
 
-![Arctian OS 1.1 Showcase](docs/media/00_hero_banner.png)
+![Arctian OS 1.2 Showcase](docs/media/00_hero_banner.png)
 
 > **Doğrudan İndir & İncele ([GitHub Releases — `latest`](https://github.com/withermen/Arctian-OS/releases/latest)):**
-> Derlemeyle uğraşmadan doğrudan önyüklenebilir **`arctian-1.1.iso`** (Hibrit BIOS + UEFI ve Dual-Boot kurulum ISO'su), **`arctian-1.1-debug.iso`** (kurulumsuz, tek komutla doğrudan masaüstüne açılan önizleme ISO'su), çalışan sistem demo videosu (**`arctian-1.1-demo.mp4`**) ve **`SHA256SUMS.txt`** dosyalarını GitHub Releases sayfasından indirebilirsiniz.
+> Derlemeyle uğraşmadan doğrudan önyüklenebilir **`arctian-1.2.iso`** (Hibrit BIOS + UEFI ve Dual-Boot kurulum ISO'su), **`arctian-1.2-debug.iso`** (kurulumsuz, tek komutla doğrudan masaüstüne açılan önizleme ISO'su), **imzalı `1.1 → 1.2` OTA güncelleme paketi (`update.txt`)** ve **`SHA256SUMS.txt`** dosyalarını GitHub Releases sayfasından indirebilirsiniz.
 >
-> *Not:* Yayın ISO'sunda (`arctian-1.1.iso`) **"Canlı Masaüstünü Dene"** (*Try Live Desktop*) düğmesi yoktur; doğrudan grafiksel BIOS/UEFI + Dual-Boot kurulum sihirbazına açılır. Kurulum yapmadan masaüstünü tek komutla görmek için **`arctian-1.1-debug.iso`** kullanın.
+> *Not:* Yayın ISO'sunda (`arctian-1.2.iso`) **"Canlı Masaüstünü Dene"** (*Try Live Desktop*) düğmesi yoktur; doğrudan grafiksel BIOS/UEFI + Dual-Boot kurulum sihirbazına açılır. Kurulum yapmadan masaüstünü tek komutla görmek için **`arctian-1.2-debug.iso`** kullanın.
 
 ---
 
@@ -37,39 +37,39 @@ Aşağıdaki tüm ekran görüntüleri doğrudan QEMU üzerinde çalışan Arcti
 
 ## Kendin 30 Saniyede Test Et
 
-[GitHub Releases](https://github.com/withermen/Arctian-OS/releases/latest) üzerinden ISO'yu indirip aşağıdaki tek satırlık komutlarla **Arctian OS 1.1**'i kendi makinenizde doğrudan başlatabilirsiniz.
+[GitHub Releases](https://github.com/withermen/Arctian-OS/releases/latest) üzerinden ISO'yu indirip aşağıdaki tek satırlık komutlarla **Arctian OS 1.2**'yi kendi makinenizde doğrudan başlatabilirsiniz.
 
 ### 1. QEMU (BIOS — Hızlı Masaüstü Önizlemesi veya Tam Kurulum)
 
-**Debug ISO (`arctian-1.1-debug.iso`)** kurulumu atlayıp doğrudan masaüstünü açar; **Release ISO (`arctian-1.1.iso`)** ise en az **5.0 GiB** hedef disk üzerinde grafiksel BIOS/UEFI + Dual-Boot kurulum sihirbazını başlatır ("Canlı Masaüstünü Dene" düğmesi bulunmaz):
+**Debug ISO (`arctian-1.2-debug.iso`)** kurulumu atlayıp doğrudan masaüstünü açar; **Release ISO (`arctian-1.2.iso`)** ise en az **5.0 GiB** hedef disk üzerinde grafiksel BIOS/UEFI + Dual-Boot kurulum sihirbazını başlatır ("Canlı Masaüstünü Dene" düğmesi bulunmaz):
 
 ```sh
 # Seçenek A — Hızlı önizleme (kurulum adımını atlayıp doğrudan masaüstüne açılır):
-qemu-system-x86_64 -cdrom arctian-1.1-debug.iso -boot d -m 2048M -smp 4 -vga none -device virtio-gpu-pci -nic user,model=virtio-net-pci -device intel-hda -device hda-duplex -serial stdio
+qemu-system-x86_64 -cdrom arctian-1.2-debug.iso -boot d -m 2048M -smp 4 -vga none -device virtio-gpu-pci -nic user,model=virtio-net-pci -device intel-hda -device hda-duplex -serial stdio
 
 # Seçenek B — Release ISO ile tam grafiksel kurulum (8 GB hedef disk ile):
-qemu-img create -f raw arctian-disk.img 8G && qemu-system-x86_64 -cdrom arctian-1.1.iso -drive file=arctian-disk.img,format=raw -boot d -m 2048M -smp 4 -vga none -device virtio-gpu-pci -nic user,model=virtio-net-pci -device intel-hda -device hda-duplex -serial stdio
+qemu-img create -f raw arctian-disk.img 8G && qemu-system-x86_64 -cdrom arctian-1.2.iso -drive file=arctian-disk.img,format=raw -boot d -m 2048M -smp 4 -vga none -device virtio-gpu-pci -nic user,model=virtio-net-pci -device intel-hda -device hda-duplex -serial stdio
 ```
 
 ### 2. QEMU (UEFI / OVMF)
 
-`arctian-1.1.iso` çift El Torito + ISOHybrid GPT düzeniyle hem BIOS hem UEFI'den doğrudan önyüklenir (`OVMF_CODE.fd` yolu dağıtıma göre `/usr/share/OVMF/OVMF_CODE_4M.fd` veya `/usr/share/edk2/x64/OVMF_CODE.4m.fd` olabilir):
+`arctian-1.2.iso` çift El Torito + ISOHybrid GPT düzeniyle hem BIOS hem UEFI'den doğrudan önyüklenir (`OVMF_CODE.fd` yolu dağıtıma göre `/usr/share/OVMF/OVMF_CODE_4M.fd` veya `/usr/share/edk2/x64/OVMF_CODE.4m.fd` olabilir):
 
 ```sh
 # UEFI önizleme (Debug ISO):
-qemu-system-x86_64 -bios /usr/share/OVMF/OVMF_CODE_4M.fd -cdrom arctian-1.1-debug.iso -m 2048M -smp 4 -vga std -nic user,model=virtio-net-pci -serial stdio
+qemu-system-x86_64 -bios /usr/share/OVMF/OVMF_CODE_4M.fd -cdrom arctian-1.2-debug.iso -m 2048M -smp 4 -vga std -nic user,model=virtio-net-pci -serial stdio
 
 # UEFI tam SSD/GPT+ESP kurulumu ve doğrudan UEFI diskten açılış testi:
-qemu-img create -f raw arctian-uefi.img 8G && qemu-system-x86_64 -bios /usr/share/OVMF/OVMF_CODE_4M.fd -cdrom arctian-1.1.iso -drive file=arctian-uefi.img,format=raw,if=none,id=hd -device ahci,id=ahci -device ide-hd,drive=hd,bus=ahci.0 -m 2048M -smp 4 -vga std -nic user,model=virtio-net-pci -serial stdio
+qemu-img create -f raw arctian-uefi.img 8G && qemu-system-x86_64 -bios /usr/share/OVMF/OVMF_CODE_4M.fd -cdrom arctian-1.2.iso -drive file=arctian-uefi.img,format=raw,if=none,id=hd -device ahci,id=ahci -device ide-hd,drive=hd,bus=ahci.0 -m 2048M -smp 4 -vga std -nic user,model=virtio-net-pci -serial stdio
 ```
 
 ### 3. VirtualBox ve Gerçek Donanım (USB Bellek)
 
-- **VirtualBox:** Tür olarak `Other -> Other/Unknown (64-bit)` seçin, **2 GB RAM / 2–4 CPU**, **VMSVGA** veya **VBoxVGA/VBoxSVGA** (1.1'de ilk kare `Y_OFFSET` düzeltmesi dahil), en az **6–8 GB sabit disk** oluşturun ve `arctian-1.1.iso` dosyasını optik sürücüye bağlayın (UEFI için *Enable EFI* açılabilir).
+- **VirtualBox:** Tür olarak `Other -> Other/Unknown (64-bit)` seçin, **2 GB RAM / 2–4 CPU**, **VMSVGA** veya **VBoxVGA/VBoxSVGA** (1.1'de ilk kare `Y_OFFSET` düzeltmesi dahil), en az **6–8 GB sabit disk** oluşturun ve `arctian-1.2.iso` dosyasını optik sürücüye bağlayın (UEFI için *Enable EFI* açılabilir).
 - **Gerçek PC USB (Rufus / Ventoy / `dd`):**
   - **UEFI Secure Boot Notu:** `BOOTX64.EFI` imzasız olduğu için gerçek donanımda UEFI önyüklemesi öncesinde BIOS/UEFI ayarlarından **Secure Boot**'u kapatın.
-  - **Windows (Rufus):** `arctian-1.1.iso` dosyasını seçin; sorulduğunda **DD Image (DD Yansıması)** modunda yazdırın veya doğrudan **Ventoy** USB belleğine kopyalayın.
-  - **Linux (`dd`):** `sudo dd if=arctian-1.1.iso of=/dev/sdX bs=4M status=progress oflag=sync`
+  - **Windows (Rufus):** `arctian-1.2.iso` dosyasını seçin; sorulduğunda **DD Image (DD Yansıması)** modunda yazdırın veya doğrudan **Ventoy** USB belleğine kopyalayın.
+  - **Linux (`dd`):** `sudo dd if=arctian-1.2.iso of=/dev/sdX bs=4M status=progress oflag=sync`
 
 ---
 

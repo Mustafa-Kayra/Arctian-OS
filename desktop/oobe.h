@@ -24,9 +24,9 @@ static lv_obj_t   *s_oobe_tz_clock_lbl;
 static lv_group_t *s_oobe_group;
 static lv_timer_t *s_oobe_timer;
 
-static lv_font_t  *s_oobe_f_title;
-static lv_font_t  *s_oobe_f_sub;
-static lv_font_t  *s_oobe_f_small;
+static inline lv_font_t *oobe_f_title(void) { lv_font_t *f = adl_font_get(22); return f ? f : adl_font(); }
+static inline lv_font_t *oobe_f_sub(void)   { lv_font_t *f = adl_font_get(15); return f ? f : adl_font(); }
+static inline lv_font_t *oobe_f_small(void) { lv_font_t *f = adl_font_get(13); return f ? f : adl_font(); }
 
 static int  s_oobe_step;
 static int  s_oobe_gen;
@@ -294,17 +294,17 @@ static void oobe_build_step1(void) {
     oobe_cat(greet, sizeof(greet), &gn, "!");
 
     lv_obj_t *t = label(s_oobe_body, greet, ADL_TEXT);
-    lv_obj_set_style_text_font(t, s_oobe_f_title ? s_oobe_f_title : adl_font(), 0);
+    lv_obj_set_style_text_font(t, oobe_f_title(), 0);
 
     lv_obj_t *sub = label(s_oobe_body,
         "Arctian OS " ARCTIAN_VERSION " masaüstüne başlamadan önce klavye düzeninizi seçin.",
         ADL_TEXT_DIM);
-    lv_obj_set_style_text_font(sub, s_oobe_f_small ? s_oobe_f_small : adl_font(), 0);
+    lv_obj_set_style_text_font(sub, oobe_f_small(), 0);
     lv_obj_set_width(sub, LV_PCT(100));
     lv_label_set_long_mode(sub, LV_LABEL_LONG_WRAP);
 
     lv_obj_t *kl = label(s_oobe_body, "Klavye Düzeni", ADL_TEXT);
-    lv_obj_set_style_text_font(kl, s_oobe_f_sub ? s_oobe_f_sub : adl_font(), 0);
+    lv_obj_set_style_text_font(kl, oobe_f_sub(), 0);
 
     lv_obj_t *row = lv_obj_create(s_oobe_body);
     lv_obj_remove_style_all(row);
@@ -333,28 +333,28 @@ static void oobe_build_step1(void) {
         lv_obj_add_event_cb(b, oobe_kbd_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
 
         lv_obj_t *l1 = label(b, k_code[i], sel ? ADL_ACCENT : ADL_TEXT);
-        lv_obj_set_style_text_font(l1, s_oobe_f_sub ? s_oobe_f_sub : adl_font(), 0);
+        lv_obj_set_style_text_font(l1, oobe_f_sub(), 0);
         lv_obj_t *l2 = label(b, k_desc[i], ADL_TEXT_DIM);
-        lv_obj_set_style_text_font(l2, s_oobe_f_small ? s_oobe_f_small : adl_font(), 0);
+        lv_obj_set_style_text_font(l2, oobe_f_small(), 0);
         if (s_oobe_group) lv_group_add_obj(s_oobe_group, b);
     }
 
     lv_obj_t *hint = label(s_oobe_body,
         "Klavye düzenini daha sonra Ayarlar > Klavye üzerinden dilediğiniz zaman değiştirebilirsiniz.",
         ADL_TEXT_DIM);
-    lv_obj_set_style_text_font(hint, s_oobe_f_small ? s_oobe_f_small : adl_font(), 0);
+    lv_obj_set_style_text_font(hint, oobe_f_small(), 0);
     lv_obj_set_width(hint, LV_PCT(100));
     lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
 }
 
 static void oobe_build_step2(void) {
     lv_obj_t *t = label(s_oobe_body, "Saat Dilimi ve Tarih", ADL_TEXT);
-    lv_obj_set_style_text_font(t, s_oobe_f_title ? s_oobe_f_title : adl_font(), 0);
+    lv_obj_set_style_text_font(t, oobe_f_title(), 0);
 
     lv_obj_t *sub = label(s_oobe_body,
         "Bulunduğunuz bölgeye göre saat dilimini seçin. Sistem saati anında güncellenir.",
         ADL_TEXT_DIM);
-    lv_obj_set_style_text_font(sub, s_oobe_f_small ? s_oobe_f_small : adl_font(), 0);
+    lv_obj_set_style_text_font(sub, oobe_f_small(), 0);
     lv_obj_set_width(sub, LV_PCT(100));
     lv_label_set_long_mode(sub, LV_LABEL_LONG_WRAP);
 
@@ -373,7 +373,7 @@ static void oobe_build_step2(void) {
     char now_txt[96];
     oobe_format_now(now_txt, sizeof(now_txt));
     s_oobe_tz_clock_lbl = label(banner, now_txt, ADL_TEXT);
-    lv_obj_set_style_text_font(s_oobe_tz_clock_lbl, s_oobe_f_sub ? s_oobe_f_sub : adl_font(), 0);
+    lv_obj_set_style_text_font(s_oobe_tz_clock_lbl, oobe_f_sub(), 0);
     lv_obj_center(s_oobe_tz_clock_lbl);
 
     int tz_cnt = (int)(sizeof(s_oobe_tzs) / sizeof(s_oobe_tzs[0]));
@@ -402,7 +402,7 @@ static void oobe_build_step2(void) {
                                 (void *)(intptr_t)s_oobe_tzs[idx].minutes);
 
             lv_obj_t *bl = label(b, s_oobe_tzs[idx].label, sel ? ADL_ACCENT : ADL_TEXT);
-            lv_obj_set_style_text_font(bl, s_oobe_f_small ? s_oobe_f_small : adl_font(), 0);
+            lv_obj_set_style_text_font(bl, oobe_f_small(), 0);
             lv_obj_center(bl);
             if (s_oobe_group) lv_group_add_obj(s_oobe_group, b);
         }
@@ -411,12 +411,12 @@ static void oobe_build_step2(void) {
 
 static void oobe_build_step3(void) {
     lv_obj_t *t = label(s_oobe_body, "Görünüm ve Kişiselleştirme", ADL_TEXT);
-    lv_obj_set_style_text_font(t, s_oobe_f_title ? s_oobe_f_title : adl_font(), 0);
+    lv_obj_set_style_text_font(t, oobe_f_title(), 0);
 
     lv_obj_t *sub = label(s_oobe_body,
         "Tema kipini ve vurgu rengini seçin; tercihler anında uygulanır.",
         ADL_TEXT_DIM);
-    lv_obj_set_style_text_font(sub, s_oobe_f_small ? s_oobe_f_small : adl_font(), 0);
+    lv_obj_set_style_text_font(sub, oobe_f_small(), 0);
     lv_obj_set_width(sub, LV_PCT(100));
     lv_label_set_long_mode(sub, LV_LABEL_LONG_WRAP);
 
@@ -457,7 +457,7 @@ static void oobe_build_step3(void) {
         lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
 
         lv_obj_t *tl = label(b, th_title[i], th_fg[i]);
-        lv_obj_set_style_text_font(tl, s_oobe_f_sub ? s_oobe_f_sub : adl_font(), 0);
+        lv_obj_set_style_text_font(tl, oobe_f_sub(), 0);
         if (s_oobe_group) lv_group_add_obj(s_oobe_group, b);
     }
 
@@ -470,7 +470,7 @@ static void oobe_build_step3(void) {
     oobe_cat(ac_hdr, sizeof(ac_hdr), &an, settings_accent_name(ac_cur));
 
     lv_obj_t *al = label(s_oobe_body, ac_hdr, ADL_TEXT);
-    lv_obj_set_style_text_font(al, s_oobe_f_sub ? s_oobe_f_sub : adl_font(), 0);
+    lv_obj_set_style_text_font(al, oobe_f_sub(), 0);
 
     lv_obj_t *arow = lv_obj_create(s_oobe_body);
     lv_obj_remove_style_all(arow);
@@ -507,12 +507,12 @@ static void oobe_build_step3(void) {
 
 static void oobe_build_step4(void) {
     lv_obj_t *t = label(s_oobe_body, "Hızlı Masaüstü Turu", ADL_TEXT);
-    lv_obj_set_style_text_font(t, s_oobe_f_title ? s_oobe_f_title : adl_font(), 0);
+    lv_obj_set_style_text_font(t, oobe_f_title(), 0);
 
     lv_obj_t *sub = label(s_oobe_body,
         "Arctian OS " ARCTIAN_VERSION " masaüstü ortamı hazır. İşte temel ipuçları:",
         ADL_TEXT_DIM);
-    lv_obj_set_style_text_font(sub, s_oobe_f_small ? s_oobe_f_small : adl_font(), 0);
+    lv_obj_set_style_text_font(sub, oobe_f_small(), 0);
     lv_obj_set_width(sub, LV_PCT(100));
     lv_label_set_long_mode(sub, LV_LABEL_LONG_WRAP);
 
@@ -555,10 +555,10 @@ static void oobe_build_step4(void) {
             lv_obj_set_style_pad_row(card, ui_s(4), 0);
 
             lv_obj_t *ct = label(card, titles[idx], ADL_ACCENT);
-            lv_obj_set_style_text_font(ct, s_oobe_f_small ? s_oobe_f_small : adl_font(), 0);
+            lv_obj_set_style_text_font(ct, oobe_f_small(), 0);
 
             lv_obj_t *cb = label(card, bodies[idx], ADL_TEXT_DIM);
-            lv_obj_set_style_text_font(cb, s_oobe_f_small ? s_oobe_f_small : adl_font(), 0);
+            lv_obj_set_style_text_font(cb, oobe_f_small(), 0);
             lv_obj_set_width(cb, LV_PCT(100));
             lv_label_set_long_mode(cb, LV_LABEL_LONG_WRAP);
         }
@@ -597,10 +597,6 @@ static void oobe_render(void) {
 static inline void oobe_show(void) {
     oobe_sync_gen();
     if (s_oobe_root) return;
-
-    if (!s_oobe_f_title) s_oobe_f_title = lv_tiny_ttf_create_data(font_ttf, font_ttf_len, 22);
-    if (!s_oobe_f_sub)   s_oobe_f_sub   = lv_tiny_ttf_create_data(font_ttf, font_ttf_len, 15);
-    if (!s_oobe_f_small) s_oobe_f_small = lv_tiny_ttf_create_data(font_ttf, font_ttf_len, 13);
 
     {
         const char *kbd = kv_get("kbd", "trq");
@@ -654,11 +650,11 @@ static inline void oobe_show(void) {
     lv_obj_align(logo, LV_ALIGN_LEFT_MID, 0, 0);
 
     s_oobe_hdr_title = label(hdr, "Arctian OS Kurulum Sihirbazı", ADL_TEXT);
-    lv_obj_set_style_text_font(s_oobe_hdr_title, s_oobe_f_sub ? s_oobe_f_sub : adl_font(), 0);
+    lv_obj_set_style_text_font(s_oobe_hdr_title, oobe_f_sub(), 0);
     lv_obj_align(s_oobe_hdr_title, LV_ALIGN_LEFT_MID, ui_s(46), 0);
 
     s_oobe_step_lbl = label(hdr, "Adım 1 / 4", ADL_ACCENT);
-    lv_obj_set_style_text_font(s_oobe_step_lbl, s_oobe_f_small ? s_oobe_f_small : adl_font(), 0);
+    lv_obj_set_style_text_font(s_oobe_step_lbl, oobe_f_small(), 0);
     lv_obj_align(s_oobe_step_lbl, LV_ALIGN_RIGHT_MID, -ui_s(110), 0);
 
     for (int i = 0; i < 4; i++) {
@@ -695,7 +691,7 @@ static inline void oobe_show(void) {
     lv_obj_set_style_border_width(s_oobe_btn_back, 1, 0);
     lv_obj_set_style_shadow_width(s_oobe_btn_back, 0, 0);
     s_oobe_btn_back_lbl = label(s_oobe_btn_back, "Atla", ADL_TEXT);
-    lv_obj_set_style_text_font(s_oobe_btn_back_lbl, s_oobe_f_sub ? s_oobe_f_sub : adl_font(), 0);
+    lv_obj_set_style_text_font(s_oobe_btn_back_lbl, oobe_f_sub(), 0);
     lv_obj_center(s_oobe_btn_back_lbl);
     lv_obj_add_event_cb(s_oobe_btn_back, oobe_back_cb, LV_EVENT_CLICKED, 0);
 
@@ -706,7 +702,7 @@ static inline void oobe_show(void) {
     lv_obj_set_style_border_width(s_oobe_btn_next, 0, 0);
     lv_obj_set_style_shadow_width(s_oobe_btn_next, 0, 0);
     s_oobe_btn_next_lbl = label(s_oobe_btn_next, "İleri", 0xFFFFFF);
-    lv_obj_set_style_text_font(s_oobe_btn_next_lbl, s_oobe_f_sub ? s_oobe_f_sub : adl_font(), 0);
+    lv_obj_set_style_text_font(s_oobe_btn_next_lbl, oobe_f_sub(), 0);
     lv_obj_center(s_oobe_btn_next_lbl);
     lv_obj_add_event_cb(s_oobe_btn_next, oobe_next_cb, LV_EVENT_CLICKED, 0);
 

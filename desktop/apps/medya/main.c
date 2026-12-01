@@ -43,6 +43,8 @@ static lv_obj_t   *g_vol_sl;
 static lv_obj_t   *g_vol_lbl;
 static lv_obj_t   *g_play_btn;
 static lv_obj_t   *g_play_ic;
+static lv_obj_t   *g_shuf_btn, *g_shuf_lbl;
+static lv_obj_t   *g_rep_btn, *g_rep_lbl;
 static lv_timer_t *g_timer;
 
 static char        g_path[MP_MAX][MP_PATH];
@@ -65,6 +67,9 @@ static uint32_t      g_pause_ms;   /* duraklatıldığındaki konum */
 static int           g_playing;
 static int           g_paused;
 static int           g_seeking;
+static int           g_repeat;   /* 0=kapali, 1=tumu, 2=tek parca */
+static int           g_shuffle;
+static uint32_t      g_rng = 0x13572468u;
 
 extern const unsigned char font_ttf[];
 extern const unsigned int  font_ttf_len;
@@ -177,19 +182,21 @@ static void scan_dir(const char *dir) {
     }
 }
 
-#define ICON_MAX 8
-static uint32_t *s_icon_buf[ICON_MAX];
-static int s_icon_n;
+static void svg_icon_del_cb(lv_event_t *e) {
+    uint32_t *buf = (uint32_t *)lv_event_get_user_data(e);
+    if (buf && A && A->mem && A->mem->free) A->mem->free(buf);
+}
 
 static lv_obj_t *svg_icon(lv_obj_t *parent, const char *svg, int size) {
-    if (!svg[0] || !A->mem || s_icon_n >= ICON_MAX) return 0;
+    if (!svg[0] || !A || !A->mem) return 0;
     uint32_t *buf = (uint32_t *)A->mem->alloc((size_t)size * size * 4u);
     if (!buf) return 0;
     if (svg_render(svg, size, size, buf) != 0) { A->mem->free(buf); return 0; }
-    s_icon_buf[s_icon_n++] = buf;
     lv_obj_t *c = lv_canvas_create(parent);
+    if (!c) { A->mem->free(buf); return 0; }
     lv_obj_remove_style_all(c);
     lv_canvas_set_buffer(c, buf, size, size, LV_COLOR_FORMAT_ARGB8888);
+    lv_obj_add_event_cb(c, svg_icon_del_cb, LV_EVENT_DELETE, buf);
     return c;
 }
 
@@ -376,6 +383,40 @@ static void play_toggle_cb(lv_event_t *e) {
     }
 }
 
+static int pick_shuffle_idx(void) {
+    if (g_n <= 1) return 0;
+    uint32_t t = (A->time && A->time->ticks_ms) ? (uint32_t)A->time->ticks_ms() : 0u;
+    g_rng ^= t + 0x9E3779B9u;
+    g_rng = g_rng * 1664525u + 1013904223u;
+    int pick = (int)(g_rng % (uint32_t)g_n);
+    if (pick == g_sel) pick = (pick + 1) % g_n;
+    return pick;
+}
+
+static void paint_mode_btns(void) {
+    if (g_shuf_btn && g_shuf_lbl) {
+        lv_obj_set_style_bg_color(g_shuf_btn, lv_color_hex(g_shuffle ? C_ACC : C_DIV), 0);
+        lv_obj_set_style_text_color(g_shuf_lbl, lv_color_hex(g_shuffle ? 0xFFFFFF : C_DIM), 0);
+    }
+    if (g_rep_btn && g_rep_lbl) {
+        lv_obj_set_style_bg_color(g_rep_btn, lv_color_hex(g_repeat ? C_ACC : C_DIV), 0);
+        lv_obj_set_style_text_color(g_rep_lbl, lv_color_hex(g_repeat ? 0xFFFFFF : C_DIM), 0);
+        lv_label_set_text(g_rep_lbl, g_repeat == 2 ? "Tekrar 1" : "Tekrar");
+    }
+}
+
+static void shuffle_cb(lv_event_t *e) {
+    (void)e;
+    g_shuffle = !g_shuffle;
+    paint_mode_btns();
+}
+
+static void repeat_cb(lv_event_t *e) {
+    (void)e;
+    g_repeat = (g_repeat + 1) % 3;
+    paint_mode_btns();
+}
+
 static void prev_cb(lv_event_t *e) {
     (void)e;
     if (g_n <= 0) return;
@@ -386,7 +427,7 @@ static void prev_cb(lv_event_t *e) {
 static void next_cb(lv_event_t *e) {
     (void)e;
     if (g_n <= 0) return;
-    int i = (g_sel + 1 >= g_n) ? 0 : g_sel + 1;
+    int i = (g_shuffle && g_n > 1) ? pick_shuffle_idx() : ((g_sel + 1 >= g_n) ? 0 : g_sel + 1);
     play_path(i);
 }
 
@@ -435,6 +476,24 @@ static void tick_cb(lv_timer_t *t) {
     if (!A->audio) return;
 
     if (g_playing && A->audio->is_playing && !A->audio->is_playing()) {
+        if (g_n > 0) {
+            if (g_repeat == 2) {
+                play_path(g_sel >= 0 ? g_sel : 0);
+                return;
+            }
+            if (g_shuffle && g_n > 1) {
+                play_path(pick_shuffle_idx());
+                return;
+            }
+            if (g_sel + 1 < g_n) {
+                play_path(g_sel + 1);
+                return;
+            }
+            if (g_repeat == 1) {
+                play_path(0);
+                return;
+            }
+        }
         g_playing = 0;
         g_paused = 0;
         g_pause_ms = 0;
@@ -623,10 +682,37 @@ static void build_controls(void) {
     lv_obj_set_flex_align(cr, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_remove_flag(cr, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* Sol denge kutusu */
+    /* Sol denge kutusu: Karisik / Tekrar dugmeleri */
     lv_obj_t *lsp = lv_obj_create(cr);
     lv_obj_remove_style_all(lsp);
-    lv_obj_set_size(lsp, 160, 20);
+    lv_obj_set_size(lsp, 160, 28);
+    lv_obj_set_flex_flow(lsp, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(lsp, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(lsp, 6, 0);
+    lv_obj_remove_flag(lsp, LV_OBJ_FLAG_SCROLLABLE);
+
+    g_shuf_btn = lv_button_create(lsp);
+    lv_obj_set_size(g_shuf_btn, 72, 26);
+    lv_obj_set_style_radius(g_shuf_btn, 6, 0);
+    lv_obj_set_style_bg_opa(g_shuf_btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(g_shuf_btn, 0, 0);
+    lv_obj_set_style_shadow_width(g_shuf_btn, 0, 0);
+    lv_obj_set_style_pad_all(g_shuf_btn, 0, 0);
+    g_shuf_lbl = mk_label(g_shuf_btn, "Karışık", C_DIM, f12);
+    lv_obj_center(g_shuf_lbl);
+    lv_obj_add_event_cb(g_shuf_btn, shuffle_cb, LV_EVENT_CLICKED, 0);
+
+    g_rep_btn = lv_button_create(lsp);
+    lv_obj_set_size(g_rep_btn, 76, 26);
+    lv_obj_set_style_radius(g_rep_btn, 6, 0);
+    lv_obj_set_style_bg_opa(g_rep_btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(g_rep_btn, 0, 0);
+    lv_obj_set_style_shadow_width(g_rep_btn, 0, 0);
+    lv_obj_set_style_pad_all(g_rep_btn, 0, 0);
+    g_rep_lbl = mk_label(g_rep_btn, "Tekrar", C_DIM, f12);
+    lv_obj_center(g_rep_lbl);
+    lv_obj_add_event_cb(g_rep_btn, repeat_cb, LV_EVENT_CLICKED, 0);
+    paint_mode_btns();
 
     /* Orta kontroller */
     lv_obj_t *mid = lv_obj_create(cr);
@@ -715,12 +801,10 @@ static void win_del_cb(lv_event_t *e) {
     (void)e;
     player_stop(0);
     if (g_timer) { lv_timer_delete(g_timer); g_timer = 0; }
-    for (int i = 0; i < s_icon_n; i++)
-        if (A->mem) A->mem->free(s_icon_buf[i]);
-    s_icon_n = 0;
     g_win = 0; g_top = 0; g_list = 0; g_meta = 0; g_sub = 0;
     g_time = 0; g_total = 0; g_seek = 0; g_vol_sl = 0; g_vol_lbl = 0;
     g_play_btn = 0; g_play_ic = 0;
+    g_shuf_btn = 0; g_shuf_lbl = 0; g_rep_btn = 0; g_rep_lbl = 0;
 }
 
 void app_entry(lv_obj_t *win, asi_t *asi) {
@@ -728,11 +812,13 @@ void app_entry(lv_obj_t *win, asi_t *asi) {
     g_win = win;
     g_top = 0; g_list = 0; g_meta = 0; g_sub = 0; g_time = 0; g_total = 0;
     g_seek = 0; g_vol_sl = 0; g_vol_lbl = 0; g_play_btn = 0; g_play_ic = 0; g_timer = 0;
+    g_shuf_btn = 0; g_shuf_lbl = 0; g_rep_btn = 0; g_rep_lbl = 0;
     g_n = 0; g_sel = -1;
     memset(&g_aud, 0, sizeof(g_aud));
     g_slice_buf = 0;
     g_dur_ms = 0; g_base_ms = 0; g_start_ms = 0; g_pause_ms = 0;
     g_playing = 0; g_paused = 0; g_seeking = 0;
+    g_repeat = 0; g_shuffle = 0;
 
     if (!f17) f17 = lv_tiny_ttf_create_data(font_ttf, font_ttf_len, 17);
     if (!f13) f13 = lv_tiny_ttf_create_data(font_ttf, font_ttf_len, 13);

@@ -14,6 +14,7 @@
 #include "posix.h"
 #include "alloc.h"
 #include "afs.h"
+#include "caps.h"
 #include "clock.h"
 #include "percpu.h"
 #include "percpu_gdt.h"
@@ -46,6 +47,10 @@ static volatile int      s_pthr_cap = 0;
 
 static spinlock_t        s_ptab_lock;
 static int               s_next_tid = 1000;
+#define ELF_LOADER_SLOTS 32
+static sched_tid_t       s_elf_loader_tids[ELF_LOADER_SLOTS];
+
+static void fwait_clear_tid(sched_tid_t tid);
 
 /* ---- Futex bekleme kuyrugu (fiziksel adres tabanli -> MAP_SHARED uyumlu) ---- */
 typedef struct {
@@ -81,6 +86,83 @@ static inline futex_waiter_t *fwait_slot(int i) {
     return ch ? &ch[(uint32_t)i & FWAIT_CHUNK_MASK] : 0;
 }
 
+static void posix_reap_elf_loaders(void) {
+    sched_tid_t self = sched_current();
+    sched_tid_t batch[ELF_LOADER_SLOTS];
+    int bn = 0;
+    uint64_t f = sched_irq_save();
+    spin_lock(&s_ptab_lock);
+    for (int i = 0; i < ELF_LOADER_SLOTS; i++) {
+        sched_tid_t tid = s_elf_loader_tids[i];
+        if (tid > 0 && tid != self && sched_state(tid) == TASK_DONE) {
+            batch[bn++] = tid;
+            s_elf_loader_tids[i] = 0;
+        }
+    }
+    spin_unlock(&s_ptab_lock);
+    sched_irq_restore(f);
+    for (int i = 0; i < bn; i++) {
+        sched_reap(batch[i]);
+    }
+}
+
+/* Cikis yapmis (used == 2) posix_thr_t girdilerinin cekirdek yiginlarini
+ * (32 KB) ve sched_task_t yuvalarini guvenli sekilde geri kazanir. */
+static void posix_reap_dead_tids(void) {
+    posix_reap_elf_loaders();
+    for (;;) {
+        sched_tid_t batch[32];
+        int bn = 0;
+        uint64_t f = sched_irq_save();
+        spin_lock(&s_ptab_lock);
+        int tcap = s_pthr_cap;
+        for (int i = 0; i < tcap && bn < 32; i++) {
+            posix_thr_t *t = pthr_slot(i);
+            if (t && t->used == 2 && t->sched_tid > 0) {
+                if (sched_state(t->sched_tid) == TASK_DONE) {
+                    batch[bn++] = t->sched_tid;
+                    t->sched_tid = 0;
+                    t->proc = 0;
+                    t->used = 0;
+                }
+            }
+        }
+        spin_unlock(&s_ptab_lock);
+        sched_irq_restore(f);
+        if (bn == 0) break;
+        for (int i = 0; i < bn; i++) {
+            sched_reap(batch[i]);
+        }
+    }
+}
+
+static void posix_reap_proc_exit_tid(sched_tid_t exit_stid) {
+    if (exit_stid <= 0) return;
+    int claimed = 0;
+    uint64_t f = sched_irq_save();
+    spin_lock(&s_ptab_lock);
+    int tcap = s_pthr_cap;
+    for (int i = 0; i < tcap; i++) {
+        posix_thr_t *t = pthr_slot(i);
+        if (t && t->used == 2 && t->sched_tid == exit_stid) {
+            t->sched_tid = 0;
+            t->proc = 0;
+            t->used = 0;
+            claimed = 1;
+            break;
+        }
+    }
+    spin_unlock(&s_ptab_lock);
+    sched_irq_restore(f);
+    if (claimed) {
+        for (int tries = 0; tries < 200000; tries++) {
+            if (sched_state(exit_stid) == TASK_DONE) break;
+            __asm__ volatile("pause" ::: "memory");
+        }
+        sched_reap(exit_stid);
+    }
+}
+
 posix_thr_t *posix_cur_thr(void) {
     return (posix_thr_t *)sched_posix_thr_current();
 }
@@ -91,6 +173,7 @@ posix_proc_t *posix_cur_proc(void) {
 }
 
 static posix_proc_t *pproc_alloc(int ppid, const char *name) {
+    posix_reap_dead_tids();
     uint64_t f = sched_irq_save();
     spin_lock(&s_ptab_lock);
     posix_proc_t *p = 0;
@@ -140,6 +223,11 @@ static posix_proc_t *pproc_alloc(int ppid, const char *name) {
         p->ppid = ppid;
         p->state = 1;
         p->nthreads = 0;
+        p->uid = (uint16_t)caps_uid();
+        p->euid = p->uid;
+        p->gid = (uint16_t)caps_gid();
+        p->egid = p->gid;
+        p->cap_mask = CAP_FS | CAP_NET | CAP_GFX | CAP_AUDIO;
         spin_init(&p->lock);
         waitq_init(&p->wait_wq);
         strcpy(p->cwd, "/");
@@ -156,6 +244,7 @@ static posix_proc_t *pproc_alloc(int ppid, const char *name) {
 }
 
 static posix_thr_t *pthr_alloc(posix_proc_t *p) {
+    posix_reap_dead_tids();
     uint64_t f = sched_irq_save();
     spin_lock(&s_ptab_lock);
     posix_thr_t *t = 0;
@@ -223,6 +312,8 @@ static posix_proc_t *pproc_find_locked(int pid) {
  * ve posix_enter_user(&t->init_regs) ile CPL3'e gir. */
 static void posix_thr_trampoline(void *arg) {
     posix_thr_t *t = (posix_thr_t *)arg;
+    while (!__atomic_load_n(&t->start_gate, __ATOMIC_ACQUIRE))
+        __asm__ volatile("pause" ::: "memory");
     sched_set_posix_thr(sched_current(), t);
     sched_set_fs_base(t->fs_base);
 
@@ -310,6 +401,8 @@ static int spawn_elf_common(const char *name,
     t->init_regs.ss  = 0x1B;
     t->init_regs.rflags = 0x202;  /* IF=1 */
 
+    t->sched_tid = 0;
+    t->start_gate = 0;
     sched_tid_t stid = sched_spawn_ex(p->name, posix_thr_trampoline, t, p->space);
     if (stid < 0) {
         t->used = 0;
@@ -318,7 +411,8 @@ static int spawn_elf_common(const char *name,
         p->used = 0;
         return -ENOMEM;
     }
-    t->sched_tid = stid;
+    __atomic_store_n(&t->sched_tid, stid, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->start_gate, 1, __ATOMIC_RELEASE);
     return p->pid;
 }
 
@@ -357,11 +451,91 @@ static void *find_afs_elf(const char *path, uint64_t *sz_out) {
     return h;
 }
 
+typedef struct {
+    char     path[192];
+    void    *afs_h;
+    uint64_t sz;
+    int      argc;
+    char     args[8][96];
+} async_elf_job_t;
+
+static void async_elf_loader_fn(void *arg) {
+    async_elf_job_t *job = (async_elf_job_t *)arg;
+    if (job) {
+        char *argv_ptrs[9];
+        int ac = job->argc;
+        if (ac < 0) ac = 0;
+        if (ac > 8) ac = 8;
+        for (int i = 0; i < ac; i++) argv_ptrs[i] = job->args[i];
+        argv_ptrs[ac] = 0;
+        spawn_elf_common(job->path, 0, job->afs_h, job->sz, ac > 0 ? argv_ptrs : 0, ac);
+        kfree(job);
+    }
+    sched_exit();
+}
+
 int posix_spawn_elf_path(const char *path, char *const argv[], int argc) {
     if (!path) return -EINVAL;
     uint64_t sz = 0;
     void *h = find_afs_elf(path, &sz);
     if (!h) return -ENOENT;
+
+    /* 1.2 Onplan Koruma: Masaustu kompozitorunden (tid 0) gelen ELF baslatmalarini
+     * arkaplan cekirdek is parcasina (SMP'de AP cekirdegine) devret; UI ve fare
+     * ELF yuklenirken 1 ms bile donmaz. */
+    if (sched_current() == 0) {
+        posix_reap_elf_loaders();
+        int slot = -1;
+        uint64_t lf = sched_irq_save();
+        spin_lock(&s_ptab_lock);
+        for (int i = 0; i < ELF_LOADER_SLOTS; i++) {
+            if (s_elf_loader_tids[i] == 0) {
+                s_elf_loader_tids[i] = -1; /* rezerve */
+                slot = i;
+                break;
+            }
+        }
+        spin_unlock(&s_ptab_lock);
+        sched_irq_restore(lf);
+
+        if (slot >= 0) {
+            async_elf_job_t *job = (async_elf_job_t *)kmalloc(sizeof(async_elf_job_t));
+            if (job) {
+                memset(job, 0, sizeof(*job));
+                size_t pn = strlen(path);
+                if (pn >= sizeof(job->path)) pn = sizeof(job->path) - 1;
+                memcpy(job->path, path, pn);
+                job->path[pn] = 0;
+                job->afs_h = h;
+                job->sz = sz;
+                int ac = (argv && argc > 0) ? argc : 0;
+                if (ac > 8) ac = 8;
+                job->argc = ac;
+                for (int i = 0; i < ac; i++) {
+                    if (!argv[i]) { job->argc = i; break; }
+                    size_t al = strlen(argv[i]);
+                    if (al >= sizeof(job->args[i])) al = sizeof(job->args[i]) - 1;
+                    memcpy(job->args[i], argv[i], al);
+                    job->args[i][al] = 0;
+                }
+                sched_tid_t ltid = sched_spawn("elf_loader", async_elf_loader_fn, job);
+                if (ltid > 0) {
+                    lf = sched_irq_save();
+                    spin_lock(&s_ptab_lock);
+                    s_elf_loader_tids[slot] = ltid;
+                    spin_unlock(&s_ptab_lock);
+                    sched_irq_restore(lf);
+                    return 0;
+                }
+                kfree(job);
+            }
+            lf = sched_irq_save();
+            spin_lock(&s_ptab_lock);
+            s_elf_loader_tids[slot] = 0;
+            spin_unlock(&s_ptab_lock);
+            sched_irq_restore(lf);
+        }
+    }
     return spawn_elf_common(path, 0, h, sz, argv, argc);
 }
 
@@ -378,10 +552,14 @@ int posix_wait_pid_kernel(int pid, int *exit_code_out) {
         }
         if (c->state == 2) {
             int code = c->exit_code;
+            sched_tid_t exit_stid = c->exit_sched_tid;
+            c->exit_sched_tid = 0;
             c->used = 0;
             c->state = 0;
             spin_unlock(&s_ptab_lock);
             sched_irq_restore(f);
+            posix_reap_proc_exit_tid(exit_stid);
+            posix_reap_dead_tids();
             if (exit_code_out) *exit_code_out = code;
             return pid;
         }
@@ -399,31 +577,50 @@ int64_t posix_sys_fork_ex(posix_regs_t *regs, uint64_t child_stack, uint64_t fla
     posix_thr_t *cur_t = posix_cur_thr();
     if (!cur_t || !cur_t->proc) return -ESRCH;
     posix_proc_t *par = cur_t->proc;
+    int is_vfork = (flags & CLONE_VFORK) != 0;
 
     posix_proc_t *ch = pproc_alloc(par->pid, par->name);
     if (!ch) { serial_puts("[fork] fail: pproc_alloc\n"); return -ENOMEM; }
-    ch->space = vmm_space_create();
-    if (!ch->space) { serial_puts("[fork] fail: vmm_space_create\n"); ch->used = 0; return -ENOMEM; }
-    if (posix_vm_init_proc(ch) < 0) {
-        serial_puts("[fork] fail: vm_init_proc\n");
-        vmm_space_destroy(ch->space);
-        ch->space = 0;
-        ch->used = 0;
-        return -ENOMEM;
-    }
+    ch->uid = par->uid;
+    ch->euid = par->euid;
+    ch->gid = par->gid;
+    ch->egid = par->egid;
+    ch->cap_mask = par->cap_mask;
     strcpy(ch->cwd, par->cwd);
     strcpy(ch->exe_path, par->exe_path);
 
-    uint64_t fl = sched_irq_save();
-    spin_lock(&par->lock);
-    int vrc = posix_vm_clone(ch, par);
-    spin_unlock(&par->lock);
-    sched_irq_restore(fl);
-    if (vrc < 0) {
-        serial_printf("[fork] fail: vm_clone rc=%d\n", vrc);
-        posix_vm_destroy_proc(ch);
-        ch->used = 0;
-        return vrc;
+    if (is_vfork) {
+        /* Gercek vfork: ebeveynin adres alanini gecici paylas, bellek kopyalama */
+        ch->space = par->space;
+        ch->vmas = par->vmas;
+        ch->vma_cap = par->vma_cap;
+        ch->brk_base = par->brk_base;
+        ch->brk_cur = par->brk_cur;
+        ch->mmap_next = par->mmap_next;
+        ch->vfork_active = 1;
+        ch->vfork_done = 0;
+    } else {
+        ch->space = vmm_space_create();
+        if (!ch->space) { serial_puts("[fork] fail: vmm_space_create\n"); ch->used = 0; return -ENOMEM; }
+        if (posix_vm_init_proc(ch) < 0) {
+            serial_puts("[fork] fail: vm_init_proc\n");
+            vmm_space_destroy(ch->space);
+            ch->space = 0;
+            ch->used = 0;
+            return -ENOMEM;
+        }
+
+        uint64_t fl = sched_irq_save();
+        spin_lock(&par->lock);
+        int vrc = posix_vm_clone(ch, par);
+        spin_unlock(&par->lock);
+        sched_irq_restore(fl);
+        if (vrc < 0) {
+            serial_printf("[fork] fail: vm_clone rc=%d\n", vrc);
+            posix_vm_destroy_proc(ch);
+            ch->used = 0;
+            return vrc;
+        }
     }
 
     posix_fd_clone_table(ch, par);
@@ -432,7 +629,14 @@ int64_t posix_sys_fork_ex(posix_regs_t *regs, uint64_t child_stack, uint64_t fla
     if (!ct) {
         serial_puts("[fork] fail: pthr_alloc\n");
         posix_fd_close_all(ch, 0);
-        posix_vm_destroy_proc(ch);
+        if (is_vfork) {
+            ch->space = 0;
+            ch->vmas = 0;
+            ch->vma_cap = 0;
+            ch->vfork_active = 0;
+        } else {
+            posix_vm_destroy_proc(ch);
+        }
         ch->used = 0;
         return -ENOMEM;
     }
@@ -450,20 +654,63 @@ int64_t posix_sys_fork_ex(posix_regs_t *regs, uint64_t child_stack, uint64_t fla
     if ((flags & CLONE_PARENT_SETTID) && ptid)
         posix_ucopy_out(ptid, &cpid32, 4);
     if ((flags & CLONE_CHILD_SETTID) && ctid) {
-        uint64_t phys = vmm_translate(ch->space, ctid);
-        if (phys) memcpy((void *)(uintptr_t)phys, &cpid32, 4);
+        uint64_t pg0 = ctid & ~0xFFFull;
+        uint64_t off = ctid & 0xFFFull;
+        if (vmm_space_user_range(ctid, 4) && vmm_probe_user(ch->space, pg0, 1)) {
+            if (off <= 0xFFCu) {
+                uint64_t phys = vmm_translate(ch->space, ctid);
+                if (phys) memcpy((void *)(uintptr_t)phys, &cpid32, 4);
+            } else if (vmm_probe_user(ch->space, pg0 + 0x1000ull, 1)) {
+                uint64_t phys0 = vmm_translate(ch->space, ctid);
+                uint64_t phys1 = vmm_translate(ch->space, pg0 + 0x1000ull);
+                if (phys0 && phys1) {
+                    uint64_t n0 = 0x1000ull - off;
+                    const uint8_t *src = (const uint8_t *)&cpid32;
+                    memcpy((void *)(uintptr_t)phys0, src, (size_t)n0);
+                    memcpy((void *)(uintptr_t)phys1, src + n0, (size_t)(4ull - n0));
+                }
+            }
+        }
     }
 
+    ct->sched_tid = 0;
+    ct->start_gate = 0;
     sched_tid_t stid = sched_spawn_ex(ch->name, posix_thr_trampoline, ct, ch->space);
     if (stid < 0) {
         serial_printf("[fork] fail: sched_spawn_ex rc=%d\n", stid);
         ct->used = 0;
         posix_fd_close_all(ch, 0);
-        posix_vm_destroy_proc(ch);
+        if (is_vfork) {
+            ch->space = 0;
+            ch->vmas = 0;
+            ch->vma_cap = 0;
+            ch->vfork_active = 0;
+        } else {
+            posix_vm_destroy_proc(ch);
+        }
         ch->used = 0;
         return -ENOMEM;
     }
-    ct->sched_tid = stid;
+    __atomic_store_n(&ct->sched_tid, stid, __ATOMIC_RELEASE);
+    __atomic_store_n(&ct->start_gate, 1, __ATOMIC_RELEASE);
+
+    if (is_vfork) {
+        for (;;) {
+            uint64_t f = sched_irq_save();
+            spin_lock(&s_ptab_lock);
+            int done = (!ch->used || ch->state != 1 || ch->vfork_done);
+            if (done) {
+                spin_unlock(&s_ptab_lock);
+                sched_irq_restore(f);
+                break;
+            }
+            waitq_add(&ch->wait_wq, sched_current());
+            sched_prepare_sleep_ms(10);
+            spin_unlock(&s_ptab_lock);
+            sched_commit_block();
+            sched_irq_restore(f);
+        }
+    }
     return ch->pid;
 }
 
@@ -483,6 +730,7 @@ int64_t posix_sys_clone(posix_regs_t *regs, uint64_t flags, uint64_t child_stack
     /* Gercek cekirdek thread'i: ayni posix_proc_t + ayni vmm_space_t + ayni FD tablosu */
     posix_thr_t *cur_t = posix_cur_thr();
     if (!cur_t || !cur_t->proc) return -ESRCH;
+    if ((flags & CLONE_SETTLS) && newtls >= VMM_USER_TOP) return -EINVAL;
     posix_proc_t *p = cur_t->proc;
 
     posix_thr_t *nt = pthr_alloc(p);
@@ -503,6 +751,8 @@ int64_t posix_sys_clone(posix_regs_t *regs, uint64_t flags, uint64_t child_stack
     if ((flags & CLONE_CHILD_SETTID) && ctid)
         posix_ucopy_out(ctid, &tid32, 4);
 
+    nt->sched_tid = 0;
+    nt->start_gate = 0;
     sched_tid_t stid = sched_spawn_ex(p->name, posix_thr_trampoline, nt, p->space);
     if (stid < 0) {
         uint64_t f = sched_irq_save();
@@ -513,8 +763,52 @@ int64_t posix_sys_clone(posix_regs_t *regs, uint64_t flags, uint64_t child_stack
         sched_irq_restore(f);
         return -ENOMEM;
     }
-    nt->sched_tid = stid;
+    __atomic_store_n(&nt->sched_tid, stid, __ATOMIC_RELEASE);
+    __atomic_store_n(&nt->start_gate, 1, __ATOMIC_RELEASE);
     return nt->tid;
+}
+
+static void posix_quiesce_siblings(posix_proc_t *p, posix_thr_t *keep_t) {
+    sched_tid_t self_tid = sched_current();
+    for (;;) {
+        sched_tid_t sib_batch[64];
+        int sib_n = 0;
+        int wait_spawn = 0;
+        uint64_t sf = sched_irq_save();
+        spin_lock(&s_ptab_lock);
+        int tcap = s_pthr_cap;
+        for (int i = 0; i < tcap && sib_n < 64; i++) {
+            posix_thr_t *st = pthr_slot(i);
+            if (!st || st->used != 1 || st->proc != p || st == keep_t)
+                continue;
+            sched_tid_t tid = __atomic_load_n(&st->sched_tid, __ATOMIC_ACQUIRE);
+            if (tid <= 0) {
+                wait_spawn = 1;
+                continue;
+            }
+            st->used = 0;
+            st->proc = 0;
+            st->sched_tid = 0;
+            if (tid != self_tid)
+                sib_batch[sib_n++] = tid;
+        }
+        if (sib_n == 0 && !wait_spawn && keep_t)
+            p->nthreads = 1;
+        spin_unlock(&s_ptab_lock);
+        sched_irq_restore(sf);
+        if (sib_n == 0) {
+            if (wait_spawn) {
+                __asm__ volatile("pause" ::: "memory");
+                continue;
+            }
+            break;
+        }
+        for (int i = 0; i < sib_n; i++) {
+            fwait_clear_tid(sib_batch[i]);
+            sched_terminate_task(sib_batch[i]);
+            sched_reap(sib_batch[i]);
+        }
+    }
 }
 
 /* ---- execve() ---- */
@@ -622,16 +916,34 @@ int64_t posix_sys_execve(posix_regs_t *regs, uint64_t path_va,
         return rc;
     }
 
-    /* Yeni adres alanina gec, eski VMA/SHM ve PML4'u temizle. */
+    /* SMP guvenligi: old_sp yikilmadan once kardes thread'leri durdur ve bic. */
+    posix_quiesce_siblings(p, cur_t);
+
+    /* Yeni adres alanina gec; vfork degilse eski VMA/SHM ve PML4'u temizle. */
     sched_set_current_cr3(new_sp);
-    if (old_vmas) {
-        for (int i = 0; i < old_vma_cap; i++) {
-            if (old_vmas[i].used && old_vmas[i].shm_id >= 0)
-                posix_shm_unref(old_vmas[i].shm_id);
+    if (p->vfork_active) {
+        int wake_list[WAITQ_MAX];
+        int wn = 0;
+        uint64_t vf = sched_irq_save();
+        spin_lock(&s_ptab_lock);
+        p->vfork_active = 0;
+        p->vfork_done = 1;
+        int w;
+        while ((w = waitq_pop(&p->wait_wq)) >= 0 && wn < WAITQ_MAX)
+            wake_list[wn++] = w;
+        spin_unlock(&s_ptab_lock);
+        sched_irq_restore(vf);
+        for (int i = 0; i < wn; i++) sched_wake(wake_list[i]);
+    } else {
+        if (old_vmas) {
+            for (int i = 0; i < old_vma_cap; i++) {
+                if (old_vmas[i].used && old_vmas[i].shm_id >= 0)
+                    posix_shm_unref(old_vmas[i].shm_id);
+            }
+            kfree(old_vmas);
         }
-        kfree(old_vmas);
+        if (old_sp) vmm_space_destroy(old_sp);
     }
-    if (old_sp) vmm_space_destroy(old_sp);
 
     posix_fd_close_all(p, 1);  /* yalniz FD_CLOEXEC kapat */
     set_proc_exe_path(p, path);
@@ -675,10 +987,14 @@ int64_t posix_sys_wait4(int pid, uint64_t status_va, int options) {
         if (found) {
             int cpid = found->pid;
             int wstatus = (found->exit_code & 0xFF) << 8;
+            sched_tid_t exit_stid = found->exit_sched_tid;
+            found->exit_sched_tid = 0;
             found->used = 0;
             found->state = 0;
             spin_unlock(&s_ptab_lock);
             sched_irq_restore(f);
+            posix_reap_proc_exit_tid(exit_stid);
+            posix_reap_dead_tids();
             if (status_va) posix_ucopy_out(status_va, &wstatus, 4);
             return cpid;
         }
@@ -697,6 +1013,8 @@ int64_t posix_sys_wait4(int pid, uint64_t status_va, int options) {
 
 /* ---- exit() / exit_group() ---- */
 void posix_sys_exit(int code, int group) {
+    posix_reap_dead_tids();
+
     posix_thr_t *t = posix_cur_thr();
     if (!t || !t->proc) sched_exit();
     posix_proc_t *p = t->proc;
@@ -708,6 +1026,7 @@ void posix_sys_exit(int code, int group) {
         uint64_t phys = vmm_translate(p->space, t->clear_child_tid);
         if (phys) posix_futex_wake_phys(phys, 1);
     }
+    fwait_clear_tid(sched_current());
 
     int last = 0;
     int wake_list[WAITQ_MAX * 2];
@@ -715,12 +1034,15 @@ void posix_sys_exit(int code, int group) {
 
     uint64_t f = sched_irq_save();
     spin_lock(&s_ptab_lock);
-    t->used = 0;
+    /* used=2: cikis sonrasi cekirdek yigini baska baglamda sched_reap ile geri alinir */
+    t->proc = 0;
+    t->used = (t->sched_tid > 0) ? 2 : 0;
     if (p->nthreads > 0) p->nthreads--;
     if (p->state == 1 && (group || p->nthreads <= 0)) {
         p->nthreads = 0;
         p->exit_code = code;
         p->state = 2; /* zombie */
+        p->exit_sched_tid = t->sched_tid;
         last = 1;
         int w;
         while ((w = waitq_pop(&p->wait_wq)) >= 0 && wn < WAITQ_MAX)
@@ -736,35 +1058,29 @@ void posix_sys_exit(int code, int group) {
 
     if (last) {
         /* SMP guvenligi: adres alanini (PML4) yikmadan once tum kardes
-         * thread'lerin diger CPU'lardan inmesini bekle (sinirsiz thread). */
-        for (;;) {
-            sched_tid_t sib_batch[64];
-            int sib_n = 0;
-            uint64_t sf = sched_irq_save();
-            spin_lock(&s_ptab_lock);
-            int tcap = s_pthr_cap;
-            for (int i = 0; i < tcap && sib_n < 64; i++) {
-                posix_thr_t *st = pthr_slot(i);
-                if (st && st->used && st->proc == p) {
-                    st->used = 0;
-                    if (st->sched_tid > 0 && st->sched_tid != sched_current())
-                        sib_batch[sib_n++] = st->sched_tid;
-                }
-            }
-            spin_unlock(&s_ptab_lock);
-            sched_irq_restore(sf);
-            if (sib_n == 0) break;
-            for (int i = 0; i < sib_n; i++) {
-                sched_terminate_task(sib_batch[i]);
-                sched_reap(sib_batch[i]);
-            }
-        }
+         * thread'lerin futex kuyrugunu temizle, durdur ve bic. */
+        posix_quiesce_siblings(p, 0);
         posix_fd_close_all(p, 0);
         /* Kendi CR3'umuzden cekirdek CR3'une gec ki vmm_space_destroy
          * aktif CR3'u yikmaya calismasin. */
         vmm_state_t *vst = VMM_STATE;
         if (vst && vst->kernel_space) sched_set_current_cr3(vst->kernel_space);
-        posix_vm_destroy_proc(p);
+        if (p->vfork_active) {
+            uint64_t vf = sched_irq_save();
+            spin_lock(&s_ptab_lock);
+            p->space = 0;
+            p->vmas = 0;
+            p->vma_cap = 0;
+            p->vfork_active = 0;
+            p->vfork_done = 1;
+            int w;
+            while ((w = waitq_pop(&p->wait_wq)) >= 0 && wn < WAITQ_MAX * 2)
+                wake_list[wn++] = w;
+            spin_unlock(&s_ptab_lock);
+            sched_irq_restore(vf);
+        } else {
+            posix_vm_destroy_proc(p);
+        }
     }
 
     for (int i = 0; i < wn; i++) sched_wake(wake_list[i]);
@@ -779,6 +1095,7 @@ int64_t posix_sys_arch_prctl(int code, uint64_t addr) {
     posix_thr_t *t = posix_cur_thr();
     if (!t) return -ESRCH;
     if (code == ARCH_SET_FS) {
+        if (addr >= VMM_USER_TOP) return -EINVAL;
         t->fs_base = addr;
         sched_set_fs_base(addr);
         return 0;
@@ -872,9 +1189,8 @@ int64_t posix_sys_futex(uint64_t uaddr, int op, uint32_t val,
     if (!p || (uaddr & 3ull)) return -EINVAL;
     int cmd = op & FUTEX_CMD_MASK;
 
+    if (!posix_uprobe(uaddr, 4, 0)) return -EFAULT;
     uint64_t phys = vmm_translate(p->space, uaddr);
-    if (!phys && posix_vm_fault_page(p, uaddr, 0, 0))
-        phys = vmm_translate(p->space, uaddr);
     if (!phys) return -EFAULT;
 
     if (cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET) {
@@ -976,9 +1292,9 @@ int64_t posix_sys_futex(uint64_t uaddr, int op, uint32_t val,
     }
 
     if (cmd == FUTEX_REQUEUE || cmd == FUTEX_CMP_REQUEUE) {
+        if (uaddr2 & 3ull) return -EINVAL;
+        if (!posix_uprobe(uaddr2, 4, 0)) return -EFAULT;
         uint64_t phys2 = vmm_translate(p->space, uaddr2);
-        if (!phys2 && posix_vm_fault_page(p, uaddr2, 0, 0))
-            phys2 = vmm_translate(p->space, uaddr2);
         if (!phys2) return -EFAULT;
         int wake_max = (int)val;
         int req_max = (int)(uint32_t)timeout_va;
@@ -1055,7 +1371,7 @@ int posix_oom_list_cb(asi_oom_app_t *out, int max_out) {
         uint8_t frz = 0;
         for (int j = 0; j < tcap; j++) {
             posix_thr_t *t = pthr_slot(j);
-            if (t && t->used && t->proc == p && t->sched_tid > 0) {
+            if (t && t->used == 1 && t->proc == p && t->sched_tid > 0) {
                 if (sched_is_frozen(t->sched_tid)) { frz = 1; break; }
             }
         }
@@ -1080,7 +1396,7 @@ void posix_oom_freeze_cb(int freeze) {
         int tcap = s_pthr_cap;
         while (cursor < tcap && bn < 64) {
             posix_thr_t *t = pthr_slot(cursor++);
-            if (t && t->used && t->proc && t->proc->used &&
+            if (t && t->used == 1 && t->proc && t->proc->used &&
                 t->proc->state == 1 && t->sched_tid > 0) {
                 batch[bn++] = t->sched_tid;
             }
@@ -1134,31 +1450,7 @@ int posix_oom_kill_cb(int pid) {
     sched_irq_restore(f);
 
     /* Surecin tum cekirdek thread'lerini durdur, futex kuyrugunu temizle ve bic */
-    for (;;) {
-        sched_tid_t batch[64];
-        int bn = 0;
-        f = sched_irq_save();
-        spin_lock(&s_ptab_lock);
-        int tcap = s_pthr_cap;
-        for (int i = 0; i < tcap && bn < 64; i++) {
-            posix_thr_t *t = pthr_slot(i);
-            if (t && t->used && t->proc == p) {
-                t->used = 0;
-                if (t->sched_tid > 0) batch[bn++] = t->sched_tid;
-            }
-        }
-        spin_unlock(&s_ptab_lock);
-        sched_irq_restore(f);
-        if (bn == 0) break;
-
-        for (int i = 0; i < bn; i++) {
-            fwait_clear_tid(batch[i]);
-            if (batch[i] != sched_current()) {
-                sched_terminate_task(batch[i]);
-                sched_reap(batch[i]);
-            }
-        }
-    }
+    posix_quiesce_siblings(p, 0);
 
     /* FD'leri kapat (boru/soket/SHM/GFX pencereleri temizlenir) */
     posix_fd_close_all(p, 0);
@@ -1168,7 +1460,21 @@ int posix_oom_kill_cb(int pid) {
     if (p->space && vst && vst->kernel_space && vmm_current() == p->space) {
         sched_set_current_cr3(vst->kernel_space);
     }
-    posix_vm_destroy_proc(p);
+    if (p->vfork_active) {
+        f = sched_irq_save();
+        spin_lock(&s_ptab_lock);
+        p->space = 0;
+        p->vmas = 0;
+        p->vma_cap = 0;
+        p->vfork_active = 0;
+        p->vfork_done = 1;
+        while ((w = waitq_pop(&p->wait_wq)) >= 0 && wn < WAITQ_MAX * 2)
+            wake_list[wn++] = w;
+        spin_unlock(&s_ptab_lock);
+        sched_irq_restore(f);
+    } else {
+        posix_vm_destroy_proc(p);
+    }
 
     if (!keep_zombie) {
         f = sched_irq_save();

@@ -84,6 +84,10 @@ static int ahci_cmd_sg(ahci_ctx_t *c, int write, uint8_t *fis, int fis_dw,
     for (t = 0; t < 2000000L; t++) {
         if (!(p[0x38/4] & 1u) && !(p[0x20/4] & 0x88u)) break;
     }
+    if ((p[0x38/4] & 1u) || (p[0x20/4] & 0x88u)) {
+        BDBG("[ahci] busy timeout ci=%08X tfd=%08X\n", p[0x38/4], p[0x20/4]);
+        return -1;
+    }
     p[0x10/4] = 0xFFFFFFFFu;  /* PxIS temizle */
 
     uint32_t *h = (uint32_t *)c->cl;

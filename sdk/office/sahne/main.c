@@ -103,6 +103,7 @@ static char g_doc[64]   = "sunum.sln";
 static int  g_untitled  = 1;
 static int  g_theme_idx = 0;
 static int  g_acc_idx   = 0;
+static int  g_pres      = 0;
 
 static const uint32_t SLIDE_BG[4]   = { 0xFFFFFF, 0x1E293B, 0xF5F5F4, 0x0F172A };
 static const uint32_t SLIDE_INK[4]  = { 0x1A1D24, 0xF1F5F9, 0x1C1917, 0xF8FAFC };
@@ -262,12 +263,41 @@ static void rib_item(wolf_id w, void *u)
     edit_field(s->nitem - 1);
 }
 
+static void rib_present(wolf_id w, void *u)
+{
+    (void)w; (void)u;
+    commit_edit();
+    g_pres = 1;
+    rebuild();
+}
+
+static void pres_prev_cb(wolf_id w, void *u)
+{
+    (void)w; (void)u;
+    if (g_cur > 0) { g_cur--; rebuild(); }
+}
+
+static void pres_next_cb(wolf_id w, void *u)
+{
+    (void)w; (void)u;
+    if (g_cur + 1 < g_n) { g_cur++; rebuild(); }
+    else wolf_notify("Sahne", "Sunumun sonuna gelindi");
+}
+
+static void pres_exit_cb(wolf_id w, void *u)
+{
+    (void)w; (void)u;
+    g_pres = 0;
+    rebuild();
+}
+
 static void tab_cb(wolf_id w, void *u)
 {
     (void)w;
     int idx = (int)(long)u;
     if (idx == 0) rib_open(0, 0);
     else if (idx == 2) rib_item(0, 0);
+    else if (idx == 5) rib_present(0, 0);
 }
 
 static void tabribbon(void)
@@ -292,21 +322,25 @@ static void tabribbon(void)
     int y = S(70), h = S(70);
     wolf_id rb = wolf_panel(g_root, 0, y, g_w, h);
     bgc(rb, C_GROUND); rad(rb, 0); bgo(rb, 100); brd_c(rb, 2, C_LINE);
-    struct { int x, w; const char *t; wolf_event_fn cb; } btns[6] = {
+    struct { int x, w; const char *t; wolf_event_fn cb; } btns[7] = {
         { 14,  58, "Aç",            rib_open },
         { 78,  68, "Kaydet",        rib_save },
         { 152, 106, "Farklı Kaydet", rib_save_as },
         { 268, 84, "Yeni slayt",    rib_new },
         { 358, 80, "Slaytı sil",    rib_del },
         { 444, 86, "Madde ekle",    rib_item },
+        { 540, 86, "Sunum",         rib_present },
     };
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 7; i++) {
+        int pri = (i == 1 || i == 6);
         wolf_id b = wolf_panel(rb, S(btns[i].x), S(10), S(btns[i].w), S(30));
-        bgc(b, i == 1 ? C_ACC : C_FIELD); rad(b, S(6)); bgo(b, 100);
-        if (i != 1) brd_c(b, 15, 0x333A47);
-        wolf_set_click(b, 1); hov(b, i == 1 ? 0x2E6FD6 : 0x1A1E26); wolf_on_click(b, btns[i].cb);
+        bgc(b, i == 6 ? 0x16A34A : (i == 1 ? C_ACC : C_FIELD)); rad(b, S(6)); bgo(b, 100);
+        if (!pri) brd_c(b, 15, 0x333A47);
+        wolf_set_click(b, 1);
+        hov(b, i == 6 ? 0x15803D : (i == 1 ? 0x2E6FD6 : 0x1A1E26));
+        wolf_on_click(b, btns[i].cb);
         lab(b, 0, (S(30) - F(12) - 6) / 2, btns[i].w, btns[i].t, 12,
-            i == 1 ? 0xFFFFFF : C_TXT, 1);
+            pri ? 0xFFFFFF : C_TXT, 1);
     }
     lab(rb, 14, h - S(16), 440, "Metne tıkla: yerinde düzenle · Enter: kaydet",
         11, 0x7D8491, -1);
@@ -677,6 +711,87 @@ static void save_file(void)
 /* ---- kurulum ---- */
 static void build(void);
 
+static void paint_present(void)
+{
+    wolf_id ov = wolf_panel(g_root, 0, 0, g_w, g_h);
+    bgc(ov, 0x050608); bgo(ov, 100); rad(ov, 0);
+
+    int maxw = g_w - S(64), maxh = g_h - S(96);
+    int sw = maxw, sh = (sw * 9) / 16;
+    if (sh > maxh) { sh = maxh; sw = (sh * 16) / 9; }
+    if (sw < S(320)) sw = S(320);
+    if (sh < S(180)) sh = S(180);
+    int sx = (g_w - sw) / 2;
+    int sy = (g_h - S(56) - sh) / 2;
+    if (sy < S(16)) sy = S(16);
+
+    wolf_id sl = wolf_panel(ov, sx, sy, sw, sh);
+    bgc(sl, SLIDE_BG[g_theme_idx]); bgo(sl, 100); rad(sl, S(6));
+    wolf_style(sl, WOLF_SP_SHADOW_WIDTH, S(36), 0);
+    wolf_style(sl, WOLF_SP_SHADOW_COLOR, 0x000000, 0);
+    wolf_style(sl, WOLF_SP_SHADOW_OPA, 60, 0);
+    wolf_set_click(sl, 1);
+    wolf_on_click(sl, pres_next_cb);
+
+    slide_t *s = &g_sl[g_cur];
+    uint32_t ink = SLIDE_INK[g_theme_idx];
+    uint32_t sub = SLIDE_SUB[g_theme_idx];
+    uint32_t acc = SLIDE_ACC[g_acc_idx];
+
+    int pad_x = sw / 12;
+    int ty = sh / 6;
+    wolf_id tl = wolf_label(sl, pad_x, ty, s->title[0] ? s->title : "(Başlıksız slayt)");
+    wolf_resize(tl, sw - 2 * pad_x, F(44) + 12);
+    wolf_style(tl, WOLF_SP_TEXT_LONG, 0, 0);
+    fnt(tl, 44); tcol(tl, ink);
+
+    if (s->sub[0]) {
+        wolf_id slb = wolf_label(sl, pad_x, ty + S(64), s->sub);
+        wolf_resize(slb, sw - 2 * pad_x, F(20) + 10);
+        wolf_style(slb, WOLF_SP_TEXT_LONG, 0, 0);
+        fnt(slb, 20); tcol(slb, sub);
+    }
+
+    for (int k = 0; k < s->nitem && k < 3; k++) {
+        int iy = ty + S(130) + k * S(48);
+        wolf_id d = wolf_panel(sl, pad_x, iy + S(8), S(10), S(10));
+        bgc(d, acc); bgo(d, 100); rad(d, S(5));
+        wolf_id il = wolf_label(sl, pad_x + S(24), iy, s->item[k]);
+        wolf_resize(il, sw - 2 * pad_x - S(24), F(22) + 10);
+        wolf_style(il, WOLF_SP_TEXT_LONG, 0, 0);
+        fnt(il, 22); tcol(il, ink);
+    }
+
+    /* Alt sunum kontrol cubugu */
+    int bar_w = S(420), bar_h = S(40);
+    wolf_id bar = wolf_panel(ov, (g_w - bar_w) / 2, g_h - S(52), bar_w, bar_h);
+    bgc(bar, 0x181B22); bgo(bar, 92); rad(bar, S(10)); brd_c(bar, 15, 0x2C313B);
+
+    wolf_id bp = wolf_panel(bar, S(8), S(6), S(88), S(28));
+    bgc(bp, C_FIELD); bgo(bp, 100); rad(bp, S(6)); brd_c(bp, 15, 0x333A47);
+    wolf_set_click(bp, 1); hov(bp, 0x262B35); wolf_on_click(bp, pres_prev_cb);
+    lab(bp, 0, (S(28) - F(12) - 6) / 2, 88, "< Önceki", 12,
+        g_cur > 0 ? C_TXT : C_META, 1);
+
+    char cnt[24], n1[8], n2[8];
+    sito(n1, sizeof n1, g_cur + 1);
+    sito(n2, sizeof n2, g_n);
+    scpy(cnt, sizeof cnt, n1);
+    sadd(cnt, sizeof cnt, " / ");
+    sadd(cnt, sizeof cnt, n2);
+    lab(bar, S(102), (bar_h - F(13) - 6) / 2, 110, cnt, 13, C_TXT2, 1);
+
+    wolf_id bn = wolf_panel(bar, S(218), S(6), S(96), S(28));
+    bgc(bn, C_ACC); bgo(bn, 100); rad(bn, S(6));
+    wolf_set_click(bn, 1); hov(bn, 0x2E6FD6); wolf_on_click(bn, pres_next_cb);
+    lab(bn, 0, (S(28) - F(12) - 6) / 2, 96, "Sonraki >", 12, 0xFFFFFF, 1);
+
+    wolf_id bx = wolf_panel(bar, S(322), S(6), S(90), S(28));
+    bgc(bx, 0x2A1619); bgo(bx, 100); rad(bx, S(6)); brd_c(bx, 15, 0x7F1D1D);
+    wolf_set_click(bx, 1); hov(bx, 0xC42B1C); wolf_on_click(bx, pres_exit_cb);
+    lab(bx, 0, (S(28) - F(12) - 6) / 2, 90, "Çıkış", 12, 0xFCA5A5, 1);
+}
+
 static void rebuild(void)
 {
     commit_edit();
@@ -686,6 +801,10 @@ static void rebuild(void)
     scpy(t, sizeof t, g_doc);
     sadd(t, sizeof t, " — Sahne");
     wolf_clear(g_root);
+    if (g_pres) {
+        paint_present();
+        return;
+    }
     titlebar(t);
     tabribbon();
     for (int i = 0; i < NSLIDE_MAX; i++) { g_thumb[i] = 0; g_tlab[i] = 0; }

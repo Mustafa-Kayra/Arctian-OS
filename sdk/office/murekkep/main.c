@@ -98,7 +98,7 @@ static void sito(char *d, int cap, int v)
 }
 
 /* ---- belge ---- */
-#define DOC_CAP 8192
+#define DOC_CAP 32768
 static char g_doc[DOC_CAP] = "";
 static char g_file[160] = "C:/belgeler/belge.txt";
 static char g_docname[64] = "belge.txt";

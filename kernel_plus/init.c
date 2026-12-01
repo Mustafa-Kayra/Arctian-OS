@@ -136,16 +136,48 @@ static int sys_esp_update_kernel(const void *elf_data, uint32_t elf_size) {
     if (fat32_mkdir("/EFI") == 0 && fat32_mkdir("/EFI/ARCTIAN") == 0) {
         uint32_t vsz = 0;
         int vdir = 0;
-        /* Once gecici dosya yazip dogrula, sonra KERNEL.ELF'i guncelle */
+        /* Once gecici dosya yazip dogrula, sonra eski KERNEL.ELF'i KERNEL.OLD
+         * olarak yedekle, en son KERNEL.ELF'i guncelle */
         if (fat32_write_file("/EFI/ARCTIAN/KERNEL.NEW", elf_data, elf_size) == 0 &&
             fat_stat("/EFI/ARCTIAN/KERNEL.NEW", &vsz, &vdir) == 0 &&
-            !vdir && vsz == elf_size &&
-            fat32_write_file("/EFI/ARCTIAN/KERNEL.ELF", elf_data, elf_size) == 0 &&
-            fat_stat("/EFI/ARCTIAN/KERNEL.ELF", &vsz, &vdir) == 0 &&
             !vdir && vsz == elf_size) {
-            (void)fat32_delete_file("/EFI/ARCTIAN/KERNEL.NEW");
-            blockdev_flush(esp_bdev);
-            rc = 0;
+            uint32_t old_sz = 0;
+            int old_dir = 0;
+            int backup_ok = 1;
+            if (fat_stat("/EFI/ARCTIAN/KERNEL.ELF", &old_sz, &old_dir) == 0 &&
+                !old_dir && old_sz >= 64u && old_sz <= 16u * 1024u * 1024u) {
+                uint8_t *old_buf = (uint8_t *)kmalloc(old_sz);
+                if (!old_buf) {
+                    backup_ok = 0;
+                } else {
+                    if (fat_read_path("/EFI/ARCTIAN/KERNEL.ELF", old_buf, old_sz) == old_sz) {
+                        if (old_buf[0] == 0x7Fu && old_buf[1] == 'E' &&
+                            old_buf[2] == 'L'  && old_buf[3] == 'F' &&
+                            old_buf[4] == 2u) {
+                            uint32_t bsz = 0;
+                            int bdir = 0;
+                            if (fat32_write_file("/EFI/ARCTIAN/KERNEL.OLD", old_buf, old_sz) != 0 ||
+                                fat_stat("/EFI/ARCTIAN/KERNEL.OLD", &bsz, &bdir) != 0 ||
+                                bdir || bsz != old_sz) {
+                                backup_ok = 0;
+                            }
+                        }
+                    } else {
+                        backup_ok = 0;
+                    }
+                    kfree(old_buf);
+                }
+            }
+            if (backup_ok &&
+                fat32_write_file("/EFI/ARCTIAN/KERNEL.ELF", elf_data, elf_size) == 0 &&
+                fat_stat("/EFI/ARCTIAN/KERNEL.ELF", &vsz, &vdir) == 0 &&
+                !vdir && vsz == elf_size) {
+                (void)fat32_delete_file("/EFI/ARCTIAN/KERNEL.NEW");
+                blockdev_flush(esp_bdev);
+                rc = 0;
+            } else {
+                (void)fat32_delete_file("/EFI/ARCTIAN/KERNEL.NEW");
+            }
         } else {
             (void)fat32_delete_file("/EFI/ARCTIAN/KERNEL.NEW");
         }
@@ -582,7 +614,27 @@ static int  net_submit(void (*fn)(void *), asi_net_done_t done, void *user) {
     return net_task_submit(fn, done, user);
 }
 static int  net_busy(void) { return net_task_busy(); }
-static void net_service(void) { net_task_service(); }
+static volatile int s_bg_io_active = 0;
+
+static void net_service(void) {
+    /* net_task_service() tamamlanma callback'leri (done) LVGL/masaustu UI
+     * nesnelerini guncelledigi icin her zaman masaustu baglaminda (CPU 0)
+     * calismalidir; bosta iken O(1) tek durum kontroludur, UI'yi bloklamaz. */
+    net_task_service();
+}
+
+static void asi_audio_service(void) {
+    if (__atomic_load_n(&s_bg_io_active, __ATOMIC_ACQUIRE)) return;
+    audio_service();
+}
+
+static void bg_io_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        audio_service();
+        sched_sleep_ms(4);
+    }
+}
 
 /* ---- Guvenlik duvari ASI sarmallari ---- */
 static int fw_perm(void) { return caps_check(CAP_NET) != 0; }
@@ -1038,8 +1090,12 @@ void kernel_plus_main(void *arg) {
     extern void iwl_ax201_register(void);
     extern void wifi_generic_register(void);
     extern void ath9k_register(void);
+    extern void rtw_pci_register(void);
+    extern void usb_wifi_register(void);
     iwl_ax201_register();
     ath9k_register();          /* AR928x: wifi_generic'den ONCE kayitli olmali */
+    rtw_pci_register();        /* Realtek PCIe Wi-Fi (8188EE/8723BE/8821CE/8822CE) */
+    usb_wifi_register();       /* USB Wi-Fi (Realtek/MT7601U/Ralink) */
     wifi_generic_register();
     net_init();
     ipv4_init();
@@ -1232,7 +1288,7 @@ void kernel_plus_main(void *arg) {
     s_audio.is_playing = audio_is_playing;
     s_audio.set_volume = audio_set_volume;
     s_audio.volume = audio_volume;
-    s_audio.service = audio_service;
+    s_audio.service = asi_audio_service;
     s_audio.last_error = audio_last_error;
     s_audio.sample_rate = audio_sample_rate;
     s_crypt.present = diskcrypt_present;
@@ -1427,6 +1483,10 @@ void kernel_plus_main(void *arg) {
     terminal_writestring("kernel_plus: desktop baslatiliyor...\n");
     klog_write(KLOG_INFO, "boot", "desktop baslatiliyor");
     klog_flush();
+    if (sched_spawn("bg_io", bg_io_worker, 0) > 0) {
+        __atomic_store_n(&s_bg_io_active, 1, __ATOMIC_RELEASE);
+        serial_puts("[kp] bg_io arkaplan servisi aktif (UI bloklamaz)\n");
+    }
     serial_puts("[kp] jumping to desktop\n");
     ((void (*)(void *))(uintptr_t)d.load_addr)(g_asi);
 

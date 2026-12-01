@@ -9,14 +9,17 @@ static bdev_ops_t s_ops[BLOCKDEV_MAX];
 static int s_count = 0;
 static void (*s_scan_hook)(void) = 0;
 
-/* ---- Blok onbellek (write-back, 4-yollu set-associative) ----
+/* ---- Blok onbellek (write-back, 7-yollu set-associative, 448 KiB) ----
  * Yalnizca kernel_plus acar; main_kernel/install kapali kalir, boylece
  * moduller arasi onbellek tutarsizligi olusmaz. Sifreleme durumu
- * degistiginde storage_set_crypt onbellegi bosaltip gecersiz kilar. */
+ * degistiginde storage_set_crypt onbellegi bosaltip gecersiz kilar.
+ * ATA DMA tamponu BLK_SCRATCH_BASE + 0x80000 adresinde oldugu icin
+ * 512 KiB altinda tutulur. */
 #define BC_SETS     128
-#define BC_WAYS     4
+#define BC_WAYS     7
 #define BC_SECTORS  (BC_SETS * BC_WAYS)
-#define BC_BYPASS   256
+#define BC_BYPASS   512u
+#define BC_RA_SECS  32u
 
 typedef struct {
     uint8_t  data[512];
@@ -27,35 +30,52 @@ typedef struct {
     uint32_t age;
 } bc_line_t;
 
+_Static_assert((size_t)BC_SECTORS * sizeof(bc_line_t) <= 0x80000u,
+               "blockdev cache must not overlap ATA DMA scratch buffer");
+
 static bc_line_t *const s_bc = (bc_line_t *)(uintptr_t)BLK_SCRATCH_BASE;
 static uint32_t  s_bc_clock = 1;
 static int       s_bc_on = 0;
 static uint32_t  s_bc_hits = 0;
 static uint32_t  s_bc_misses = 0;
+static uint64_t  s_ra_next_lba[BLOCKDEV_MAX];
+static uint8_t   s_ra_buf[BC_RA_SECS * 512u];
 
 /* ---- Islemci kilidi ----
  * AHCI/ATA/NVMe suruculerinin hepsinde tek ortak DMA tamponu ve tek
  * komut slotu var; blok onbellegi de tek tablo. Zamanlayici calisirken
  * iki is ayni anda diske dokunursa veriler ayni tamponda/slotta karisir,
- * onbellegi iki is birdan gunceller. Tum halka acik girisler bu kilitte
+ * onbellegi iki is birden gunceller. Tum halka acik girisler bu kilitte
  * siraya girer.
- * Kilit polling boyunca tutulur: normal islem milisaniyelerde biter;
- * aygit zamanasiminda bekleyen is bir sure bosuna doner ama diskteki
- * veri bozulmaz. Kilit sirali (reentrant) DEGIL: ic yollar kilit alan
- * halka acik fonksiyonu yeniden cagirmaz. */
+ * Kilit IRQ-guvenlidir (pushfq; cli / popfq): kesme isleyicisi ayni
+ * CPU'da kilidi yeniden almaya calisip kilitlenemez. */
 static volatile uint32_t s_bk;
 
-static void blk_enter(void) {
-    uint32_t busy;
+static inline uint64_t blk_irq_save(void) {
+    uint64_t flags;
+    __asm__ volatile ("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
+    return flags;
+}
+
+static inline void blk_irq_restore(uint64_t flags) {
+    __asm__ volatile ("pushq %0; popfq" :: "r"(flags) : "memory", "cc");
+}
+
+static uint64_t blk_enter(void) {
     for (;;) {
+        uint64_t fl = blk_irq_save();
+        uint32_t busy;
         __asm__ volatile ("lock xchgl %0, %1"
                           : "=r"(busy), "+m"(s_bk) : "0"(1u) : "memory");
-        if (!busy) return;
+        if (!busy) return fl;
+        blk_irq_restore(fl);
         __asm__ volatile ("pause");
     }
 }
-static void blk_leave(void) {
-    __asm__ volatile ("movl $0, %0" :: "m"(s_bk) : "memory");
+
+static void blk_leave(uint64_t fl) {
+    __atomic_store_n(&s_bk, 0u, __ATOMIC_RELEASE);
+    blk_irq_restore(fl);
 }
 
 static int bd_raw_read(int idx, uint64_t lba, uint32_t count, void *buf) {
@@ -77,7 +97,7 @@ static bc_line_t *bc_find(int dev, uint64_t lba) {
     return 0;
 }
 
-static bc_line_t *bc_slot(int dev, uint64_t lba) {
+static int bc_slot(int dev, uint64_t lba, bc_line_t **out) {
     bc_line_t *base = &s_bc[bc_set(dev, lba) * BC_WAYS];
     bc_line_t *v = 0;
     for (int w = 0; w < BC_WAYS; w++)
@@ -88,22 +108,25 @@ static bc_line_t *bc_slot(int dev, uint64_t lba) {
             if (base[w].age < v->age) v = &base[w];
     }
     if (v->valid && v->dirty) {
-        /* Tahliye yazisi basarisiz olursa kirli veri kaybolur; sessiz
-         * gecmek yerine logla (kaydin geri gelme sansi yok, yer acmaliydik). */
-        if (bd_raw_write(v->dev, v->lba, 1, v->data) != 0)
+        if (bd_raw_write(v->dev, v->lba, 1, v->data) != 0) {
             klog_write(KLOG_ERR, "blockdev", "cache tahliye yazisi basarisiz");
+            return -1;
+        }
+        v->dirty = 0;
     }
     v->dev = dev;
     v->lba = lba;
     v->valid = 1;
     v->dirty = 0;
     v->age = s_bc_clock++;
-    return v;
+    *out = v;
+    return 0;
 }
 
 static int bc_read(int idx, uint64_t lba, uint32_t count, void *buf) {
     uint8_t *p = (uint8_t *)buf;
     uint32_t i = 0;
+    int had_miss = 0;
     while (i < count) {
         bc_line_t *l = bc_find(idx, lba + i);
         if (l) {
@@ -113,16 +136,36 @@ static int bc_read(int idx, uint64_t lba, uint32_t count, void *buf) {
             i++;
             continue;
         }
+        had_miss = 1;
         uint32_t j = i + 1;
         while (j < count && !bc_find(idx, lba + j)) j++;
         if (bd_raw_read(idx, lba + i, j - i, p + (size_t)i * 512u) != 0) return -1;
         for (uint32_t k = i; k < j; k++) {
-            bc_line_t *v = bc_slot(idx, lba + k);
+            bc_line_t *v = 0;
+            if (bc_slot(idx, lba + k, &v) != 0) return -1;
             memcpy(v->data, p + (size_t)k * 512u, 512);
             s_bc_misses++;
         }
         i = j;
     }
+    /* Ardisik kucuk okumalarda sonraki BC_RA_SECS sektoru onceden yukle */
+    if (had_miss && count <= BC_RA_SECS && s_ra_next_lba[idx] == lba &&
+        s_ops[idx].sectors > 0 && lba + count < s_ops[idx].sectors) {
+        uint64_t ra_lba = lba + count;
+        uint64_t rem = s_ops[idx].sectors - ra_lba;
+        uint32_t ra_cnt = (rem < BC_RA_SECS) ? (uint32_t)rem : BC_RA_SECS;
+        if (ra_cnt > 0 && !bc_find(idx, ra_lba) &&
+            bd_raw_read(idx, ra_lba, ra_cnt, s_ra_buf) == 0) {
+            for (uint32_t k = 0; k < ra_cnt; k++) {
+                if (!bc_find(idx, ra_lba + k)) {
+                    bc_line_t *v = 0;
+                    if (bc_slot(idx, ra_lba + k, &v) != 0) return -1;
+                    memcpy(v->data, s_ra_buf + (size_t)k * 512u, 512);
+                }
+            }
+        }
+    }
+    s_ra_next_lba[idx] = lba + count;
     return 0;
 }
 
@@ -130,7 +173,7 @@ static int bc_write(int idx, uint64_t lba, uint32_t count, const void *buf) {
     const uint8_t *p = (const uint8_t *)buf;
     for (uint32_t i = 0; i < count; i++) {
         bc_line_t *l = bc_find(idx, lba + i);
-        if (!l) l = bc_slot(idx, lba + i);
+        if (!l && bc_slot(idx, lba + i, &l) != 0) return -1;
         memcpy(l->data, p + (size_t)i * 512u, 512);
         l->dirty = 1;
         l->age = s_bc_clock++;
@@ -157,31 +200,33 @@ static int bc_flush_all_locked(void) {
 }
 
 int blockdev_cache_flush_all(void) {
-    blk_enter();
+    uint64_t fl = blk_enter();
     int err = bc_flush_all_locked();
-    blk_leave();
+    blk_leave(fl);
     return err;
 }
 
 void blockdev_cache_invalidate(void) {
-    blk_enter();
+    uint64_t fl = blk_enter();
     for (int i = 0; i < BC_SECTORS; i++) {
         s_bc[i].valid = 0;
         s_bc[i].dirty = 0;
     }
-    blk_leave();
+    for (int i = 0; i < BLOCKDEV_MAX; i++) s_ra_next_lba[i] = 0;
+    blk_leave(fl);
 }
 
 /* Sifreleme anahtari degisirken onbellegi tek atomik hareketle bosalt:
  * flush ile gecersiz kilma arasina baska isin yazimi sikismasin. */
 void blockdev_cache_reset(void) {
-    blk_enter();
+    uint64_t fl = blk_enter();
     bc_flush_all_locked();
     for (int i = 0; i < BC_SECTORS; i++) {
         s_bc[i].valid = 0;
         s_bc[i].dirty = 0;
     }
-    blk_leave();
+    for (int i = 0; i < BLOCKDEV_MAX; i++) s_ra_next_lba[i] = 0;
+    blk_leave(fl);
 }
 
 void blockdev_cache_stats(uint32_t *hits, uint32_t *misses) {
@@ -222,7 +267,7 @@ int blockdev_info(int idx, blockdev_info_t *out) {
 
 int blockdev_read(int idx, uint64_t lba, uint32_t count, void *buf) {
     if (idx < 0 || idx >= s_count || !s_ops[idx].read) return -1;
-    blk_enter();
+    uint64_t fl = blk_enter();
     if (!s_bc_on || count == 0 || count > BC_BYPASS) {
         int r = bd_raw_read(idx, lba, count, buf);
         /* Bypass okumasi diska dogrudan gider; ama onbellekte bu araliga
@@ -237,17 +282,17 @@ int blockdev_read(int idx, uint64_t lba, uint32_t count, void *buf) {
                 if (l) memcpy(p + (size_t)i * 512u, l->data, 512);
             }
         }
-        blk_leave();
+        blk_leave(fl);
         return r;
     }
     int r = bc_read(idx, lba, count, buf);
-    blk_leave();
+    blk_leave(fl);
     return r;
 }
 
 int blockdev_write(int idx, uint64_t lba, uint32_t count, const void *buf) {
     if (idx < 0 || idx >= s_count || !s_ops[idx].write) return -1;
-    blk_enter();
+    uint64_t fl = blk_enter();
     if (!s_bc_on || count == 0 || count > BC_BYPASS) {
         int r = bd_raw_write(idx, lba, count, buf);
         /* Bypass yazimi diska dogrudan gider. Onbellekte bu araliga ait
@@ -260,22 +305,22 @@ int blockdev_write(int idx, uint64_t lba, uint32_t count, const void *buf) {
                 bc_line_t *l = bc_find(idx, lba + i);
                 if (l) { l->valid = 0; l->dirty = 0; }
             }
-        blk_leave();
+        blk_leave(fl);
         return r;
     }
     int r = bc_write(idx, lba, count, buf);
-    blk_leave();
+    blk_leave(fl);
     return r;
 }
 
 int blockdev_flush(int idx) {
     if (idx < 0 || idx >= s_count) return -1;
-    blk_enter();
+    uint64_t fl = blk_enter();
     int r = 0;
     if (s_bc_on) r = bc_flush_all_locked();
-    if (!s_ops[idx].flush) { blk_leave(); return r; }
+    if (!s_ops[idx].flush) { blk_leave(fl); return r; }
     if (s_ops[idx].flush(s_ops[idx].ctx) != 0) r = -1;
-    blk_leave();
+    blk_leave(fl);
     return r;
 }
 

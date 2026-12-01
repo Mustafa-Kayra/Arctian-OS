@@ -79,6 +79,7 @@ struct gpu_drv {
     uint32_t   caps;
     bool       wc_active;
     bool       active;
+    bool       rgbx8;         /* true if scanout expects R,G,B,X (UEFI GOP RGBX8) */
 
     int        page_count;    /* 1 or 2 */
     int        front_page;    /* 0 or 1 */
@@ -100,6 +101,7 @@ uint32_t              gpu_bench_mbps(void);
 /* High-level rendering / presentation interface */
 void gpu_present_backbuffer(const uint32_t *bb, int bb_w, int bb_h,
                             int x, int y, int w, int h);
+void gpu_present_rects(const int *rects, int count);
 void gpu_flush_rect(int x, int y, int w, int h);
 void gpu_fill_rect(int x, int y, int w, int h, uint32_t color);
 void gpu_alpha_blend_rect(const uint32_t *src, int src_pitch_px,

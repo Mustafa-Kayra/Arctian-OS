@@ -64,9 +64,14 @@ const char* keyboard_get_buffer(void);
 void keyboard_push_hotkey(int code);
 int  keyboard_pop_hotkey(void);
 
-/** Anlik Ctrl/Shift durumu (coklu secim gibi tiklama aninda gereken durumlar icin). */
+/** Anlik Ctrl/Shift/Alt/Win durumu (coklu secim gibi tiklama aninda gereken durumlar icin). */
 int  keyboard_ctrl_down(void);
 int  keyboard_shift_down(void);
+int  keyboard_alt_down(void);
+int  keyboard_win_down(void);
+
+/** Non-destructive peek of the next pending key-press byte (-1 if empty). */
+int  keyboard_key_peek(void);
 
 /** v1.1 self-test for TR-Q, TR-F, and AltGr UTF-8 mapping. Returns 0 on pass. */
 int  keyboard_v11_selftest(void);

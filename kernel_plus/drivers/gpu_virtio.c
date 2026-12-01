@@ -251,6 +251,7 @@ static int vgpu_submit_cmd(vgpu_state_t *vg,
     while (vg->used->idx == vg->last_used_idx) {
         __asm__ volatile("pause" ::: "memory");
         if (++spins > 50000000u) {
+            vg->last_used_idx = vg->used->idx;
             vgpu_lock_rel(vg, fl);
             serial_puts("[gpu-virtio] controlq timeout!\n");
             return -3;
@@ -262,6 +263,74 @@ static int vgpu_submit_cmd(vgpu_state_t *vg,
     if (resp && resp_len) {
         memcpy(resp, resp_dma, resp_len);
     }
+
+    vgpu_lock_rel(vg, fl);
+    return 0;
+}
+
+/* Batch two controlq commands (e.g. TRANSFER_TO_HOST_2D + RESOURCE_FLUSH)
+ * in a single lock acquisition and single doorbell kick -> 2x fewer VMEXITs! */
+static int vgpu_submit_pair(vgpu_state_t *vg,
+                            const void *req1, uint32_t req1_len, uint32_t resp1_len,
+                            const void *req2, uint32_t req2_len, uint32_t resp2_len) {
+    if (!vg || !vg->desc || !vg->avail || !vg->used || !vg->dma_buf || vg->qsize < 4u)
+        return -1;
+    if (req1_len > 1024u || resp1_len > 1024u || req2_len > 1024u || resp2_len > 1024u)
+        return -2;
+
+    uint64_t fl = vgpu_lock_acq(vg);
+
+    uint8_t *r1_dma = vg->dma_buf;
+    uint8_t *p1_dma = vg->dma_buf + 1024u;
+    uint8_t *r2_dma = vg->dma_buf + 2048u;
+    uint8_t *p2_dma = vg->dma_buf + 3072u;
+    memcpy(r1_dma, req1, req1_len);
+    memset(p1_dma, 0, resp1_len);
+    memcpy(r2_dma, req2, req2_len);
+    memset(p2_dma, 0, resp2_len);
+
+    vg->desc[0].addr  = vg->dma_pa;
+    vg->desc[0].len   = req1_len;
+    vg->desc[0].flags = VIRTQ_DESC_F_NEXT;
+    vg->desc[0].next  = 1u;
+
+    vg->desc[1].addr  = vg->dma_pa + 1024ull;
+    vg->desc[1].len   = resp1_len;
+    vg->desc[1].flags = VIRTQ_DESC_F_WRITE;
+    vg->desc[1].next  = 0u;
+
+    vg->desc[2].addr  = vg->dma_pa + 2048ull;
+    vg->desc[2].len   = req2_len;
+    vg->desc[2].flags = VIRTQ_DESC_F_NEXT;
+    vg->desc[2].next  = 3u;
+
+    vg->desc[3].addr  = vg->dma_pa + 3072ull;
+    vg->desc[3].len   = resp2_len;
+    vg->desc[3].flags = VIRTQ_DESC_F_WRITE;
+    vg->desc[3].next  = 0u;
+
+    __asm__ volatile("mfence" ::: "memory");
+    uint16_t aidx = vg->avail->idx;
+    vg->avail->ring[aidx % vg->qsize] = 0u;
+    vg->avail->ring[(uint16_t)(aidx + 1u) % vg->qsize] = 2u;
+    __asm__ volatile("mfence" ::: "memory");
+    vg->avail->idx = (uint16_t)(aidx + 2u);
+    __asm__ volatile("mfence" ::: "memory");
+
+    *vg->ctrl_notify = 0u;
+
+    uint32_t spins = 0;
+    while ((uint16_t)(vg->used->idx - vg->last_used_idx) < 2u) {
+        __asm__ volatile("pause" ::: "memory");
+        if (++spins > 50000000u) {
+            vg->last_used_idx = vg->used->idx;
+            vgpu_lock_rel(vg, fl);
+            serial_puts("[gpu-virtio] controlq pair timeout!\n");
+            return -3;
+        }
+    }
+    __asm__ volatile("mfence" ::: "memory");
+    vg->last_used_idx = vg->used->idx;
 
     vgpu_lock_rel(vg, fl);
     return 0;
@@ -379,7 +448,6 @@ static void vgpu_flush_rect(gpu_drv_t *drv, int x, int y, int w, int h) {
     if (h > (int)vg->height - y) h = (int)vg->height - y;
     if (w <= 0 || h <= 0) return;
 
-    vgpu_ctrl_hdr_t resp;
     vgpu_cmd_transfer_2d_t tr;
     memset(&tr, 0, sizeof(tr));
     tr.hdr.type    = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
@@ -389,7 +457,6 @@ static void vgpu_flush_rect(gpu_drv_t *drv, int x, int y, int w, int h) {
     tr.r.height    = (uint32_t)h;
     tr.offset      = ((uint64_t)(uint32_t)y * (uint64_t)vg->width + (uint64_t)(uint32_t)x) * 4ull;
     tr.resource_id = vg->res_id;
-    (void)vgpu_submit_cmd(vg, &tr, sizeof(tr), &resp, sizeof(resp));
 
     vgpu_cmd_flush_t flcmd;
     memset(&flcmd, 0, sizeof(flcmd));
@@ -399,7 +466,13 @@ static void vgpu_flush_rect(gpu_drv_t *drv, int x, int y, int w, int h) {
     flcmd.r.width     = (uint32_t)w;
     flcmd.r.height    = (uint32_t)h;
     flcmd.resource_id = vg->res_id;
-    (void)vgpu_submit_cmd(vg, &flcmd, sizeof(flcmd), &resp, sizeof(resp));
+
+    if (vgpu_submit_pair(vg, &tr, sizeof(tr), sizeof(vgpu_ctrl_hdr_t),
+                         &flcmd, sizeof(flcmd), sizeof(vgpu_ctrl_hdr_t)) != 0) {
+        vgpu_ctrl_hdr_t resp;
+        (void)vgpu_submit_cmd(vg, &tr, sizeof(tr), &resp, sizeof(resp));
+        (void)vgpu_submit_cmd(vg, &flcmd, sizeof(flcmd), &resp, sizeof(resp));
+    }
     vg->flush_count++;
 }
 

@@ -35,6 +35,7 @@ void       adl_set_accent(uint32_t accent, uint32_t accent2);
 /* Gomulu TTF'den olusturulan arayuz fontu (Turkce destekli) */
 void       adl_font_init(void);
 lv_font_t *adl_font(void);
+lv_font_t *adl_font_get(int px);
 
 /* Erisilebilirlik: yaz olcegi, yuksek kontrast, odak halkasi.
  * Degisiklikler yeni olusturulan nesnelere uygulanir; mevcut kabuk icin

@@ -71,7 +71,9 @@ typedef struct {
     uint8_t   peer_ip[4];
     uint16_t  peer_port;
     int       so_reuseaddr;
+    int       so_keepalive;
     int       tcp_nodelay;
+    int       connecting;
     int       so_error;
     /* UDP RX kuyrugu */
     spinlock_t udp_lock;
@@ -226,10 +228,12 @@ static int64_t usock_write_raw(int id, const uint8_t *buf, uint64_t len, int non
             }
             uint64_t ch = len - done;
             if (ch > sp) ch = sp;
-            for (uint64_t i = 0; i < ch; i++) {
-                pu->rx_buf[pu->rx_tail] = buf[done + i];
-                pu->rx_tail = (pu->rx_tail + 1u) % USOCK_BUF_CAP;
-            }
+            uint32_t first = USOCK_BUF_CAP - pu->rx_tail;
+            if (first > ch) first = (uint32_t)ch;
+            memcpy(pu->rx_buf + pu->rx_tail, buf + done, first);
+            if (ch > first)
+                memcpy(pu->rx_buf, buf + done + first, (size_t)(ch - first));
+            pu->rx_tail = (pu->rx_tail + (uint32_t)ch) & (USOCK_BUF_CAP - 1u);
             pu->rx_count += (uint32_t)ch;
             done += ch;
             int w = waitq_pop(&pu->rd_wq);
@@ -264,11 +268,15 @@ static int64_t usock_read_raw(int id, uint8_t *buf, uint64_t len, int nonblock,
         spin_lock(&u->lock);
         if (u->rx_count > 0 || (out_fds && u->rx_fd_count > 0)) {
             uint64_t take = (len < u->rx_count) ? len : u->rx_count;
-            for (uint64_t i = 0; i < take; i++) {
-                buf[i] = u->rx_buf[u->rx_head];
-                u->rx_head = (u->rx_head + 1u) % USOCK_BUF_CAP;
+            if (take > 0) {
+                uint32_t first = USOCK_BUF_CAP - u->rx_head;
+                if (first > take) first = (uint32_t)take;
+                memcpy(buf, u->rx_buf + u->rx_head, first);
+                if (take > first)
+                    memcpy(buf + first, u->rx_buf, (size_t)(take - first));
+                u->rx_head = (u->rx_head + (uint32_t)take) & (USOCK_BUF_CAP - 1u);
+                u->rx_count -= (uint32_t)take;
             }
-            u->rx_count -= (uint32_t)take;
             if (out_fds && max_fds > 0 && u->rx_fd_count > 0) {
                 int k = (u->rx_fd_count < max_fds) ? u->rx_fd_count : max_fds;
                 for (int i = 0; i < k; i++) out_fds[i] = u->rx_fds[i];
@@ -379,27 +387,43 @@ static void isock_udp_cb(const uint8_t src_ip[4], uint16_t src_port,
 static uint32_t isock_poll(int id) {
     if (id < 0 || id >= POSIX_MAX_ISOCKS || !s_isocks[id].used) return POLLERR;
     isock_t *s = &s_isocks[id];
-    if (s->loop_usock >= 0) return usock_poll(s->loop_usock);
-    ensure_cpu0_for_net();
-    ipv4_poll();
+    if (s->state != 2 && s->loop_usock >= 0 && s->tcp_id < 0)
+        return usock_poll(s->loop_usock);
     uint32_t m = 0;
+    if (s->state == 2 && s->loop_usock >= 0)
+        m |= usock_poll(s->loop_usock);
     if (s->type == SOCK_DGRAM) {
+        ensure_cpu0_for_net();
+        ipv4_poll();
         if (s->u_count > 0) m |= POLLIN;
         m |= POLLOUT;
         return m;
     }
     if (s->state == 2 && s->tcp_id >= 0) {
-        /* Dinleyici: bekleyen baglanti var mi */
+        ensure_cpu0_for_net();
+        ipv4_poll();
+        if (tcp_has_pending_accept(s->tcp_id)) m |= POLLIN;
         return m;
     }
     if (s->tcp_id >= 0) {
+        ensure_cpu0_for_net();
+        ipv4_poll();
         int st = tcp_state(s->tcp_id);
-        if (st == TCP_STATE_ESTABLISHED) m |= POLLOUT;
-        if (st == TCP_STATE_CLOSE_WAIT || st == TCP_STATE_CLOSED || st == TCP_STATE_TIME_WAIT)
-            m |= POLLIN | POLLHUP;
-        /* RX tamponunda veri var mi yokla (0 bayt okuyarak tcp_receive degil,
-         * tcp_rx_avail yardimcisi ile; tcp.h'ye ekleyecegiz veya 0 degil kontrol) */
-        extern uint32_t tcp_rx_avail(int conn_id);
+        if (s->connecting) {
+            if (st == TCP_STATE_ESTABLISHED) {
+                s->connecting = 0;
+                s->state = 3;
+                m |= POLLOUT;
+            } else if (st == TCP_STATE_CLOSED || st < 0) {
+                s->connecting = 0;
+                s->so_error = ECONNREFUSED;
+                m |= POLLOUT | POLLERR | POLLHUP;
+            }
+        } else {
+            if (st == TCP_STATE_ESTABLISHED) m |= POLLOUT;
+            if (st == TCP_STATE_CLOSE_WAIT || st == TCP_STATE_CLOSED || st == TCP_STATE_TIME_WAIT)
+                m |= POLLIN | POLLHUP;
+        }
         if (tcp_rx_avail(s->tcp_id) > 0) m |= POLLIN;
     }
     return m;
@@ -490,10 +514,23 @@ int64_t posix_sock_write(posix_file_t *f, const uint8_t *buf, uint64_t len, int 
             return (int64_t)len;
         }
         if (s->tcp_id < 0) return -ENOTCONN;
+        if (s->connecting) {
+            tcp_poll();
+            int st = tcp_state(s->tcp_id);
+            if (st == TCP_STATE_ESTABLISHED) {
+                s->connecting = 0;
+                s->state = 3;
+            } else if (st == TCP_STATE_SYN_SENT) {
+                return nb ? -EAGAIN : -ENOTCONN;
+            } else {
+                s->connecting = 0;
+                return -ECONNREFUSED;
+            }
+        }
         uint64_t off = 0;
         while (off < len) {
             uint64_t rem = len - off;
-            uint16_t ch = (rem > 4096) ? 4096 : (uint16_t)rem;
+            uint16_t ch = (rem > 32768u) ? 32768u : (uint16_t)rem;
             if (!tcp_send(s->tcp_id, buf + off, ch))
                 return off ? (int64_t)off : -EPIPE;
             off += ch;
@@ -728,6 +765,10 @@ int64_t posix_sys_accept4(posix_proc_t *p, int fd, uint64_t addr_va, uint64_t le
                     s_isocks[nid].tcp_id = tc;
                     s_isocks[nid].state = 3;
                     s_isocks[nid].local_port = l->local_port;
+                    s_isocks[nid].tcp_nodelay = l->tcp_nodelay;
+                    s_isocks[nid].so_keepalive = l->so_keepalive;
+                    if (l->tcp_nodelay) tcp_set_nodelay(tc, true);
+                    if (l->so_keepalive) tcp_set_keepalive(tc, true);
                     posix_file_t *nf = posix_file_alloc(PFD_SOCK_INET);
                     if (!nf) { isock_close(nid); return -ENFILE; }
                     nf->obj_id = nid;
@@ -846,9 +887,40 @@ int64_t posix_sys_connect(posix_proc_t *p, int fd, uint64_t addr_va, uint32_t ad
         }
 
         ensure_cpu0_for_net();
+        int nb = (f->flags & O_NONBLOCK) ? 1 : 0;
+        if (nb) {
+            if (s->connecting && s->tcp_id >= 0) {
+                tcp_poll();
+                int st = tcp_state(s->tcp_id);
+                if (st == TCP_STATE_ESTABLISHED) {
+                    s->connecting = 0;
+                    s->state = 3;
+                    return 0;
+                }
+                if (st == TCP_STATE_SYN_SENT) return -EINPROGRESS;
+                s->connecting = 0;
+                return -ECONNREFUSED;
+            }
+            int tc = tcp_connect_async(s->peer_ip, s->peer_port);
+            if (tc < 0) return -ECONNREFUSED;
+            s->tcp_id = tc;
+            if (s->tcp_nodelay) tcp_set_nodelay(tc, true);
+            if (s->so_keepalive) tcp_set_keepalive(tc, true);
+            tcp_poll();
+            if (tcp_state(tc) == TCP_STATE_ESTABLISHED) {
+                s->connecting = 0;
+                s->state = 3;
+                return 0;
+            }
+            s->connecting = 1;
+            return -EINPROGRESS;
+        }
         int tc = tcp_connect(s->peer_ip, s->peer_port);
         if (tc < 0) return -ECONNREFUSED;
         s->tcp_id = tc;
+        s->connecting = 0;
+        if (s->tcp_nodelay) tcp_set_nodelay(tc, true);
+        if (s->so_keepalive) tcp_set_keepalive(tc, true);
         s->state = 3;
         return 0;
     }
@@ -969,7 +1041,7 @@ int64_t posix_sys_sendmsg(posix_proc_t *p, int fd, uint64_t msg_va, int flags) {
         if (posix_ucopy_in(cbuf, (uint64_t)(uintptr_t)msg.msg_control, clen) == 0) {
             posix_cmsghdr_t *ch = (posix_cmsghdr_t *)cbuf;
             if (ch->cmsg_level == SOL_SOCKET && ch->cmsg_type == SCM_RIGHTS &&
-                ch->cmsg_len > sizeof(posix_cmsghdr_t)) {
+                ch->cmsg_len > sizeof(posix_cmsghdr_t) && ch->cmsg_len <= clen) {
                 int cnt = (int)((ch->cmsg_len - sizeof(posix_cmsghdr_t)) / 4);
                 int32_t *u_fds = (int32_t *)(cbuf + sizeof(posix_cmsghdr_t));
                 for (int i = 0; i < cnt && nfds < USOCK_MAX_FDS; i++) {
@@ -1206,8 +1278,16 @@ int64_t posix_sys_setsockopt(posix_proc_t *p, int fd, int level, int optname,
     int val = 0;
     if (optval_va && optlen >= 4) posix_ucopy_in(&val, optval_va, 4);
     if (f->kind == PFD_SOCK_INET) {
-        if (level == SOL_SOCKET && optname == SO_REUSEADDR) s_isocks[f->obj_id].so_reuseaddr = val;
-        if (level == IPPROTO_TCP && optname == TCP_NODELAY) s_isocks[f->obj_id].tcp_nodelay = val;
+        isock_t *s = &s_isocks[f->obj_id];
+        if (level == SOL_SOCKET && optname == SO_REUSEADDR) s->so_reuseaddr = val;
+        if (level == SOL_SOCKET && optname == SO_KEEPALIVE) {
+            s->so_keepalive = val ? 1 : 0;
+            if (s->tcp_id >= 0) tcp_set_keepalive(s->tcp_id, val != 0);
+        }
+        if (level == IPPROTO_TCP && optname == TCP_NODELAY) {
+            s->tcp_nodelay = val ? 1 : 0;
+            if (s->tcp_id >= 0) tcp_set_nodelay(s->tcp_id, val != 0);
+        }
     }
     return 0;
 }
@@ -1223,8 +1303,24 @@ int64_t posix_sys_getsockopt(posix_proc_t *p, int fd, int level, int optname,
             val = (f->kind == PFD_SOCK_INET) ? s_isocks[f->obj_id].type : s_usocks[f->obj_id].type;
         } else if (optname == SO_ERROR) {
             if (f->kind == PFD_SOCK_INET) {
-                val = s_isocks[f->obj_id].so_error;
-                s_isocks[f->obj_id].so_error = 0;
+                isock_t *s = &s_isocks[f->obj_id];
+                if (s->connecting && s->tcp_id >= 0) {
+                    ensure_cpu0_for_net();
+                    tcp_poll();
+                    int st = tcp_state(s->tcp_id);
+                    if (st == TCP_STATE_ESTABLISHED) {
+                        s->connecting = 0;
+                        s->state = 3;
+                        s->so_error = 0;
+                    } else if (st == TCP_STATE_CLOSED || st < 0) {
+                        s->connecting = 0;
+                        s->so_error = ECONNREFUSED;
+                    } else {
+                        s->so_error = EINPROGRESS;
+                    }
+                }
+                val = s->so_error;
+                s->so_error = 0;
             }
         } else if (optname == SO_DOMAIN) {
             val = (f->kind == PFD_SOCK_INET) ? AF_INET : AF_UNIX;
@@ -1233,6 +1329,8 @@ int64_t posix_sys_getsockopt(posix_proc_t *p, int fd, int level, int optname,
                 val = (s_isocks[f->obj_id].type == SOCK_DGRAM) ? 17 : 6;
         } else if (optname == SO_REUSEADDR) {
             val = (f->kind == PFD_SOCK_INET) ? s_isocks[f->obj_id].so_reuseaddr : 0;
+        } else if (optname == SO_KEEPALIVE) {
+            val = (f->kind == PFD_SOCK_INET) ? s_isocks[f->obj_id].so_keepalive : 0;
         } else if (optname == SO_SNDBUF || optname == SO_RCVBUF) {
             val = 65536;
         }

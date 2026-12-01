@@ -471,8 +471,8 @@ static int dir_iter(fat32_t *fs, uint32_t start_cluster, int root16,
                             str_copy_n(out->name, sname, sizeof(out->name));
                         }
                         out->is_dir = (attr & 0x10) ? 1 : 0;
-                        out->first_cluster = (uint32_t)(de[26] | (de[27] << 8)) |
-                                             ((uint32_t)(de[20] | (de[21] << 8)) << 16);
+                        out->first_cluster = (uint32_t)rd16(de + 26) |
+                                             (fs->is_fat32 ? ((uint32_t)rd16(de + 20) << 16) : 0u);
                         out->size = rd32(de + 28);
                         return 0;
                     }
@@ -566,7 +566,7 @@ static int try_find_fat_partition(int bdev, uint64_t *part_lba_out, uint8_t bs_o
 
     if (lba0[510] != 0x55 || lba0[511] != 0xAA) return -2;
 
-    /* 1) Check GPT header at LBA 1 */
+    /* 1) Check GPT header at LBA 1 (prefer EFI System Partition Type GUID first) */
     uint8_t gpt[512];
     if (blockdev_read(bdev, 1, 1, gpt) == 0 && memcmp(gpt, "EFI PART", 8) == 0) {
         uint64_t ent_lba = rd64(gpt + 72);
@@ -574,24 +574,33 @@ static int try_find_fat_partition(int bdev, uint64_t *part_lba_out, uint8_t bs_o
         uint32_t ent_sz  = rd32(gpt + 84);
         if (num_ent > 128) num_ent = 128;
         if (ent_sz >= 128 && ent_sz <= 512) {
+            static const uint8_t esp_guid[16] = {
+                0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
+                0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B
+            };
             uint32_t per_sec = 512u / ent_sz;
             uint32_t nsec = (num_ent + per_sec - 1u) / per_sec;
-            for (uint32_t s = 0; s < nsec; s++) {
-                uint8_t esec[512];
-                if (blockdev_read(bdev, ent_lba + s, 1, esec) != 0) break;
-                for (uint32_t k = 0; k < per_sec; k++) {
-                    const uint8_t *e = esec + k * ent_sz;
-                    int zero = 1;
-                    for (int g = 0; g < 16; g++) if (e[g] != 0) { zero = 0; break; }
-                    if (zero) continue;
-                    uint64_t slba = rd64(e + 32);
-                    uint64_t elba = rd64(e + 40);
-                    if (slba > 0 && elba >= slba) {
-                        uint8_t pbs[512];
-                        if (blockdev_read(bdev, slba, 1, pbs) == 0 && is_valid_fat_bpb(pbs)) {
-                            *part_lba_out = slba;
-                            memcpy(bs_out, pbs, 512);
-                            return 0;
+            for (int pass = 0; pass < 2; pass++) {
+                for (uint32_t s = 0; s < nsec; s++) {
+                    uint8_t esec[512];
+                    if (blockdev_read(bdev, ent_lba + s, 1, esec) != 0) break;
+                    for (uint32_t k = 0; k < per_sec; k++) {
+                        uint32_t idx = s * per_sec + k;
+                        if (idx >= num_ent) break;
+                        const uint8_t *e = esec + k * ent_sz;
+                        int zero = 1;
+                        for (int g = 0; g < 16; g++) if (e[g] != 0) { zero = 0; break; }
+                        if (zero) continue;
+                        if (pass == 0 && memcmp(e, esp_guid, 16) != 0) continue;
+                        uint64_t slba = rd64(e + 32);
+                        uint64_t elba = rd64(e + 40);
+                        if (slba > 0 && elba >= slba) {
+                            uint8_t pbs[512];
+                            if (blockdev_read(bdev, slba, 1, pbs) == 0 && is_valid_fat_bpb(pbs)) {
+                                *part_lba_out = slba;
+                                memcpy(bs_out, pbs, 512);
+                                return 0;
+                            }
                         }
                     }
                 }
@@ -865,7 +874,8 @@ static int dir_find_loc(fat32_t *fs, uint32_t start_cluster, int root16,
                 if (str_eq_ci(name, target_name)) {
                     loc->sfn_lba = lba + s;
                     loc->sfn_off = e;
-                    loc->first_cluster = (uint32_t)rd16(de + 26) | ((uint32_t)rd16(de + 20) << 16);
+                    loc->first_cluster = (uint32_t)rd16(de + 26) |
+                                         (fs->is_fat32 ? ((uint32_t)rd16(de + 20) << 16) : 0u);
                     loc->size = rd32(de + 28);
                     loc->attr = attr;
                     loc->lfn_cnt = lfn_cnt;
@@ -1228,14 +1238,22 @@ int fat32_write_file(const char *path, const void *data, uint32_t size) {
             if (new_first) fat_free_chain(&s_fs, new_first);
             return -1;
         }
-        if (loc.first_cluster >= 2)
-            fat_free_chain(&s_fs, loc.first_cluster);
-        if (rd_sector(&s_fs, loc.sfn_lba, s_sec) != 0) return -1;
+        uint32_t old_first = loc.first_cluster;
+        if (rd_sector(&s_fs, loc.sfn_lba, s_sec) != 0) {
+            if (new_first) fat_free_chain(&s_fs, new_first);
+            return -1;
+        }
         uint8_t *de = s_sec + loc.sfn_off;
         wr16(de + 20, (uint16_t)(new_first >> 16));
         wr16(de + 26, (uint16_t)(new_first & 0xFFFFu));
         wr32(de + 28, size);
-        if (wr_sector(&s_fs, loc.sfn_lba, s_sec) != 0) return -1;
+        if (wr_sector(&s_fs, loc.sfn_lba, s_sec) != 0) {
+            if (new_first) fat_free_chain(&s_fs, new_first);
+            return -1;
+        }
+        blockdev_flush(s_fs.bdev);
+        if (old_first >= 2 && old_first != new_first)
+            fat_free_chain(&s_fs, old_first);
     } else {
         if (dir_add_entry(&s_fs, pcluster, proot16, name, 0x20, new_first, size) != 0) {
             if (new_first) fat_free_chain(&s_fs, new_first);

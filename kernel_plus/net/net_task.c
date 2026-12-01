@@ -8,6 +8,7 @@
 
 static uint8_t s_stack[NET_TASK_STACK_SIZE] __attribute__((aligned(16)));
 static sem_t s_job;
+static spinlock_t s_net_task_lock;
 static volatile int s_state;
 static void (*s_fn)(void *);
 static asi_net_done_t s_done;
@@ -24,18 +25,31 @@ static void net_task_worker(void *arg) {
     (void)arg;
     for (;;) {
         sem_wait(&s_job);
-        if (s_state != NET_TASK_RUNNING) continue;
+        uint64_t f = sched_irq_save();
+        spin_lock(&s_net_task_lock);
+        if (s_state != NET_TASK_RUNNING) {
+            spin_unlock(&s_net_task_lock);
+            sched_irq_restore(f);
+            continue;
+        }
         void (*fn)(void *) = s_fn;
         void *user = s_user;
         uint32_t caps = s_caps;
+        spin_unlock(&s_net_task_lock);
+        sched_irq_restore(f);
+
         if (fn) { caps_set(caps); fn(user); caps_clear(); }
-        uint64_t f = sched_irq_save();
+
+        f = sched_irq_save();
+        spin_lock(&s_net_task_lock);
         s_state = NET_TASK_DONE;
+        spin_unlock(&s_net_task_lock);
         sched_irq_restore(f);
     }
 }
 
 void net_task_init(void) {
+    spin_init(&s_net_task_lock);
     s_state = NET_TASK_IDLE;
     s_fn = 0;
     s_done = 0;
@@ -48,25 +62,31 @@ void net_task_init(void) {
 int net_task_available(void) { return 1; }
 
 int net_task_busy(void) {
-    return s_state == NET_TASK_RUNNING ? 1 : 0;
+    return __atomic_load_n(&s_state, __ATOMIC_ACQUIRE) == NET_TASK_RUNNING ? 1 : 0;
 }
 
 int net_task_submit(void (*fn)(void *), asi_net_done_t done, void *user) {
     if (!fn) return -1;
     uint64_t f = sched_irq_save();
-    if (s_state != NET_TASK_IDLE) { sched_irq_restore(f); return -1; }
+    spin_lock(&s_net_task_lock);
+    if (s_state != NET_TASK_IDLE) {
+        spin_unlock(&s_net_task_lock);
+        sched_irq_restore(f);
+        return -1;
+    }
     s_fn = fn;
     s_done = done;
     s_user = user;
     s_caps = caps_current();
     s_state = NET_TASK_RUNNING;
+    spin_unlock(&s_net_task_lock);
     sched_irq_restore(f);
     sem_post(&s_job);
     return 0;
 }
 
 void net_task_yield_point(void) {
-    if (s_state != NET_TASK_RUNNING) return;
+    if (__atomic_load_n(&s_state, __ATOMIC_ACQUIRE) != NET_TASK_RUNNING) return;
     /* F2: her ipv4_poll'da yield yapmak netbg'yi masaustu kare hizina
      * (16+ ms) kilitliyordu; UI akiciligi icin en fazla 16 ms'de bir ver. */
     static uint64_t s_last_yield;
@@ -78,14 +98,21 @@ void net_task_yield_point(void) {
 }
 
 void net_task_service(void) {
+    if (__atomic_load_n(&s_state, __ATOMIC_ACQUIRE) != NET_TASK_DONE) return;
     uint64_t f = sched_irq_save();
-    if (s_state != NET_TASK_DONE) { sched_irq_restore(f); return; }
+    spin_lock(&s_net_task_lock);
+    if (s_state != NET_TASK_DONE) {
+        spin_unlock(&s_net_task_lock);
+        sched_irq_restore(f);
+        return;
+    }
     asi_net_done_t done = s_done;
     void *user = s_user;
     s_state = NET_TASK_IDLE;
     s_done = 0;
     s_fn = 0;
     s_user = 0;
+    spin_unlock(&s_net_task_lock);
     sched_irq_restore(f);
     if (done) done(0, user);
 }

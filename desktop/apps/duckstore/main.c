@@ -1044,6 +1044,21 @@ static void ds_win_del_cb(lv_event_t *e) {
     if (s_font_big)   { lv_tiny_ttf_destroy(s_font_big);   s_font_big = 0; }
     if (s_font_small) { lv_tiny_ttf_destroy(s_font_small); s_font_small = 0; }
     if (s_font_sec)   { lv_tiny_ttf_destroy(s_font_sec);   s_font_sec = 0; }
+    int busy = (s_asi && s_asi->net && s_asi->net->busy && s_asi->net->busy()) || g_has_pending;
+    if (!busy && s_asi && s_asi->mem && s_asi->mem->free) {
+        if (g_dl_buf) {
+            s_asi->mem->free(g_dl_buf);
+            g_dl_buf = 0;
+            g_dl_cap = 0;
+        }
+        for (int i = 0; i < g_icon_cache_n; i++) {
+            if (g_icon_cache[i].buf) {
+                s_asi->mem->free(g_icon_cache[i].buf);
+                g_icon_cache[i].buf = 0;
+            }
+        }
+        g_icon_cache_n = 0;
+    }
 }
 
 /* ---------------- Kartlar ---------------- */
@@ -1456,6 +1471,7 @@ static void ds_page_lib(void) {
 
     for (int i = 0; i < cnt; i++) {
         const char *id = arctian_store->installed_id(i);
+        if (!id) continue;
         const char *title = arctian_store->installed_title(i);
         const char *ver = arctian_store->installed_version_at(i);
         ds_app_t *fa = ds_find_feed(id);
@@ -1474,7 +1490,7 @@ static void ds_page_lib(void) {
         lv_obj_set_style_border_opa(row, LV_OPA_COVER, 0);
 
         lv_obj_t *ic = fa ? ds_app_icon(row, fa, 30)
-                          : ds_tile(row, title, ds_color_for(id), 30, 7);
+                          : ds_tile(row, title ? title : id, ds_color_for(id), 30, 7);
     
         lv_obj_t *col = lv_obj_create(row);
         lv_obj_remove_style_all(col);
@@ -1486,7 +1502,7 @@ static void ds_page_lib(void) {
         lv_obj_remove_flag(col, LV_OBJ_FLAG_SCROLLABLE);
 
         lv_obj_t *tl = lv_label_create(col);
-        lv_label_set_text(tl, title);
+        lv_label_set_text(tl, title ? title : id);
         lv_obj_set_style_text_color(tl, lv_color_hex(ADL_TEXT), 0);
         lv_obj_set_width(tl, LV_PCT(100));
         lv_label_set_long_mode(tl, LV_LABEL_LONG_DOT);
@@ -1528,10 +1544,11 @@ static void ds_page_updates(void) {
     lv_obj_t *grid = ds_grid(g_content);
     for (int i = 0; i < cnt; i++) {
         const char *id = arctian_store->installed_id(i);
+        if (!id) continue;
         const char *iver = arctian_store->installed_version_at(i);
         ds_app_t *fa = ds_find_feed(id);
         if (!fa) continue;
-        if (fa->version[0] && !deq(iver, fa->version)) {
+        if (fa->version[0] && !deq(iver ? iver : "", fa->version)) {
             ds_card(grid, (int)(fa - g_apps));
             found++;
         }

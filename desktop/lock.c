@@ -25,6 +25,9 @@
 #include "svg.h"
 #include <stdint.h>
 
+extern void dsk_loading_show(const char *msg);
+extern void dsk_loading_hide(void);
+
 /* Manrope (SIL OFL 1.1) - design/font/Manrope-*.ttf, bin2c ile gomulu. */
 extern const unsigned char font_manrope_thin[];
 extern const unsigned int  font_manrope_thin_len;
@@ -216,6 +219,7 @@ static lv_obj_t *icon_canvas(lv_obj_t *parent, const char *svg, int px) {
     lv_obj_remove_style_all(c);
     lv_obj_remove_flag(c, LV_OBJ_FLAG_CLICKABLE);
     lv_canvas_set_buffer(c, buf, px, px, LV_COLOR_FORMAT_ARGB8888);
+    lv_obj_add_event_cb(c, buf_free_cb, LV_EVENT_DELETE, buf);
     return c;
 }
 
@@ -725,7 +729,7 @@ static void build_create_pw(void) {
 }
 
 /* ================= Ekran 2: Kullanici secme ================= */
-#define AV_MAX 3
+#define LOCK_AUTH_MAX 8
 static lv_obj_t *s_ring;
 
 static void build_select(void) {
@@ -733,20 +737,23 @@ static void build_select(void) {
     int n = arctian_auth_user_count();
     if (s_sel_idx >= n) s_sel_idx = 0;
 
-    /* En fazla 2 kullanici + "Hesap ekle" gosterilir (sartname 3 daire).
-     * Grup yatayda ortalanir: 3 dairede x0=456 (sartname 3.1). */
-    int shown = n > 2 ? 2 : n;
-    int nc = shown + (shown < 3 ? 1 : 0);
-    int x0 = 640 - ((nc - 1) * 140 + 88) / 2;
+    /* AUTH_MAX (8) adede kadar kullanici + bos yer varsa "Hesap ekle" gosterilir. */
+    static const uint32_t av_ca[4] = { C_AV1_A, C_AV2_A, 0x4E8A78, 0x5E78B4 };
+    static const uint32_t av_cb[4] = { C_AV1_B, C_AV2_B, 0x62A89C, 0x8A6BB2 };
+    int shown = n > LOCK_AUTH_MAX ? LOCK_AUTH_MAX : n;
+    int show_add = (shown < LOCK_AUTH_MAX) ? 1 : 0;
+    int nc = shown + show_add;
+    int step = (nc <= 8) ? 140 : 124;
+    int x0 = 640 - ((nc - 1) * step + 88) / 2;
 
     /* Once golgeler (avatarlarin altinda kalsin). */
     for (int i = 0; i < shown; i++)
-        avatar_shadow(x0 + i * 140, 328, (i == 0) ? A_028 : A_022);
+        avatar_shadow(x0 + i * step, 328, (i == s_sel_idx) ? A_028 : A_022);
 
     for (int i = 0; i < shown; i++) {
-        int x = x0 + i * 140;
-        uint32_t ca = (i == 0) ? C_AV1_A : C_AV2_A;
-        uint32_t cb = (i == 0) ? C_AV1_B : C_AV2_B;
+        int x = x0 + i * step;
+        uint32_t ca = av_ca[i & 3];
+        uint32_t cb = av_cb[i & 3];
         const char *nm = arctian_auth_user_name(i);
         char letter[2] = { 0, 0 };
         if (nm && nm[0]) {
@@ -769,8 +776,8 @@ static void build_select(void) {
     }
 
     /* "Hesap ekle" dairesi: beyaz .18 dolgu + 2 px kesikli cerceve */
-    int ax = x0 + shown * 140;
-    if (shown < 3) {
+    int ax = x0 + shown * step;
+    if (show_add) {
         lv_obj_t *add = box(s_root, SS(88), SS(88), SS(44), C_WHITE, A_018, 0, 0, 0);
         lv_obj_set_pos(add, SX(ax), SY(328));
         lv_obj_add_flag(add, LV_OBJ_FLAG_CLICKABLE);
@@ -788,7 +795,7 @@ static void build_select(void) {
     /* Secili halka: dairenin 5 px disinda, 2 px beyaz .95 */
     if (shown > 0) {
         s_ring = box(s_root, SS(98), SS(98), SS(49), 0, 0, C_WHITE, A_095, SS(2));
-        lv_obj_set_pos(s_ring, SX(x0 + s_sel_idx * 140 - 5), SY(323));
+        lv_obj_set_pos(s_ring, SX(x0 + s_sel_idx * step - 5), SY(323));
         lv_obj_remove_flag(s_ring, LV_OBJ_FLAG_CLICKABLE);
     }
 
@@ -816,6 +823,7 @@ static void do_action(int id) {
             s_error = 0;
             s_rebuild = 1;
         } else {
+            dsk_loading_show("Masaüstü hazırlanıyor...");
             arctian_auth_set_current(s_target);
             s_done = 1;
         }
@@ -835,14 +843,15 @@ static void do_action(int id) {
             int first = (arctian_auth_user_count() == 0);
             read_ta(s_ta_name, s_pending, sizeof(s_pending));
             if (!s_pending[0]) { s_error = "Kullanıcı adı gerekli"; s_rebuild = 1; break; }
+            dsk_loading_show("Masaüstü hazırlanıyor...");
             int r = arctian_auth_create_user(s_pending, 0);
             if (r == 0) {
                 s_error = 0;
                 if (first) { arctian_auth_set_current(s_pending); s_done = 1; }
-                else { s_step = ST_SELECT; s_rebuild = 1; }
-            } else if (r == -6) { s_error = "Bu ad zaten var"; s_rebuild = 1; }
-            else if (r == -2) { s_error = "Geçersiz karakter"; s_rebuild = 1; }
-            else { s_error = "Hesap oluşturulamadı"; s_rebuild = 1; }
+                else { dsk_loading_hide(); s_step = ST_SELECT; s_rebuild = 1; }
+            } else if (r == -6) { dsk_loading_hide(); s_error = "Bu ad zaten var"; s_rebuild = 1; }
+            else if (r == -2) { dsk_loading_hide(); s_error = "Geçersiz karakter"; s_rebuild = 1; }
+            else { dsk_loading_hide(); s_error = "Hesap oluşturulamadı"; s_rebuild = 1; }
             break;
         }
         case 5: {                    /* Giris / sifre olustur */
@@ -853,13 +862,14 @@ static void do_action(int id) {
                 if (!p1[0]) { s_error = "Parola gerekli"; s_rebuild = 1; break; }
                 if (!streq(p1, p2)) { s_error = "Parolalar eşleşmiyor"; s_rebuild = 1; break; }
                 int first = (arctian_auth_user_count() == 0);
+                dsk_loading_show("Masaüstü hazırlanıyor...");
                 int r = arctian_auth_create_user(s_pending, p1);
                 if (r == 0) {
                     s_error = 0;
                     if (first) { arctian_auth_set_current(s_pending); s_done = 1; }
-                    else { s_step = ST_SELECT; s_rebuild = 1; }
-                } else if (r == -6) { s_error = "Bu ad zaten var"; s_rebuild = 1; }
-                else { s_error = "Hesap oluşturulamadı"; s_rebuild = 1; }
+                    else { dsk_loading_hide(); s_step = ST_SELECT; s_rebuild = 1; }
+                } else if (r == -6) { dsk_loading_hide(); s_error = "Bu ad zaten var"; s_rebuild = 1; }
+                else { dsk_loading_hide(); s_error = "Hesap oluşturulamadı"; s_rebuild = 1; }
                 break;
             }
             char p[40];
@@ -871,6 +881,7 @@ static void do_action(int id) {
             }
             read_ta(s_ta_login, p, sizeof(p));
             if (arctian_auth_verify_user(s_target, p)) {
+                dsk_loading_show("Oturum açılıyor...");
                 arctian_auth_set_current(s_target);
                 s_done = 1;
             } else {

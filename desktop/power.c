@@ -79,9 +79,8 @@ void battery_btn_cb(lv_event_t *e) {
     lv_obj_remove_flag(p, LV_OBJ_FLAG_SCROLLABLE);
 
     lv_obj_t *t = label(p, "Pil", ADL_TEXT);
-    if (!s_f_dlabel) s_f_dlabel = lv_tiny_ttf_create_data(font_ttf, font_ttf_len, ui_s(22));
-    if (s_f_dlabel) lv_tiny_ttf_set_size(s_f_dlabel, ui_s(22));
-    lv_obj_set_style_text_font(t, s_f_dlabel ? s_f_dlabel : adl_font(), 0);
+    lv_font_t *pf = adl_font_get(ui_s(22));
+    lv_obj_set_style_text_font(t, pf ? pf : adl_font(), 0);
     lv_obj_set_pos(t, ui_s(24), ui_s(18));
 
     int pct = -1, pres = 0, chg = 0, mins = -1;
@@ -124,7 +123,7 @@ void battery_btn_cb(lv_event_t *e) {
         scpy(st + k, (int)sizeof(st) - k, " dk");
     } else scpy(st, (int)sizeof(st), "Pilde");
     lv_obj_t *sl = label(p, st, ADL_TEXT_DIM);
-    lv_obj_set_style_text_font(sl, s_f_dlabel ? s_f_dlabel : adl_font(), 0);
+    lv_obj_set_style_text_font(sl, pf ? pf : adl_font(), 0);
     lv_obj_align(sl, LV_ALIGN_TOP_LEFT, ui_s(24), ui_s(150));
 
     lv_obj_t *ic = make_icon(p, SVG_TB_BATTERY, ui_s(92));

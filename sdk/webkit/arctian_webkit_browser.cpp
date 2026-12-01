@@ -71,7 +71,7 @@ constexpr const char* kStartPageHtml = R"HTML(<!DOCTYPE html>
 <html lang="tr">
 <head>
 <meta charset="utf-8">
-<title>Arctian Browser 1.1 — WPE WebKit 2.44</title>
+<title>Arctian Browser 1.2 — WPE WebKit 2.44</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -155,7 +155,7 @@ constexpr const char* kStartPageHtml = R"HTML(<!DOCTYPE html>
         <circle cx="32" cy="44" r="4" fill="#34d399"/>
       </svg>
       <div>
-        <h1>Arctian Browser 1.1</h1>
+        <h1>Arctian Browser 1.2</h1>
         <p>WPE WebKit 2.44.4 &bull; Sekmeler &bull; Pano &bull; Yer İmleri &bull; Geçmiş &bull; Çerezler &bull; İndirmeler &bull; /dev/dsp</p>
       </div>
     </div>
@@ -348,6 +348,10 @@ void setup_runtime_environment(const char* self_path, bool is_ui_process) {
         setenv("SSL_CERT_FILE", chosen, 0);
     }
 
+    if (!getenv("FONTCONFIG_FILE") && file_exists("/etc/fonts/fonts.conf")) {
+        setenv("FONTCONFIG_FILE", "/etc/fonts/fonts.conf", 0);
+    }
+
     if (is_ui_process) {
         setenv("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS", "1", 0);
 
@@ -484,10 +488,10 @@ uint32_t arctian_key_to_wpe_keysym(uint32_t key, uint32_t mods) {
         case 18:
         case 0xFF54:
             return WPE_KEY_Down;
-        case 19:
+        case 20:
         case 0xFF51:
             return WPE_KEY_Left;
-        case 20:
+        case 19:
         case 0xFF53:
             return WPE_KEY_Right;
         case 2:
@@ -502,6 +506,10 @@ uint32_t arctian_key_to_wpe_keysym(uint32_t key, uint32_t mods) {
             return WPE_KEY_Page_Down;
         case 0xFFFF:
             return WPE_KEY_Delete;
+        case WPE_KEY_F5:
+            return WPE_KEY_F5;
+        case WPE_KEY_F12:
+            return WPE_KEY_F12;
         default:
             break;
     }
@@ -543,9 +551,10 @@ std::string find_font_file(const char* override_path) {
         return override_path;
     }
     static constexpr const char* kCandidates[] = {
-        "/design/font/DejaVuSans.ttf",
         "/usr/share/fonts/DejaVuSans.ttf",
+        "/design/font/DejaVuSans.ttf",
         "/usr/share/fonts/ttf-dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/Unifont.otf",
         "/mnt/c/Projects/cookie/yedek/design/font/DejaVuSans.ttf",
     };
     for (const char* p : kCandidates) {
@@ -796,12 +805,12 @@ struct TextInputState {
             return KeyAction::None;
         }
 
-        if (key == 19 || key == 0xFF51) {
+        if (key == 20 || key == 0xFF51) {
             cursor = sel_all ? 0 : utf8_prev(text, cursor);
             sel_all = false;
             return KeyAction::None;
         }
-        if (key == 20 || key == 0xFF53) {
+        if (key == 19 || key == 0xFF53) {
             cursor = sel_all ? text.size() : utf8_next(text, cursor);
             sel_all = false;
             return KeyAction::None;
@@ -857,6 +866,12 @@ struct Rect {
 };
 
 struct BrowserApp;
+struct BrowserTab;
+
+struct FrameCallbackData {
+    BrowserApp* app = nullptr;
+    BrowserTab* tab = nullptr;
+};
 
 struct BrowserTab {
     int id = 0;
@@ -864,11 +879,14 @@ struct BrowserTab {
     struct wpe_view_backend* raw_backend = nullptr;
     WebKitWebView* web_view = nullptr;
     WebKitFindController* find_ctrl = nullptr;
+    FrameCallbackData frame_cb{};
 
     std::string url = "about:arctian";
     std::string title = "Yeni Sekme";
     bool is_loading = false;
     bool has_error = false;
+    bool is_private = false;
+    bool is_muted = false;
     double progress = 0.0;
     double zoom_level = 1.0;
     bool can_go_back = false;
@@ -917,6 +935,11 @@ struct BrowserApp {
     std::vector<BrowserTab*> tabs;
     int active_tab_idx = -1;
     int next_tab_id = 1;
+    BrowserTab* frame_bound_tab = nullptr;
+
+    // Ad/tracker blocker & Incognito session
+    bool adblock_enabled = true;
+    WebKitNetworkSession* private_session = nullptr;
 
     // Inputs & UI overlays
     TextInputState url_input;
@@ -925,6 +948,9 @@ struct BrowserApp {
     std::string find_status;
 
     bool history_open = false;
+    bool inspector_open = false;
+    std::string inspector_summary;
+    std::string inspector_details;
     std::vector<BookmarkEntry> bookmarks;
     std::vector<HistoryEntry> history;
 
@@ -968,9 +994,11 @@ struct BrowserApp {
 void render_chrome(BrowserApp* app);
 void composite_viewport(BrowserApp* app);
 void switch_to_tab(BrowserApp* app, int index);
-BrowserTab* create_tab(BrowserApp* app, const std::string& url, bool make_active, const std::string& inline_html = {});
+BrowserTab* create_tab(BrowserApp* app, const std::string& url, bool make_active,
+                       const std::string& inline_html = {}, bool is_private = false);
 void close_tab(BrowserApp* app, int index);
 void navigate_tab(BrowserApp* app, BrowserTab* tab, const std::string& raw_url, const std::string& inline_html = {});
+void bind_tab_frame_callback(BrowserApp* app, BrowserTab* tab);
 
 // ---- Persistence Helpers (Bookmarks & History) ----
 void load_bookmarks(BrowserApp* app) {
@@ -1921,11 +1949,14 @@ void on_wpe_frame(const uint32_t* argbPixels, int width, int height, int strideB
     if (!app || !argbPixels || width <= 0 || height <= 0 || strideBytes < width * 4) {
         return;
     }
+    BrowserTab* tab = app->frame_bound_tab ? app->frame_bound_tab : app->active_tab();
+    if (tab && std::find(app->tabs.begin(), app->tabs.end(), tab) == app->tabs.end()) {
+        tab = app->active_tab();
+    }
 
     app->frame_count++;
 
     if (!app->headless) {
-        BrowserTab* tab = app->active_tab();
         if (!tab || !app->fb || app->wfd < 0) {
             return;
         }
@@ -1940,6 +1971,11 @@ void on_wpe_frame(const uint32_t* argbPixels, int width, int height, int strideB
             const uint32_t* row = reinterpret_cast<const uint32_t*>(
                 src_bytes + static_cast<size_t>(y) * static_cast<size_t>(strideBytes));
             std::memcpy(tab->cached_fb.data() + static_cast<size_t>(y) * uw, row, static_cast<size_t>(uw) * 4u);
+        }
+
+        /* Only blit to live window framebuffer when the originating tab is active! */
+        if (tab != app->active_tab()) {
+            return;
         }
 
         const uint32_t copy_w = std::min(app->viewport_width, uw);
@@ -2053,7 +2089,7 @@ void on_load_changed(WebKitWebView* web_view, WebKitLoadEvent load_event, gpoint
             app->load_finished = true;
             app->page_title = title ? title : "";
             app->final_uri = uri ? uri : "";
-            if (!tab->has_error) {
+            if (!tab->has_error && !tab->is_private) {
                 record_history_visit(app, tab->title, tab->url);
             }
             if (app->headless) {
@@ -2241,6 +2277,7 @@ void on_script_message_audio(WebKitUserContentManager*, JSCValue* value, gpointe
 struct DownloadCtx {
     BrowserApp* app = nullptr;
     std::string filename;
+    bool failed = false;
 };
 
 gboolean on_download_decide_destination(WebKitDownload* dl, const gchar* suggested_filename, gpointer userData) {
@@ -2266,18 +2303,20 @@ void on_download_progress(GObject* object, GParamSpec*, gpointer userData) {
 
 void on_download_finished(WebKitDownload*, gpointer userData) {
     auto* ctx = static_cast<DownloadCtx*>(userData);
-    ctx->app->audio.play_chime();
-    show_download_toast(ctx->app, "Indirildi: C:/indirilenler/" + ctx->filename, 5000);
-    std::fprintf(stderr, "[ARCTIAN-WEBKIT] download finished: C:/indirilenler/%s\n", ctx->filename.c_str());
+    if (!ctx->failed) {
+        ctx->app->audio.play_chime();
+        show_download_toast(ctx->app, "Indirildi: C:/indirilenler/" + ctx->filename, 5000);
+        std::fprintf(stderr, "[ARCTIAN-WEBKIT] download finished: C:/indirilenler/%s\n", ctx->filename.c_str());
+    }
     delete ctx;
 }
 
 void on_download_failed(WebKitDownload*, GError* err, gpointer userData) {
     auto* ctx = static_cast<DownloadCtx*>(userData);
+    ctx->failed = true;
     const char* msg = (err && err->message) ? err->message : "bilinmeyen hata";
     show_download_toast(ctx->app, std::string("Indirme hatasi: ") + msg, 5000);
     std::fprintf(stderr, "[ARCTIAN-WEBKIT] download failed: %s\n", msg);
-    delete ctx;
 }
 
 void on_download_started(WebKitNetworkSession*, WebKitDownload* download, gpointer userData) {
@@ -2289,10 +2328,53 @@ void on_download_started(WebKitNetworkSession*, WebKitDownload* download, gpoint
     g_signal_connect(download, "failed", G_CALLBACK(on_download_failed), ctx);
 }
 
+static bool is_ad_or_tracker_url(const char* uri) {
+    if (!uri || !*uri) return false;
+    static constexpr const char* kBlockedHosts[] = {
+        "doubleclick.net",
+        "googlesyndication.com",
+        "google-analytics.com",
+        "googletagmanager.com",
+        "adservice.google.",
+        "taboola.com",
+        "outbrain.com",
+        "scorecardresearch.com",
+        "amazon-adsystem.com",
+    };
+    for (const char* host : kBlockedHosts) {
+        if (std::strstr(uri, host) != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const char* kAdblockUserScriptJs = R"JS(
+(function(){
+  try {
+    var s = document.createElement('style');
+    s.textContent = 'iframe[src*="doubleclick.net"],iframe[src*="googlesyndication.com"],ins.adsbygoogle,[id^="google_ads_iframe"]{display:none!important;}';
+    (document.head || document.documentElement).appendChild(s);
+  } catch(e) {}
+})();
+)JS";
+
 gboolean on_decide_policy(WebKitWebView*,
                           WebKitPolicyDecision* decision,
                           WebKitPolicyDecisionType decision_type,
-                          gpointer) {
+                          gpointer userData) {
+    auto* tab = static_cast<BrowserTab*>(userData);
+    if (decision_type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION &&
+        tab && tab->app && tab->app->adblock_enabled) {
+        auto* nav_dec = WEBKIT_NAVIGATION_POLICY_DECISION(decision);
+        WebKitNavigationAction* act = webkit_navigation_policy_decision_get_navigation_action(nav_dec);
+        WebKitURIRequest* req = act ? webkit_navigation_action_get_request(act) : nullptr;
+        const char* uri = req ? webkit_uri_request_get_uri(req) : nullptr;
+        if (is_ad_or_tracker_url(uri)) {
+            webkit_policy_decision_ignore(decision);
+            return TRUE;
+        }
+    }
     if (decision_type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE) {
         auto* resp_dec = WEBKIT_RESPONSE_POLICY_DECISION(decision);
         WebKitURIResponse* resp = webkit_response_policy_decision_get_response(resp_dec);
@@ -2401,6 +2483,7 @@ void switch_to_tab(BrowserApp* app, int index) {
     app->active_tab_idx = index;
     app->url_input.blur();
     if (BrowserTab* cur = app->active_tab()) {
+        bind_tab_frame_callback(app, cur);
         set_tab_activity(cur, true);
         if (cur->raw_backend && app->viewport_width > 0 && app->viewport_height > 0) {
             wpe_view_backend_dispatch_set_size(cur->raw_backend, app->viewport_width, app->viewport_height);
@@ -2411,7 +2494,14 @@ void switch_to_tab(BrowserApp* app, int index) {
     composite_viewport(app);
 }
 
-BrowserTab* create_tab(BrowserApp* app, const std::string& url, bool make_active, const std::string& inline_html) {
+void bind_tab_frame_callback(BrowserApp* app, BrowserTab* tab) {
+    if (!app || !tab) return;
+    app->frame_bound_tab = tab;
+    arctian_wpe_set_frame_callback(on_wpe_frame, app);
+}
+
+BrowserTab* create_tab(BrowserApp* app, const std::string& url, bool make_active,
+                       const std::string& inline_html, bool is_private) {
     if (app->tabs.size() >= kMaxTabs) {
         return nullptr;
     }
@@ -2419,6 +2509,7 @@ BrowserTab* create_tab(BrowserApp* app, const std::string& url, bool make_active
     auto* tab = new BrowserTab();
     tab->id = app->next_tab_id++;
     tab->app = app;
+    tab->is_private = is_private;
 
     if (make_active) {
         if (BrowserTab* prev = app->active_tab()) {
@@ -2432,7 +2523,18 @@ BrowserTab* create_tab(BrowserApp* app, const std::string& url, bool make_active
 
     tab->raw_backend = wpe_view_backend_create_with_backend_interface(&s_arctian_view_backend_iface, tab);
     WebKitWebViewBackend* view_backend = webkit_web_view_backend_new(tab->raw_backend, nullptr, nullptr);
-    tab->web_view = webkit_web_view_new(view_backend);
+    if (is_private) {
+        if (!app->private_session) {
+            app->private_session = webkit_network_session_new_ephemeral();
+        }
+        tab->web_view = WEBKIT_WEB_VIEW(g_object_new(
+            WEBKIT_TYPE_WEB_VIEW,
+            "backend", view_backend,
+            "network-session", app->private_session,
+            nullptr));
+    } else {
+        tab->web_view = webkit_web_view_new(view_backend);
+    }
     configure_webkit_settings(tab->web_view);
 
     tab->find_ctrl = webkit_web_view_get_find_controller(tab->web_view);
@@ -2445,6 +2547,21 @@ BrowserTab* create_tab(BrowserApp* app, const std::string& url, bool make_active
     if (ucm) {
         g_signal_connect(ucm, "script-message-received::arctianAudio", G_CALLBACK(on_script_message_audio), app);
         webkit_user_content_manager_register_script_message_handler(ucm, "arctianAudio", nullptr);
+        if (app->adblock_enabled) {
+            WebKitUserScript* us = webkit_user_script_new(
+                kAdblockUserScriptJs,
+                WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+                WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_END,
+                nullptr, nullptr);
+            if (us) {
+                webkit_user_content_manager_add_script(ucm, us);
+                webkit_user_script_unref(us);
+            }
+        }
+    }
+
+    if (make_active) {
+        bind_tab_frame_callback(app, tab);
     }
 
     g_signal_connect(tab->web_view, "load-changed", G_CALLBACK(on_load_changed), tab);
@@ -2468,6 +2585,9 @@ BrowserTab* create_tab(BrowserApp* app, const std::string& url, bool make_active
 void destroy_tab_object(BrowserTab* tab) {
     if (!tab) {
         return;
+    }
+    if (tab->app && tab->app->frame_bound_tab == tab) {
+        tab->app->frame_bound_tab = nullptr;
     }
     if (tab->web_view) {
         g_signal_handlers_disconnect_by_data(tab->web_view, tab);
@@ -2503,6 +2623,7 @@ void close_tab(BrowserApp* app, int index) {
     destroy_tab_object(victim);
 
     if (BrowserTab* cur = app->active_tab()) {
+        bind_tab_frame_callback(app, cur);
         set_tab_activity(cur, true);
         if (cur->raw_backend && app->viewport_width > 0 && app->viewport_height > 0) {
             wpe_view_backend_dispatch_set_size(cur->raw_backend, app->viewport_width, app->viewport_height);
@@ -2897,6 +3018,88 @@ bool handle_gfx_event(BrowserApp* app, const arctian_gfx_event_t& ev) {
                     adjust_zoom(app, 0);
                     break;
                 }
+                if (k == '\t' || k == WPE_KEY_Tab || k == WPE_KEY_ISO_Left_Tab) {
+                    if (app->tabs.size() > 1) {
+                        int step = ((ev.mods & ARCTIAN_MOD_SHIFT) != 0) ? -1 : 1;
+                        int next = (app->active_tab_idx + step + static_cast<int>(app->tabs.size())) %
+                                   static_cast<int>(app->tabs.size());
+                        switch_to_tab(app, next);
+                    }
+                    break;
+                }
+                if (low == 'r' || low == 18) {
+                    if (BrowserTab* t = app->active_tab()) {
+                        if (t->web_view) webkit_web_view_reload(t->web_view);
+                    }
+                    break;
+                }
+                if ((ev.mods & ARCTIAN_MOD_SHIFT) != 0 && (low == 'n' || low == 14)) {
+                    if (app->tabs.size() < kMaxTabs) {
+                        create_tab(app, "about:arctian", true, {}, true);
+                    }
+                    break;
+                }
+                if (low == 'm' || low == 13) {
+                    if (BrowserTab* t = app->active_tab()) {
+                        if (t->web_view) {
+                            gboolean muted = webkit_web_view_get_is_muted(t->web_view);
+                            webkit_web_view_set_is_muted(t->web_view, !muted);
+                            t->is_muted = !muted;
+                            render_chrome(app);
+                        }
+                    }
+                    break;
+                }
+                if ((ev.mods & ARCTIAN_MOD_SHIFT) != 0 && (low == 'i' || low == 9)) {
+                    if (BrowserTab* t = app->active_tab()) {
+                        if (t->web_view) {
+                            app->inspector_open = !app->inspector_open;
+                            const char* js =
+                                "(function(){var el=document.getElementById('__arctian_insp');"
+                                "if(el){el.remove();return;}"
+                                "el=document.createElement('div');el.id='__arctian_insp';"
+                                "el.style.cssText='position:fixed;bottom:8px;right:8px;z-index:2147483647;"
+                                "background:#0f172a;color:#e2e8f0;font:12px monospace;padding:10px 14px;"
+                                "border:1px solid #38bdf8;border-radius:8px;max-width:460px;box-shadow:0 8px 24px #0008';"
+                                "el.textContent='Arctian Inspector | URL: '+location.href+' | Nodes: '"
+                                "+document.querySelectorAll('*').length+' | Title: '+document.title;"
+                                "document.body&&document.body.appendChild(el);})();";
+                            webkit_web_view_evaluate_javascript(t->web_view, js, -1, nullptr, nullptr, nullptr, nullptr, nullptr);
+                        }
+                    }
+                    break;
+                }
+            }
+            if ((ev.mods & ARCTIAN_MOD_ALT) != 0) {
+                if (BrowserTab* t = app->active_tab()) {
+                    if (t->web_view && (k == WPE_KEY_Left || k == 0xFF51u)) {
+                        webkit_web_view_go_back(t->web_view);
+                        break;
+                    }
+                    if (t->web_view && (k == WPE_KEY_Right || k == 0xFF53u)) {
+                        webkit_web_view_go_forward(t->web_view);
+                        break;
+                    }
+                }
+            }
+            if (k == WPE_KEY_F12 || k == 0xFFC9u) {
+                if (BrowserTab* t = app->active_tab()) {
+                    if (t->web_view) {
+                        app->inspector_open = !app->inspector_open;
+                        const char* js =
+                            "(function(){var el=document.getElementById('__arctian_insp');"
+                            "if(el){el.remove();return;}"
+                            "el=document.createElement('div');el.id='__arctian_insp';"
+                            "el.style.cssText='position:fixed;bottom:8px;right:8px;z-index:2147483647;"
+                            "background:#0f172a;color:#e2e8f0;font:12px monospace;padding:10px 14px;"
+                            "border:1px solid #38bdf8;border-radius:8px;max-width:460px;box-shadow:0 8px 24px #0008';"
+                            "el.textContent='Arctian Inspector | URL: '+location.href+' | Nodes: '"
+                            "+document.querySelectorAll('*').length+' | Title: '+document.title;"
+                            "document.body&&document.body.appendChild(el);})();";
+                        webkit_web_view_evaluate_javascript(t->web_view, js, -1, nullptr, nullptr, nullptr, nullptr, nullptr);
+                    }
+                }
+                break;
             }
 
             if (app->url_input.focused) {
@@ -3110,7 +3313,7 @@ int main(int argc, char** argv) {
     arctian_register_openssl_tls_backend();
 
     std::fprintf(stderr,
-                 "[ARCTIAN-WEBKIT] UIProcess 1.1 start: self='%s' mode=%s %ux%u\n",
+                 "[ARCTIAN-WEBKIT] UIProcess 1.2 start: self='%s' mode=%s %ux%u\n",
                  self_path.c_str(),
                  app.headless ? "headless" : "gui",
                  app.win_width,
@@ -3123,7 +3326,7 @@ int main(int argc, char** argv) {
     if (!app.headless) {
         app.win_width = std::max(app.win_width, kMinWinWidth);
         app.win_height = std::max(app.win_height, kMinWinHeight);
-        app.wfd = arctian_gfx_create("Arctian Browser 1.1 (WebKit 2.44)", app.win_width, app.win_height, 0);
+        app.wfd = arctian_gfx_create("Arctian Browser 1.2 (WebKit 2.44)", app.win_width, app.win_height, 0);
         if (app.wfd < 0) {
             std::fprintf(stderr,
                          "[ARCTIAN-WEBKIT] Failed to create arctian_gfx window (run with --headless on Linux/WSL)\n");
@@ -3240,6 +3443,11 @@ int main(int argc, char** argv) {
     }
     app.tabs.clear();
     app.active_tab_idx = -1;
+    app.frame_bound_tab = nullptr;
+    if (app.private_session) {
+        g_object_unref(app.private_session);
+        app.private_session = nullptr;
+    }
 
     if (!app.headless) {
         if (app.fb) {

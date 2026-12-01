@@ -11,7 +11,7 @@ static lv_obj_t *s_sm_rec_box;
 static lv_obj_t *s_sm_results;
 static lv_obj_t *s_sm_all;
 static lv_obj_t *s_sm_all_list;
-static lv_obj_t *s_sm_tabs[5];
+static lv_obj_t *s_sm_tabs[6];
 static int       s_sm_cat = 0;
 static lv_group_t *s_sm_group;
 static lv_group_t *s_sm_prev_group;
@@ -224,12 +224,12 @@ static void sm_rebuild_results(const char *q) {
 
 
 static const char *sm_cat_key(int i) {
-    static const char *k[5] = { "", "Araclar", "Ag", "Medya", "Sistem" };
-    return (i >= 0 && i < 5) ? k[i] : "";
+    static const char *k[6] = { "", "Araclar", "Ag", "Medya", "Sistem", "Mağaza" };
+    return (i >= 0 && i < 6) ? k[i] : "";
 }
 
 static void sm_all_style_tabs(void) {
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         if (!s_sm_tabs[i]) continue;
         lv_obj_set_style_bg_color(s_sm_tabs[i],
             lv_color_hex(i == s_sm_cat ? ADL_ACCENT : ADL_SURFACE_2), 0);
@@ -244,7 +244,15 @@ static void sm_all_rebuild(void) {
     for (int i = 0; i < app_total(); i++) {
         const arctian_app_t *a = app_get(i);
         if (!a) continue;
-        if (key[0] && !sm_ci_has(a->category, key)) continue;
+        if (key[0]) {
+            if (s_sm_cat == 5) {
+                if (!sm_ci_has(a->category, "Mağaza") &&
+                    !sm_ci_has(a->category, "Magaza"))
+                    continue;
+            } else if (!sm_ci_has(a->category, key)) {
+                continue;
+            }
+        }
         sm_result_row(s_sm_all_list, i, a);
         /* Sag tik menusu icin satir -> uygulama eslesmesi     */
         if (s_sm_all_rown < SM_ALL_MAX) s_sm_all_idx[s_sm_all_rown++] = i;
@@ -545,12 +553,12 @@ void build_start_menu(lv_obj_t *scr) {
     lv_obj_set_pos(s_sm_all, 0, by);
     lv_obj_add_flag(s_sm_all, LV_OBJ_FLAG_HIDDEN);
 
-    static const char *tabn[5] = { "Tümü", "Araçlar", "Ağ", "Medya", "Sistem" };
-    int tabw = (mw - ui_s(48) - ui_s(8) * 4) / 5;
-    for (int i = 0; i < 5; i++) {
+    static const char *tabn[6] = { "Tümü", "Araçlar", "Ağ", "Medya", "Sistem", "Mağaza" };
+    int tabw = (mw - ui_s(48) - ui_s(6) * 5) / 6;
+    for (int i = 0; i < 6; i++) {
         lv_obj_t *b = lv_button_create(s_sm_all);
         lv_obj_set_size(b, tabw, ui_s(30));
-        lv_obj_set_pos(b, ui_s(24) + i * (tabw + ui_s(8)), ui_s(2));
+        lv_obj_set_pos(b, ui_s(24) + i * (tabw + ui_s(6)), ui_s(2));
         lv_obj_set_style_radius(b, ui_s(8), 0);
         lv_obj_set_style_bg_color(b, lv_color_hex(i == 0 ? ADL_ACCENT : ADL_SURFACE_2), 0);
         lv_obj_t *l = label(b, tabn[i], ADL_TEXT);
@@ -582,14 +590,29 @@ void build_start_menu(lv_obj_t *scr) {
 
     int tw = ui_s(189), th = ui_s(104), tgap = ui_s(12), tx0 = ui_s(24);
     if (app_total() > 0) {
-        int n = app_total();
-        if (n > 6) n = 6;
+        tb_pins_load();
+        int shown_idx[6];
+        int n = 0;
+        for (int p = 0; p < g_tb_pin_n && n < 6; p++) {
+            int ai = app_idx_by_name(g_tb_pins[p]);
+            if (ai < 0) continue;
+            int dup = 0;
+            for (int k = 0; k < n; k++) if (shown_idx[k] == ai) { dup = 1; break; }
+            if (dup) continue;
+            shown_idx[n++] = ai;
+        }
+        for (int i = 0; i < app_total() && n < 6; i++) {
+            int dup = 0;
+            for (int k = 0; k < n; k++) if (shown_idx[k] == i) { dup = 1; break; }
+            if (!dup) shown_idx[n++] = i;
+        }
         for (int i = 0; i < n; i++) {
-            const arctian_app_t *a = app_get(i);
+            int ai = shown_idx[i];
+            const arctian_app_t *a = app_get(ai);
             if (!a) continue;
             int col = i % 3, row = i / 3;
             sm_pinned(s_sm_browse, tx0 + col * (tw + tgap), ui_s(28) + row * (th + tgap),
-                      tw, th, a, 0, a->title, reg_tile_cb, (void *)(intptr_t)i);
+                      tw, th, a, 0, a->title, reg_tile_cb, (void *)(intptr_t)ai);
         }
     } else {
         static const char *pinned_svg[6] = { SVG_TERMINAL, SVG_FOLDER, SVG_GLOBE, SVG_SETTINGS, SVG_MEDIA, SVG_NOTES };

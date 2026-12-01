@@ -90,7 +90,32 @@ void adl_focus_ring_attach(lv_obj_t *obj) {
     lv_obj_add_style(obj, &s_ring_style, LV_STATE_FOCUSED);
 }
 
-/* ---- Font olcegi ---- */
+/* ---- Font olcegi + merkezi paylasimli font onbellegi ---- */
+#define ADL_FONT_CACHE_MAX 16
+typedef struct {
+    int        px;
+    lv_font_t *font;
+} adl_font_slot_t;
+
+static adl_font_slot_t s_font_cache[ADL_FONT_CACHE_MAX];
+static int             s_font_cache_n = 0;
+
+lv_font_t *adl_font_get(int px) {
+    if (px < 8) px = 8;
+    if (px > 240) px = 240;
+    for (int i = 0; i < s_font_cache_n; i++) {
+        if (s_font_cache[i].px == px) return s_font_cache[i].font;
+    }
+    lv_font_t *f = lv_tiny_ttf_create_data(font_ttf, font_ttf_len, (uint32_t)px);
+    if (!f) return s_font;
+    if (s_font_cache_n < ADL_FONT_CACHE_MAX) {
+        s_font_cache[s_font_cache_n].px = px;
+        s_font_cache[s_font_cache_n].font = f;
+        s_font_cache_n++;
+    }
+    return f;
+}
+
 void adl_set_font_scale(int percent) {
     if (percent < 80) percent = 80;
     if (percent > 200) percent = 200;
@@ -102,7 +127,7 @@ int adl_font_scale(void) { return s_font_pct; }
 void adl_font_init(void) {
     int px = (15 * s_font_pct + 50) / 100;   /* 15 taban boyut */
     if (px < 10) px = 10;
-    s_font = lv_tiny_ttf_create_data(font_ttf, font_ttf_len, (uint32_t)px);
+    s_font = adl_font_get(px);
 }
 
 lv_font_t *adl_font(void) {

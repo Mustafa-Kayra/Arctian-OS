@@ -65,6 +65,7 @@ void tb_pin_add_name(const char *nm) {
     g_tb_pin_n++;
     tb_pins_save();
     g_tb_dirty = 1;
+    g_shell_dirty |= 2;
 }
 
 
@@ -75,6 +76,7 @@ void tb_pin_del_name(const char *nm) {
     g_tb_pin_n--;
     tb_pins_save();
     g_tb_dirty = 1;
+    g_shell_dirty |= 2;
 }
 
 
@@ -254,9 +256,8 @@ void tb_menu_button(lv_obj_t *p, int idx, const char *txt, lv_event_cb_t cb) {
     lv_obj_set_style_radius(b, ui_s(10), 0);
     lv_obj_set_style_bg_color(b, lv_color_hex(ADL_SURFACE_2), 0);
     lv_obj_t *l = label(b, txt, ADL_TEXT);
-    if (!s_f_dlabel) s_f_dlabel = lv_tiny_ttf_create_data(font_ttf, font_ttf_len, ui_s(22));
-    if (s_f_dlabel) lv_tiny_ttf_set_size(s_f_dlabel, ui_s(22));
-    lv_obj_set_style_text_font(l, s_f_dlabel ? s_f_dlabel : adl_font(), 0);
+    lv_font_t *mf = adl_font_get(ui_s(22));
+    lv_obj_set_style_text_font(l, mf ? mf : adl_font(), 0);
     lv_obj_center(l);
     lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, 0);
 }
@@ -382,9 +383,67 @@ static void ws_dot_cb(lv_event_t *e) {
     workspace_switch(i - g_ws);     /* mutli secim: fark kadar gec */
 }
 
+static lv_obj_t *s_topbar = 0;
+static lv_obj_t *s_top_title = 0;
+static lv_obj_t *s_top_clock = 0;
+static int       s_top_mode = 0;
+static int       s_tb_locked = 0;
+static char      s_top_last_title[48];
+static int       s_tb_peek = 0;      /* 1 = Win tusuyla cagrildi */
+static int       s_tb_pl = 0;        /* onceki sol tus durumu */
+static void      tb_slide_cb(void *var, int32_t v);
+
+int tb_topbar_height(void) {
+    int h = dk_s(28);
+    if (h < 24) h = 24;
+    return h;
+}
+
+void tb_topbar_set_clock(const char *txt) {
+    if (s_top_clock && txt) lv_label_set_text(s_top_clock, txt);
+}
+
+void tb_topbar_destroy(void) {
+    if (s_topbar) {
+        lv_anim_delete(s_topbar, tb_slide_cb);
+        lv_obj_delete(s_topbar);
+        s_topbar = 0;
+    }
+    s_top_title = 0;
+    s_top_clock = 0;
+    s_top_mode = 0;
+    s_top_last_title[0] = 0;
+}
+
+void tb_topbar_set_locked(int locked) {
+    s_tb_locked = locked ? 1 : 0;
+    if (s_tb_locked) {
+        if (s_topbar) {
+            lv_anim_delete(s_topbar, tb_slide_cb);
+            lv_obj_add_flag(s_topbar, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (g_taskbar) {
+            lv_anim_delete(g_taskbar, tb_slide_cb);
+        }
+    } else {
+        s_top_mode = -1;
+        tb_adaptive_sync();
+    }
+}
+
 /* Kabuk yeniden kurulurken gorev cubugu nesneleri silinir; statik isaretciler
  * sifirlanmali (aksi halde tb_ws_refresh silinmis nesneye erisir). */
 void tb_reset_objects(void) {
+    if (g_taskbar) lv_anim_delete(g_taskbar, tb_slide_cb);
+    if (s_topbar) lv_anim_delete(s_topbar, tb_slide_cb);
+    s_topbar = 0;
+    s_top_title = 0;
+    s_top_clock = 0;
+    s_top_mode = 0;
+    s_tb_locked = 0;
+    s_tb_peek = 0;
+    s_tb_pl = 0;
+    s_top_last_title[0] = 0;
     s_ws_box = 0;
     for (int i = 0; i < 4; i++) s_ws_dot[i] = 0;
     s_bell = 0;
@@ -451,18 +510,25 @@ void tb_layout(void) {
     lv_obj_set_pos(g_tb_sep3, dk_s(u), dk_s(18));      u += 1 + 6;
     lv_obj_set_pos(g_tb_clock, dk_s(u), dk_s(8));
 
-    lv_obj_align(g_taskbar, LV_ALIGN_BOTTOM_MID, 0, -TB_Y_OFF);
+    if ((!s_top_mode || s_tb_peek) && !lv_anim_get(g_taskbar, tb_slide_cb)) {
+        lv_obj_align(g_taskbar, LV_ALIGN_BOTTOM_MID, 0, -TB_Y_OFF);
+    }
 }
 
 void tb_btn_click_cb(lv_event_t *e) {
     char *title = (char *)lv_event_get_user_data(e);
     winrec_t *r = win_find(title);
-    if (r) {
-        if (lv_obj_has_flag(r->win, LV_OBJ_FLAG_HIDDEN))
+    if (r && r->win) {
+        if (r->ws != g_ws) workspace_switch(r->ws - g_ws);
+        if (lv_obj_has_flag(r->win, LV_OBJ_FLAG_HIDDEN)) {
             lv_obj_remove_flag(r->win, LV_OBJ_FLAG_HIDDEN);
-        else
+            lv_obj_move_foreground(r->win);
+        } else if (winrec_top() != r) {
+            lv_obj_move_foreground(r->win);
+        } else {
             lv_obj_add_flag(r->win, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_move_foreground(r->win);
+        }
+        update_app_indicators();
         return;
     }
     int ai = app_idx_by_title(title);
@@ -861,15 +927,105 @@ void build_taskbar(lv_obj_t *scr) {
 
     tb_rebuild_icons();
     tb_ws_refresh();   /* alan sayisi/etkin alan noktalarini ilk haliyle ciz */
+
+    /* ---- 1.2 Bombasi: Ince ustbar (tam ekran / maksimize modunda gorunur) ---- */
+    {
+        int sw = (g_asi && g_asi->gfx && g_asi->gfx->width) ? g_asi->gfx->width() : 1280;
+        int th = tb_topbar_height();
+        s_topbar = lv_obj_create(scr);
+        lv_obj_remove_style_all(s_topbar);
+        lv_obj_set_size(s_topbar, sw, th);
+        lv_obj_set_pos(s_topbar, 0, -th);
+        lv_obj_set_style_bg_color(s_topbar, lv_color_hex(DK_BG), 0);
+        lv_obj_set_style_bg_opa(s_topbar, LV_OPA_90, 0);
+        lv_obj_set_style_border_side(s_topbar, LV_BORDER_SIDE_BOTTOM, 0);
+        lv_obj_set_style_border_width(s_topbar, 1, 0);
+        lv_obj_set_style_border_color(s_topbar, lv_color_hex(DK_FIELD_HOV), 0);
+        lv_obj_set_style_border_opa(s_topbar, LV_OPA_80, 0);
+        lv_obj_remove_flag(s_topbar, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(s_topbar, LV_OBJ_FLAG_HIDDEN);
+
+        /* Sol: kompakt Arctian logo dugmesi (Baslat menusu) */
+        lv_obj_t *tlogo = lv_obj_create(s_topbar);
+        lv_obj_remove_style_all(tlogo);
+        lv_obj_set_size(tlogo, dk_s(30), th - 4);
+        lv_obj_set_style_radius(tlogo, dk_s(6), 0);
+        lv_obj_set_style_bg_color(tlogo, lv_color_hex(DK_TEXT), 0);
+        lv_obj_set_style_bg_opa(tlogo, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_bg_opa(tlogo, DK_HOVER_OPA, LV_STATE_HOVERED);
+        lv_obj_set_style_bg_opa(tlogo, DK_PRESS_OPA, LV_STATE_PRESSED);
+        lv_obj_remove_flag(tlogo, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(tlogo, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_align(tlogo, LV_ALIGN_LEFT_MID, dk_s(8), 0);
+        lv_obj_add_event_cb(tlogo, start_btn_cb, LV_EVENT_CLICKED, 0);
+        {
+            lv_obj_t *lg = make_logo(tlogo, dk_s(16));
+            if (lg) lv_obj_center(lg);
+        }
+
+        /* Sol: aktif tam ekran / maksimize uygulama basligi */
+        s_top_title = lv_label_create(s_topbar);
+        lv_label_set_text(s_top_title, "Arctian OS");
+        lv_obj_set_style_text_color(s_top_title, lv_color_hex(DK_TEXT), 0);
+        lv_obj_set_style_text_font(s_top_title, s_f_date ? s_f_date : adl_font(), 0);
+        lv_obj_set_width(s_top_title, sw / 3);
+        lv_label_set_long_mode(s_top_title, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_align(s_top_title, LV_ALIGN_LEFT_MID, dk_s(44), 0);
+
+        /* Orta: canli saat (tiklaninca takvim) */
+        lv_obj_t *tclk = lv_obj_create(s_topbar);
+        lv_obj_remove_style_all(tclk);
+        lv_obj_set_size(tclk, dk_s(72), th - 4);
+        lv_obj_set_style_radius(tclk, dk_s(6), 0);
+        lv_obj_set_style_bg_color(tclk, lv_color_hex(DK_TEXT), 0);
+        lv_obj_set_style_bg_opa(tclk, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_bg_opa(tclk, DK_HOVER_OPA, LV_STATE_HOVERED);
+        lv_obj_remove_flag(tclk, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(tclk, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_align(tclk, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_add_event_cb(tclk, clock_btn_cb, LV_EVENT_CLICKED, 0);
+
+        s_top_clock = lv_label_create(tclk);
+        lv_label_set_text(s_top_clock, "--:--");
+        lv_obj_set_style_text_color(s_top_clock, lv_color_hex(DK_TEXT), 0);
+        lv_obj_set_style_text_font(s_top_clock, s_f_date ? s_f_date : adl_font(), 0);
+        lv_obj_center(s_top_clock);
+
+        /* Sag: kompakt Hizli Ayarlar, Bildirim, Wi-Fi simgeleri */
+        static const struct { const char *svg; lv_event_cb_t cb; int rx; } rbtns[3] = {
+            { SVG_DK_SLIDERS, tb_qs_cb,   8  },
+            { SVG_DK_BELL,    tb_bell_cb, 38 },
+            { SVG_DK_WIFI,    wifi_btn_cb, 68 }
+        };
+        for (int i = 0; i < 3; i++) {
+            lv_obj_t *rb = lv_obj_create(s_topbar);
+            lv_obj_remove_style_all(rb);
+            lv_obj_set_size(rb, dk_s(26), th - 4);
+            lv_obj_set_style_radius(rb, dk_s(6), 0);
+            lv_obj_set_style_bg_color(rb, lv_color_hex(DK_TEXT), 0);
+            lv_obj_set_style_bg_opa(rb, LV_OPA_TRANSP, 0);
+            lv_obj_set_style_bg_opa(rb, DK_HOVER_OPA, LV_STATE_HOVERED);
+            lv_obj_set_style_bg_opa(rb, DK_PRESS_OPA, LV_STATE_PRESSED);
+            lv_obj_remove_flag(rb, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_add_flag(rb, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_align(rb, LV_ALIGN_RIGHT_MID, -dk_s(rbtns[i].rx), 0);
+            lv_obj_add_event_cb(rb, rbtns[i].cb, LV_EVENT_CLICKED, 0);
+            lv_obj_t *ic = make_icon(rb, rbtns[i].svg, dk_s(14));
+            if (ic) lv_obj_center(ic);
+        }
+        s_top_mode = 0;
+        s_top_last_title[0] = 0;
+    }
+
+    g_clock_last_sec = -1;
     clock_tick();
+    tb_adaptive_sync();
 }
 
 /* ---- 0.9: dock peek (Win tusu) ----
  * Tam ekran uygulama acikken dock gizlenir. Win tusu dock'u alttan
  * yumusak bir animasyonla getirir; ekranda bos bir yere tiklaninca
  * ayni sekilde asagi kayip gizlenir. Masaustunde her zaman gorunur. */
-static int s_tb_peek = 0;      /* 1 = Win tusuyla cagrildi */
-static int s_tb_pl = 0;        /* onceki sol tus durumu */
 
 static int tb_base_y(void) {
     return g_asi->gfx->height() - TB_BH - TB_Y_OFF;
@@ -886,6 +1042,12 @@ static void tb_slide_done_cb(lv_anim_t *a) {
     lv_obj_align(g_taskbar, LV_ALIGN_BOTTOM_MID, 0, -TB_Y_OFF);
 }
 
+static void tb_dock_show_done_cb(lv_anim_t *a) {
+    (void)a;
+    if (!g_taskbar || (s_top_mode && !s_tb_peek)) return;
+    lv_obj_align(g_taskbar, LV_ALIGN_BOTTOM_MID, 0, -TB_Y_OFF);
+}
+
 void tb_peek_show(void) {
     if (!g_taskbar) return;
     /* Masaustunde dock zaten gorunur; yalnizca tam ekranda anlamli. */
@@ -899,6 +1061,7 @@ void tb_peek_show(void) {
         lv_obj_align(g_taskbar, LV_ALIGN_BOTTOM_MID, 0, -TB_Y_OFF);
         return;
     }
+    lv_obj_set_style_align(g_taskbar, LV_ALIGN_TOP_MID, 0);
     lv_obj_set_y(g_taskbar, sh);
     lv_anim_t a;
     lv_anim_init(&a);
@@ -907,6 +1070,7 @@ void tb_peek_show(void) {
     lv_anim_set_duration(&a, 220);
     lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
     lv_anim_set_exec_cb(&a, tb_slide_cb);
+    lv_anim_set_completed_cb(&a, tb_dock_show_done_cb);
     lv_anim_start(&a);
 }
 
@@ -920,10 +1084,13 @@ void tb_peek_hide(void) {
         lv_obj_align(g_taskbar, LV_ALIGN_BOTTOM_MID, 0, -TB_Y_OFF);
         return;
     }
+    lv_obj_set_style_align(g_taskbar, LV_ALIGN_TOP_MID, 0);
+    int cur_y = lv_obj_get_y(g_taskbar);
+    if (cur_y < 0 || cur_y > sh) cur_y = tb_base_y();
     lv_anim_t a;
     lv_anim_init(&a);
     lv_anim_set_var(&a, g_taskbar);
-    lv_anim_set_values(&a, lv_obj_get_y(g_taskbar), sh);
+    lv_anim_set_values(&a, cur_y, sh);
     lv_anim_set_duration(&a, 200);
     lv_anim_set_path_cb(&a, lv_anim_path_ease_in);
     lv_anim_set_exec_cb(&a, tb_slide_cb);
@@ -933,39 +1100,126 @@ void tb_peek_hide(void) {
 
 void tb_peek_toggle(void) {
     if (s_tb_peek) { tb_peek_hide(); return; }
-    /* Tam ekran yokken dock zaten gorunur: Win tusu eski davranisini
-     * (baslat menusu) korusun. Peek yalnizca tam ekranda anlamli. */
-    if (!win_fs_active() && !lv_obj_has_flag(g_taskbar, LV_OBJ_FLAG_HIDDEN)) {
+    /* Tam ekran/maksimize modunda ince ustbar varken Win tusu Baslat menusunu acar. */
+    if (!win_fs_active()) {
         toggle_start_menu();
         return;
     }
     tb_peek_show();
 }
 
-void tb_poll(void) {
-    if (g_tb_dirty) { g_tb_dirty = 0; tb_rebuild_icons(); }
-    /* 0.8/0.9: tam ekran uygulama acikken dock gizlenir; Win tusu ile
-     * peek acilir. Tam ekran yokken dock her zaman gorunur. */
-    if (g_taskbar) {
-        int fs = win_fs_active();
-        if (!fs) s_tb_peek = 0;
-        if (fs && !s_tb_peek) {
-            if (!lv_obj_has_flag(g_taskbar, LV_OBJ_FLAG_HIDDEN) &&
-                !lv_anim_get(g_taskbar, tb_slide_cb)) {
-                lv_obj_add_flag(g_taskbar, LV_OBJ_FLAG_HIDDEN);
-                lv_obj_align(g_taskbar, LV_ALIGN_BOTTOM_MID, 0, -TB_Y_OFF);
-            }
-        } else if (!fs || s_tb_peek) {
-            if (lv_obj_has_flag(g_taskbar, LV_OBJ_FLAG_HIDDEN))
-                lv_obj_remove_flag(g_taskbar, LV_OBJ_FLAG_HIDDEN);
-            /* Masaustu moduna donuste yarim kalmis kayma animasyonunu iptal
-             * et ve dock'u taban konumuna oturt (aksi halde yarim acik kalir). */
-            if (!fs && lv_anim_get(g_taskbar, tb_slide_cb)) {
-                lv_anim_delete(g_taskbar, tb_slide_cb);
-                lv_obj_align(g_taskbar, LV_ALIGN_BOTTOM_MID, 0, -TB_Y_OFF);
-            }
+static void tb_dock_hide_done_cb(lv_anim_t *a) {
+    (void)a;
+    if (!g_taskbar || !s_top_mode || s_tb_peek) return;
+    lv_obj_add_flag(g_taskbar, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void tb_top_hide_done_cb(lv_anim_t *a) {
+    (void)a;
+    if (!s_topbar || s_top_mode) return;
+    lv_obj_add_flag(s_topbar, LV_OBJ_FLAG_HIDDEN);
+}
+
+void tb_adaptive_sync(void) {
+    if (!g_taskbar || !s_topbar || s_tb_locked) return;
+    int want_top = (win_max_active() || win_fs_active()) ? 1 : 0;
+    int sh = g_asi->gfx->height();
+    int th = tb_topbar_height();
+
+    if (want_top) {
+        const char *ttl = win_max_active_title();
+        if (s_top_title && ttl && !tb_streq(s_top_last_title, ttl)) {
+            scopy(s_top_last_title, ttl, (int)sizeof(s_top_last_title) - 1);
+            lv_label_set_text(s_top_title, s_top_last_title);
         }
     }
+
+    if (want_top == s_top_mode) {
+        if (s_top_mode == 1 && !lv_obj_has_flag(s_topbar, LV_OBJ_FLAG_HIDDEN)) {
+            /* Ustbar her zaman maksimize pencerenin ustunde kalsin */
+            lv_obj_move_foreground(s_topbar);
+            if (g_start_menu && !lv_obj_has_flag(g_start_menu, LV_OBJ_FLAG_HIDDEN))
+                lv_obj_move_foreground(g_start_menu);
+        }
+        return;
+    }
+
+    s_top_mode = want_top;
+    lv_anim_delete(g_taskbar, tb_slide_cb);
+    lv_anim_delete(s_topbar, tb_slide_cb);
+
+    if (want_top == 1) {
+        /* Dock hafif animasyonla asagi iner, ince ustbar yukaridan asagi gelir */
+        s_tb_peek = 0;
+        lv_obj_remove_flag(s_topbar, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(s_topbar);
+        if (g_reduce_motion) {
+            lv_obj_add_flag(g_taskbar, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_y(s_topbar, 0);
+            return;
+        }
+        lv_obj_set_style_align(g_taskbar, LV_ALIGN_TOP_MID, 0);
+        int cur_dy = lv_obj_get_y(g_taskbar);
+        if (cur_dy < 0 || cur_dy > sh) cur_dy = tb_base_y();
+        lv_anim_t ad;
+        lv_anim_init(&ad);
+        lv_anim_set_var(&ad, g_taskbar);
+        lv_anim_set_values(&ad, cur_dy, sh + 8);
+        lv_anim_set_duration(&ad, 220);
+        lv_anim_set_path_cb(&ad, lv_anim_path_ease_in);
+        lv_anim_set_exec_cb(&ad, tb_slide_cb);
+        lv_anim_set_completed_cb(&ad, tb_dock_hide_done_cb);
+        lv_anim_start(&ad);
+
+        lv_obj_set_y(s_topbar, -th);
+        lv_anim_t at;
+        lv_anim_init(&at);
+        lv_anim_set_var(&at, s_topbar);
+        lv_anim_set_values(&at, -th, 0);
+        lv_anim_set_duration(&at, 240);
+        lv_anim_set_path_cb(&at, lv_anim_path_ease_out);
+        lv_anim_set_exec_cb(&at, tb_slide_cb);
+        lv_anim_start(&at);
+    } else {
+        /* Ustbar yavasca uste cikip kaybolur, alttaki dock yukari gelir */
+        s_tb_peek = 0;
+        lv_obj_remove_flag(g_taskbar, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(g_taskbar);
+        if (g_reduce_motion) {
+            lv_obj_add_flag(s_topbar, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_y(s_topbar, -th);
+            lv_obj_align(g_taskbar, LV_ALIGN_BOTTOM_MID, 0, -TB_Y_OFF);
+            return;
+        }
+        lv_anim_t at;
+        lv_anim_init(&at);
+        lv_anim_set_var(&at, s_topbar);
+        lv_anim_set_values(&at, lv_obj_get_y(s_topbar), -th);
+        lv_anim_set_duration(&at, 200);
+        lv_anim_set_path_cb(&at, lv_anim_path_ease_in);
+        lv_anim_set_exec_cb(&at, tb_slide_cb);
+        lv_anim_set_completed_cb(&at, tb_top_hide_done_cb);
+        lv_anim_start(&at);
+
+        lv_obj_set_style_align(g_taskbar, LV_ALIGN_TOP_MID, 0);
+        lv_obj_set_y(g_taskbar, sh + 8);
+        lv_anim_t ad;
+        lv_anim_init(&ad);
+        lv_anim_set_var(&ad, g_taskbar);
+        lv_anim_set_values(&ad, sh + 8, tb_base_y());
+        lv_anim_set_duration(&ad, 240);
+        lv_anim_set_path_cb(&ad, lv_anim_path_ease_out);
+        lv_anim_set_exec_cb(&ad, tb_slide_cb);
+        lv_anim_set_completed_cb(&ad, tb_dock_show_done_cb);
+        lv_anim_start(&ad);
+    }
+}
+
+void tb_poll(void) {
+    if (g_tb_dirty) { g_tb_dirty = 0; tb_rebuild_icons(); }
+    /* 1.2: tam ekran veya maksimize pencere varsa dock asagi inip ince
+     * ustbar gelir; pencere kapaninca/kuculunce ustbar yukari gidip dock doner. */
+    tb_adaptive_sync();
     if (!g_taskbar || !g_asi->input || !g_asi->input->mouse_buttons) return;
     int b = g_asi->input->mouse_buttons();
     int right = (b >> 1) & 1;

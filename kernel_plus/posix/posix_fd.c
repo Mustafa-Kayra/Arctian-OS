@@ -701,20 +701,12 @@ static int64_t file_write_kbuf(posix_file_t *f, const uint8_t *kbuf, uint64_t le
         for (uint64_t i = 0; i < len; i++) serial_putc((char)kbuf[i]);
         return (int64_t)len;
     case PFD_AFS: {
-        /* AFS yazma: mevcut boyu okuyup offset'e yaz veya ustune yaz */
-        uint32_t cur_sz = afs_handle_size(f->afs_handle);
-        if (f->flags & O_APPEND) f->offset = cur_sz;
-        uint64_t end = f->offset + len;
-        if (end > (4ull * 1024ull * 1024ull)) return -ENOSPC;
-        uint32_t nsz = (end > cur_sz) ? (uint32_t)end : cur_sz;
-        uint8_t *tmp = (uint8_t *)kmalloc(nsz ? nsz : 1);
-        if (!tmp) return -ENOMEM;
-        memset(tmp, 0, nsz);
-        if (cur_sz > 0) afs_read_at(f->afs_handle, tmp, cur_sz, 0);
-        memcpy(tmp + f->offset, kbuf, (size_t)len);
-        int rc = afs_write_handle(f->afs_handle, tmp, nsz);
-        kfree(tmp);
-        if (rc != 0) return -EIO;
+        if (f->flags & O_APPEND) f->offset = afs_handle_size(f->afs_handle);
+        if (f->offset > 0xFFFFFFFFull || len > 0xFFFFFFFFull ||
+            f->offset + len > 0xFFFFFFFFull)
+            return -ENOSPC;
+        if (afs_write_at(f->afs_handle, kbuf, (uint32_t)len, (uint32_t)f->offset) != 0)
+            return -EIO;
         f->offset += len;
         return (int64_t)len;
     }
@@ -805,6 +797,149 @@ int64_t posix_sys_write(posix_proc_t *p, int fd, uint64_t buf_va, uint64_t len) 
     if (!kbuf) return -ENOMEM;
     posix_ucopy_in(kbuf, buf_va, len);
     int64_t n = file_write_kbuf(f, kbuf, len);
+    kfree(kbuf);
+    return n;
+}
+
+static int file_is_nonseekable(posix_file_t *f) {
+    return dsp_is_file(f) ||
+           f->kind == PFD_PIPE_R || f->kind == PFD_PIPE_W ||
+           f->kind == PFD_SOCK_INET || f->kind == PFD_SOCK_UNIX ||
+           f->kind == PFD_CONSOLE || f->kind == PFD_EPOLL ||
+           f->kind == PFD_EVENTFD || f->kind == PFD_GFX;
+}
+
+int64_t posix_sys_pread64(posix_proc_t *p, int fd, uint64_t buf_va, uint64_t len, int64_t off) {
+    posix_file_t *f = posix_fd_get(p, fd);
+    if (!f) return -EBADF;
+    if (file_is_nonseekable(f)) return -ESPIPE;
+    if (off < 0) return -EINVAL;
+    if (len == 0) return 0;
+    if (len > (1024ull * 1024ull)) len = 1024ull * 1024ull;
+    if (!posix_uprobe(buf_va, len, 1)) return -EFAULT;
+
+    uint8_t *kbuf = (uint8_t *)kmalloc((size_t)len);
+    if (!kbuf) return -ENOMEM;
+    int64_t n = -EBADF;
+    uint64_t uoff = (uint64_t)off;
+
+    switch (f->kind) {
+    case PFD_DEVNULL:
+        n = 0;
+        break;
+    case PFD_URANDOM:
+        n = file_read_kbuf(f, kbuf, len);
+        break;
+    case PFD_VFILE:
+        if (!f->vdata || uoff >= f->vlen) {
+            n = 0;
+        } else {
+            uint64_t avail = f->vlen - uoff;
+            if (avail > len) avail = len;
+            memcpy(kbuf, f->vdata + uoff, (size_t)avail);
+            n = (int64_t)avail;
+        }
+        break;
+    case PFD_AFS:
+        if (!f->afs_handle) {
+            n = -EBADF;
+        } else if (uoff > 0xFFFFFFFFull) {
+            n = 0;
+        } else {
+            int r = afs_read_at(f->afs_handle, kbuf, (uint32_t)len, (uint32_t)uoff);
+            n = r < 0 ? -EIO : (int64_t)r;
+        }
+        break;
+    case PFD_SHM: {
+        uint64_t sz = posix_shm_size(f->obj_id);
+        if (uoff >= sz) {
+            n = 0;
+        } else {
+            uint64_t avail = sz - uoff;
+            if (avail > len) avail = len;
+            uint64_t done = 0;
+            while (done < avail) {
+                uint64_t pos = uoff + done;
+                uint64_t pa = posix_shm_frame(f->obj_id, pos >> 12);
+                if (!pa) break;
+                uint64_t poff = pos & 0xFFFull;
+                uint64_t ch = 0x1000ull - poff;
+                if (ch > avail - done) ch = avail - done;
+                memcpy(kbuf + done, (const void *)(uintptr_t)(pa + poff), (size_t)ch);
+                done += ch;
+            }
+            n = (int64_t)done;
+        }
+        break;
+    }
+    default:
+        n = -ESPIPE;
+        break;
+    }
+
+    if (n > 0) posix_ucopy_out(buf_va, kbuf, (uint64_t)n);
+    kfree(kbuf);
+    return n;
+}
+
+int64_t posix_sys_pwrite64(posix_proc_t *p, int fd, uint64_t buf_va, uint64_t len, int64_t off) {
+    posix_file_t *f = posix_fd_get(p, fd);
+    if (!f) return -EBADF;
+    if (file_is_nonseekable(f)) return -ESPIPE;
+    if (off < 0) return -EINVAL;
+    if (len == 0) return 0;
+    if (len > (1024ull * 1024ull)) len = 1024ull * 1024ull;
+    if (!posix_uprobe(buf_va, len, 0)) return -EFAULT;
+
+    uint8_t *kbuf = (uint8_t *)kmalloc((size_t)len);
+    if (!kbuf) return -ENOMEM;
+    posix_ucopy_in(kbuf, buf_va, len);
+    int64_t n = -EBADF;
+    uint64_t uoff = (uint64_t)off;
+
+    switch (f->kind) {
+    case PFD_DEVNULL:
+        n = (int64_t)len;
+        break;
+    case PFD_VFILE:
+        n = -EBADF;
+        break;
+    case PFD_AFS:
+        if (!f->afs_handle) {
+            n = -EBADF;
+        } else if (uoff > 0xFFFFFFFFull || len > 0xFFFFFFFFull || uoff + len > 0xFFFFFFFFull) {
+            n = -ENOSPC;
+        } else if (afs_write_at(f->afs_handle, kbuf, (uint32_t)len, (uint32_t)uoff) != 0) {
+            n = -EIO;
+        } else {
+            n = (int64_t)len;
+        }
+        break;
+    case PFD_SHM: {
+        uint64_t end = uoff + len;
+        if (end > posix_shm_size(f->obj_id)) {
+            int rc = posix_shm_resize(f->obj_id, end);
+            if (rc < 0) { n = rc; break; }
+        }
+        uint64_t done = 0;
+        while (done < len) {
+            uint64_t pos = uoff + done;
+            uint64_t pa = posix_shm_frame(f->obj_id, pos >> 12);
+            if (!pa) break;
+            uint64_t poff = pos & 0xFFFull;
+            uint64_t ch = 0x1000ull - poff;
+            if (ch > len - done) ch = len - done;
+            memcpy((void *)(uintptr_t)(pa + poff), kbuf + done, (size_t)ch);
+            done += ch;
+        }
+        n = (int64_t)done;
+        break;
+    }
+    default:
+        n = -ESPIPE;
+        break;
+    }
+
     kfree(kbuf);
     return n;
 }
@@ -1359,8 +1494,8 @@ int64_t posix_sys_ftruncate(posix_proc_t *p, int fd, int64_t len) {
     if (!f) return -EBADF;
     if (f->kind == PFD_SHM) return posix_shm_resize(f->obj_id, (uint64_t)len);
     if (f->kind == PFD_AFS && f->afs_handle) {
-        if (len == 0) return afs_write_handle(f->afs_handle, "", 0) == 0 ? 0 : -EIO;
-        return 0;
+        if ((uint64_t)len > 0xFFFFFFFFull) return -ENOSPC;
+        return afs_truncate_handle(f->afs_handle, (uint32_t)len) == 0 ? 0 : -EIO;
     }
     return -EINVAL;
 }
@@ -1410,8 +1545,8 @@ int64_t posix_sys_rename(posix_proc_t *p, uint64_t old_va, uint64_t new_va) {
     resolve_path(p, r2, p2, sizeof(p2));
     afs_norm_cpath(p1, c1, sizeof(c1));
     afs_norm_cpath(p2, c2, sizeof(c2));
-    if (afs_rename(c1, c2) == 0) return 0;
-    return afs_rename((p1[0] == '/') ? p1 + 1 : p1, (p2[0] == '/') ? p2 + 1 : p2) == 0 ? 0 : -ENOENT;
+    if (afs_rename_replace(c1, c2) == 0) return 0;
+    return afs_rename_replace((p1[0] == '/') ? p1 + 1 : p1, (p2[0] == '/') ? p2 + 1 : p2) == 0 ? 0 : -ENOENT;
 }
 
 /* Linux x86-64 struct linux_dirent64 */
@@ -1442,14 +1577,14 @@ int64_t posix_sys_getdents64(posix_proc_t *p, int fd, uint64_t dirp_va, uint64_t
     uint64_t written = 0;
     int idx = (int)f->offset;
     while (idx < total) {
-        char name[AFS_NAME_MAX + 4];
+        char name[AFS_PATH_MAX];
         int is_dir = 0;
         if (afs_list_dir(dir_arg, idx, name, (int)sizeof(name), &is_dir) != 0) break;
         size_t nlen = strlen(name);
         uint16_t reclen = (uint16_t)((19u + nlen + 1u + 7u) & ~7u);
         if (written + reclen > count) break;
 
-        uint8_t ent[128];
+        uint8_t ent[280];
         if (reclen > sizeof(ent)) { idx++; continue; }
         memset(ent, 0, reclen);
         posix_dirent64_t *d = (posix_dirent64_t *)ent;

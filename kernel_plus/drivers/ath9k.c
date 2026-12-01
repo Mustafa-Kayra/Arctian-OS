@@ -248,8 +248,14 @@ static bool g_have_pmk = false;
 static uint8_t g_pmk[32], g_ptk[64];
 static uint8_t g_anonce[32], g_snonce[32];
 static bool g_ptk_ready = false;
-static uint32_t g_pn = 1;           /* CCMP paket numarasi */
+static uint64_t g_pn = 1;           /* CCMP paket numarasi (48-bit PN) */
 static uint16_t g_seq = 0;          /* 802.11 dizi numarasi */
+
+/* 32-bit PCI DMA icin <16 MB kimlik-eslemeli statik halkalar */
+static ath_desc_t s_rx_desc_pool[RX_N] __attribute__((aligned(64)));
+static uint8_t    s_rx_buf_pool[RX_N * RX_BUF_SZ] __attribute__((aligned(64)));
+static ath_desc_t s_tx_desc_pool[TX_N] __attribute__((aligned(64)));
+static uint8_t    s_tx_buf_pool[4096] __attribute__((aligned(64)));
 
 /* Kurulan anahtarlar (WPA2 handshake sonrasi) */
 static uint8_t g_tk[32];            /* PTK[32..63]: CCMP unicast TK */
@@ -433,10 +439,14 @@ static void qcu_setup(int q) {
  * ===================================================================== */
 static int rx_ring_init(void) {
     int i;
-    g_rx_desc = (ath_desc_t *)kmalloc((uint32_t)(RX_N * (int)sizeof(ath_desc_t)));
-    g_rx_buf  = (uint8_t *)kmalloc((uint32_t)(RX_N * RX_BUF_SZ));
-    if (!g_rx_desc || !g_rx_buf) { kernel_debug("ATH9K: RX halka alloc hatasi"); return -1; }
-    memset(g_rx_desc, 0, (size_t)(RX_N * (int)sizeof(ath_desc_t)));
+    if ((uintptr_t)s_rx_desc_pool > 0xFFFFFFFFULL ||
+        (uintptr_t)s_rx_buf_pool  > 0xFFFFFFFFULL) {
+        kernel_debug("ATH9K: RX halka 32-bit DMA siniri disinda");
+        return -1;
+    }
+    g_rx_desc = s_rx_desc_pool;
+    g_rx_buf  = s_rx_buf_pool;
+    memset(g_rx_desc, 0, sizeof(s_rx_desc_pool));
 
     for (i = 0; i < RX_N; i++) {
         ath_desc_t *d = &g_rx_desc[i];
@@ -452,10 +462,14 @@ static int rx_ring_init(void) {
 }
 
 static int tx_ring_init(void) {
-    g_tx_desc = (ath_desc_t *)kmalloc((uint32_t)(TX_N * (int)sizeof(ath_desc_t)));
-    g_tx_buf  = (uint8_t *)kmalloc(4096);
-    if (!g_tx_desc || !g_tx_buf) { kernel_debug("ATH9K: TX halka alloc hatasi"); return -1; }
-    memset(g_tx_desc, 0, (size_t)(TX_N * (int)sizeof(ath_desc_t)));
+    if ((uintptr_t)s_tx_desc_pool > 0xFFFFFFFFULL ||
+        (uintptr_t)s_tx_buf_pool  > 0xFFFFFFFFULL) {
+        kernel_debug("ATH9K: TX halka 32-bit DMA siniri disinda");
+        return -1;
+    }
+    g_tx_desc = s_tx_desc_pool;
+    g_tx_buf  = s_tx_buf_pool;
+    memset(g_tx_desc, 0, sizeof(s_tx_desc_pool));
     qcu_setup(TXQ_MGMT);
     qcu_setup(TXQ_DATA);
     kernel_debug("ATH9K: TX halkasi hazir (%d desc, QCU %d/%d)", TX_N, TXQ_MGMT, TXQ_DATA);
@@ -571,7 +585,7 @@ static int tx_frame_raw(const uint8_t *frame, int len, int q, int noack,
 /* ===================================================================== *
  * Alim — donanim halkasindan bir 802.11 karesi oku
  * ===================================================================== */
-static int rx_frame_raw(uint8_t *out, int *out_len, int *out_rate) {
+static int rx_frame_raw(uint8_t *out, uint16_t max_len, int *out_len, int *out_rate) {
     ath_desc_t *d;
     uint32_t s8, dlen;
 
@@ -596,6 +610,13 @@ static int rx_frame_raw(uint8_t *out, int *out_len, int *out_rate) {
     dlen = d->ds_rxstatus1 & AR_DataLen;
     if (dlen > (uint32_t)RX_BUF_SZ) dlen = RX_BUF_SZ;
     if (dlen < 10) dlen = 10;
+    if (out && dlen > (uint32_t)max_len) {
+        /* kare hedef tampona sigmiyor: birak ve halkayi ilerlet */
+        d->ds_rxstatus8 = 0;
+        g_rx_rd = (g_rx_rd + 1) % RX_N;
+        wr(AR_RXDP, (uint32_t)(uintptr_t)d);
+        return 0;
+    }
     if (out) memcpy(out, (const void *)(uintptr_t)d->ds_data, (size_t)dlen);
     if (out_len) *out_len = (int)dlen;
     if (out_rate) *out_rate = (int)((d->ds_rxstatus0 & AR_RxRate) >> 24);
@@ -753,7 +774,7 @@ static int wait_frame(uint16_t fc_mask, uint16_t fc_val, uint8_t *buf,
     for (t = 0; t < timeout_ms / 2; t++) {     /* her adim ~2 ms */
         uint8_t *p = buf ? buf : tmp;
         int rl = 0, rate = 0;
-        if (rx_frame_raw(p, &rl, &rate) == 1) {
+        if (rx_frame_raw(p, (uint16_t)sizeof(tmp), &rl, &rate) == 1) {
             if (rl >= 2 && (g16(p) & fc_mask) == fc_val) {
                 if (len) *len = rl;
                 return 1;
@@ -767,9 +788,9 @@ static int wait_frame(uint16_t fc_mask, uint16_t fc_val, uint8_t *buf,
 /* ===================================================================== *
  * CCMP (AES-CCM) — host tarafli sifreleme
  * ===================================================================== */
-static void ccmp_nonce(uint8_t nonce[13], const uint8_t *addr2,
+static void ccmp_nonce(uint8_t nonce[13], uint8_t tid, const uint8_t *addr2,
                        const uint8_t pn[6]) {
-    nonce[0] = 0;                       /* oncelik (TID) */
+    nonce[0] = (uint8_t)(tid & 0x0F);   /* oncelik (TID) */
     memcpy(nonce + 1, addr2, 6);
     nonce[7]  = pn[5];                  /* buyuk sonlu PN */
     nonce[8]  = pn[4];
@@ -779,9 +800,20 @@ static void ccmp_nonce(uint8_t nonce[13], const uint8_t *addr2,
     nonce[12] = pn[0];
 }
 
-/* CCMP AAD: 2 byte buyuk sonlu uzunluk + FC + A1..A3 + SC */
+static uint8_t ccmp_frame_tid(const uint8_t *f, int hdrlen) {
+    uint16_t fc = g16(f);
+    if ((fc & 0x00F0) == 0x0080) {
+        int qc_off = ((fc & 0x0300) == 0x0300) ? 30 : 24;
+        if (hdrlen >= qc_off + 2)
+            return (uint8_t)(g16(f + qc_off) & 0x0F);
+    }
+    return 0;
+}
+
+/* CCMP AAD: 2 byte buyuk sonlu uzunluk + FC + A1..A3 + SC [+ A4] [+ QC] */
 static int ccmp_aad(uint8_t *aad, const uint8_t *f, int hdrlen) {
     uint16_t fc = g16(f);
+    int has_a4 = ((fc & 0x0300) == 0x0300);
     int n = 0;
     /* Maskelenmis FC: MoreFrag/Retry/PwrMgmt/MoreData/Order temizlenir;
      * Protected (0x4000) SAKLANIR — hem TX hem RX ayni degeri kullanir. */
@@ -794,9 +826,15 @@ static int ccmp_aad(uint8_t *aad, const uint8_t *f, int hdrlen) {
     memcpy(aad + 16, f + 16, 6);        /* A3 */
     p16(aad + 22, (uint16_t)(g16(f + 22) & 0xFFF0)); /* SC: frag=0 */
     n = 24;
-    if (hdrlen > 24) {                  /* A4 (ToDS+FromDS) */
+    if (has_a4 && hdrlen >= 30) {       /* A4 (yalnizca ToDS+FromDS) */
         memcpy(aad + 24, f + 24, 6);
         n = 30;
+    }
+    if ((fc & 0x00F0) == 0x0080 && hdrlen >= n + 2) {  /* QoS Data: QC & 0x000F */
+        uint16_t qc = g16(f + n);
+        aad[n]     = (uint8_t)(qc & 0x0F);
+        aad[n + 1] = 0x00;
+        n += 2;
     }
     p16(aad, (uint16_t)(n - 2));
     return n;
@@ -806,7 +844,7 @@ static int ccmp_aad(uint8_t *aad, const uint8_t *f, int hdrlen) {
  * basari = 0; cikti: 802.11 baslik (Protected biti set) + CCMP hdr +
  * sifreli govde + 8 byte MIC. */
 static int ccmp_encrypt(const uint8_t *tk, uint8_t *frame, int hdrlen,
-                        int *len, uint32_t pn) {
+                        int *len, uint64_t pn) {
     uint8_t nonce[13], aad[40], hdr[40];
     uint8_t pn_b[6];
     uint8_t cc[8];
@@ -817,9 +855,9 @@ static int ccmp_encrypt(const uint8_t *tk, uint8_t *frame, int hdrlen,
     if (body <= 0 || body + 8 > (int)sizeof(tmp)) return -1;
 
     /* PN bayt duzeni: [0]=LSB ... [5]=MSB */
-    pn_b[0] = (uint8_t)(pn & 0xFF);       pn_b[1] = (uint8_t)((pn >> 8) & 0xFF);
-    pn_b[2] = (uint8_t)((pn >> 16) & 0xFF); pn_b[3] = (uint8_t)((pn >> 24) & 0xFF);
-    pn_b[4] = (uint8_t)((pn >> 32) & 0xFF); pn_b[5] = (uint8_t)((pn >> 40) & 0xFF);
+    pn_b[0] = (uint8_t)(pn & 0xFFu);        pn_b[1] = (uint8_t)((pn >> 8) & 0xFFu);
+    pn_b[2] = (uint8_t)((pn >> 16) & 0xFFu); pn_b[3] = (uint8_t)((pn >> 24) & 0xFFu);
+    pn_b[4] = (uint8_t)((pn >> 32) & 0xFFu); pn_b[5] = (uint8_t)((pn >> 40) & 0xFFu);
 
     /* Protected biti + CCMP basligi */
     frame[1] |= (uint8_t)(FC_PROTECTED >> 8);
@@ -833,7 +871,7 @@ static int ccmp_encrypt(const uint8_t *tk, uint8_t *frame, int hdrlen,
     hdr[hdrlen + 6] = pn_b[4];
     hdr[hdrlen + 7] = pn_b[5];
 
-    ccmp_nonce(nonce, frame + 10, pn_b);
+    ccmp_nonce(nonce, ccmp_frame_tid(frame, hdrlen), frame + 10, pn_b);
     aad_len = ccmp_aad(aad, frame, hdrlen);
 
     mbedtls_ccm_init(&ctx);
@@ -859,7 +897,7 @@ static int ccmp_encrypt(const uint8_t *tk, uint8_t *frame, int hdrlen,
 static int ccmp_decrypt(const uint8_t *tk, uint8_t *frame, int hdrlen,
                         int *len) {
     uint8_t nonce[13], aad[40], pn_b[6], tag[8];
-    int body = *len - hdrlen - 8, aad_len, i;
+    int body = *len - hdrlen - 16, aad_len;
     mbedtls_ccm_context ctx;
     uint8_t tmp[1400];
 
@@ -871,8 +909,9 @@ static int ccmp_decrypt(const uint8_t *tk, uint8_t *frame, int hdrlen,
     pn_b[3] = frame[hdrlen + 5];
     pn_b[4] = frame[hdrlen + 6];
     pn_b[5] = frame[hdrlen + 7];
+    memcpy(tag, frame + hdrlen + 8 + body, 8);
 
-    ccmp_nonce(nonce, frame + 10, pn_b);
+    ccmp_nonce(nonce, ccmp_frame_tid(frame, hdrlen), frame + 10, pn_b);
     aad_len = ccmp_aad(aad, frame, hdrlen);
 
     mbedtls_ccm_init(&ctx);
@@ -888,7 +927,6 @@ static int ccmp_decrypt(const uint8_t *tk, uint8_t *frame, int hdrlen,
 
     /* Protected biti temizle, govdeyi geri yaz */
     frame[1] &= (uint8_t)~(FC_PROTECTED >> 8);
-    for (i = 0; i < hdrlen; i++) { /* baslik korunur */ (void)i; }
     memcpy(frame + hdrlen, tmp, (size_t)body);
     *len = hdrlen + body;
     return 0;
@@ -1017,7 +1055,7 @@ static int drv_scan(asi_wifi_net_t *out, int max) {
         for (i = 0; i < 150; i++) {         /* ~300 ms beacon penceresi */
             int n = 0, rate = 0, k, dup = 0;
             parsed_net_t p;
-            if (rx_frame_raw(f, &n, &rate) != 1) { msleep(2); continue; }
+            if (rx_frame_raw(f, (uint16_t)sizeof(f), &n, &rate) != 1) { msleep(2); continue; }
             if (!parse_beacon(f, n, g_last_rssi, &p)) continue;
             if (p.channel == 0) p.channel = ch;
             for (k = 0; k < g_nets_n; k++) {
@@ -1050,14 +1088,15 @@ static int drv_scan(asi_wifi_net_t *out, int max) {
 /* ===================================================================== *
  * EAPOL bekleyicisi (handshake)
  * ===================================================================== */
-static int wait_eapol(uint8_t *buf, int *len, int *out_hdrlen, int timeout_ms) {
+static int wait_eapol(uint8_t *buf, uint16_t max_len, int *len, int *out_hdrlen, int timeout_ms) {
     uint8_t tmp[2048];
     int t;
     for (t = 0; t < timeout_ms / 2; t++) {     /* her adim ~2 ms */
         uint8_t *p = buf ? buf : tmp;
+        uint16_t cap = buf ? max_len : (uint16_t)sizeof(tmp);
         int n = 0, rate = 0, hdrlen;
         uint16_t fc;
-        if (rx_frame_raw(p, &n, &rate) != 1) { msleep(2); continue; }
+        if (rx_frame_raw(p, cap, &n, &rate) != 1) { msleep(2); continue; }
         if (n < 40) continue;
         fc = g16(p);
         if ((fc & 0x00FC) != 0x0008 && (fc & 0x00FC) != 0x0088) continue;
@@ -1068,7 +1107,7 @@ static int wait_eapol(uint8_t *buf, int *len, int *out_hdrlen, int timeout_ms) {
         if (n < hdrlen + 12) continue;
         if (p[hdrlen] == 0xAA && p[hdrlen + 1] == 0xAA &&
             p[hdrlen + 6] == 0x88 && p[hdrlen + 7] == 0x8E) {
-            if (len) *len = n - hdrlen - 8;
+            if (len) *len = n;
             if (out_hdrlen) *out_hdrlen = hdrlen;
             return 1;
         }
@@ -1111,7 +1150,7 @@ static void fill_rand(uint8_t *b, int n) {
  * WPA2-PSK dort-adimli anahtar degisimi
  * ===================================================================== */
 static int wpa2_handshake(const parsed_net_t *net) {
-    uint8_t eap[1400], f[1400], mic[16], gtk[16];
+    uint8_t eap[2048], f[1400], mic[16], gtk[16];
     uint8_t rsn[64];
     int elen = 0, hdrlen = 0, i, klen;
     uint32_t kdlen32 = 0;
@@ -1128,26 +1167,31 @@ static int wpa2_handshake(const parsed_net_t *net) {
     kernel_debug("ATH9K: WPA2-PSK PMK turetildi (%s)", net->ssid);
 
     /* M1: AP'den ANonce */
-    if (!wait_eapol(eap, &elen, &hdrlen, 4000)) {
+    if (!wait_eapol(eap, (uint16_t)sizeof(eap), &elen, &hdrlen, 4000)) {
         kernel_debug("ATH9K: M1 gelmedi");
         return -1;
     }
-    if (elen < 99 || eap[4] != 2) { kernel_debug("ATH9K: M1 bozuk"); return -1; }
-    memcpy(g_anonce, eap + 17, 32);
-    fill_rand((uint8_t *)g_snonce, 32);
+    if (elen < hdrlen + 8 + 99) { kernel_debug("ATH9K: M1 bozuk"); return -1; }
+    {
+        const uint8_t *eb = eap + hdrlen + 8;
+        int eb_len = elen - (hdrlen + 8);
+        if (eb_len < 99 || eb[4] != 2) { kernel_debug("ATH9K: M1 bozuk"); return -1; }
+        memcpy(g_anonce, eb + 17, 32);
+        fill_rand((uint8_t *)g_snonce, 32);
 
-    /* PTK = PRF(PMK, AA, SPA, ANonce, SNonce) */
-    wpa2_derive_ptk(g_pmk, g_bssid, g_mac, g_anonce, g_snonce, g_ptk);
-    kernel_debug("ATH9K: PTK turetildi");
+        /* PTK = PRF(PMK, AA, SPA, ANonce, SNonce) */
+        wpa2_derive_ptk(g_pmk, g_bssid, g_mac, g_anonce, g_snonce, g_ptk);
+        kernel_debug("ATH9K: PTK turetildi");
 
-    /* M2 hazirla: key_info = ver2 | pairwise | MIC */
-    memset(f, 0, sizeof(f));
-    klen = 0;
-    f[0] = 1; f[1] = 3;                /* EAPOL v1, Key */
-    f[4] = 2;                          /* RSN anahtar tipi */
-    f[5] = 0x0A; f[6] = 0x01;          /* key_info = 0x010A */
-    f[7] = 0; f[8] = 16;               /* key length = 16 (CCMP) */
-    memcpy(f + 9, eap + 9, 8);         /* replay = M1 replay */
+        /* M2 hazirla: key_info = ver2 | pairwise | MIC */
+        memset(f, 0, sizeof(f));
+        klen = 0;
+        f[0] = 1; f[1] = 3;                /* EAPOL v1, Key */
+        f[4] = 2;                          /* RSN anahtar tipi */
+        f[5] = 0x0A; f[6] = 0x01;          /* key_info = 0x010A */
+        f[7] = 0; f[8] = 16;               /* key length = 16 (CCMP) */
+        memcpy(f + 9, eb + 9, 8);          /* replay = M1 replay */
+    }
     memcpy(f + 17, g_snonce, 32);
     /* anahtar verisi: RSN IE (beacon'dan) */
     {
@@ -1170,40 +1214,44 @@ static int wpa2_handshake(const parsed_net_t *net) {
     kernel_debug("ATH9K: M2 gonderildi");
 
     /* M3: MIC dogrula + GTK coz */
-    if (!wait_eapol(eap, &elen, &hdrlen, 4000)) {
+    if (!wait_eapol(eap, (uint16_t)sizeof(eap), &elen, &hdrlen, 4000)) {
         kernel_debug("ATH9K: M3 gelmedi");
         return -1;
     }
-    if (elen < 99) return -1;
+    if (elen < hdrlen + 8 + 99) return -1;
     {
-        uint8_t rmic[16], cmic[16];
-        memcpy(rmic, eap + 81, 16);        /* alinan MIC */
-        memset(eap + 81, 0, 16);           /* hesap icin sifirla */
-        wpa2_mic(g_ptk, eap, (uint32_t)elen, cmic);
-        memcpy(eap + 81, rmic, 16);        /* geri iade */
-        if (memcmp(rmic, cmic, 16) != 0) {
-            kernel_debug("ATH9K: M3 MIC uyusmazligi");
-            return -1;
-        }
-    }
-    {
-        int kdlen = eap[97] | (eap[98] << 8);
-        if (kdlen > 0 && 99 + kdlen <= elen) {
-            if (wpa2_unwrap_gtk(g_ptk + 16, eap + 99, (uint32_t)kdlen,
-                                gtk, &kdlen32) == 0 && kdlen32 >= 16) {
-                memcpy(g_gtk, gtk, 16);
-                g_have_gtk = true;
+        uint8_t *eb = eap + hdrlen + 8;
+        int eb_len = elen - (hdrlen + 8);
+        {
+            uint8_t rmic[16], cmic[16];
+            memcpy(rmic, eb + 81, 16);        /* alinan MIC */
+            memset(eb + 81, 0, 16);           /* hesap icin sifirla */
+            wpa2_mic(g_ptk, eb, (uint32_t)eb_len, cmic);
+            memcpy(eb + 81, rmic, 16);        /* geri iade */
+            if (memcmp(rmic, cmic, 16) != 0) {
+                kernel_debug("ATH9K: M3 MIC uyusmazligi");
+                return -1;
             }
         }
-    }
+        {
+            int kdlen = eb[97] | (eb[98] << 8);
+            if (kdlen > 0 && 99 + kdlen <= eb_len) {
+                if (wpa2_unwrap_gtk(g_ptk + 16, eb + 99, (uint32_t)kdlen,
+                                    gtk, &kdlen32) == 0 && kdlen32 >= 16) {
+                    memcpy(g_gtk, gtk, 16);
+                    g_have_gtk = true;
+                }
+            }
+        }
 
-    /* M4: replay = M3 replay, key data yok */
-    memset(f, 0, sizeof(f));
-    f[0] = 1; f[1] = 3;
-    f[4] = 2;
-    f[5] = 0x0A; f[6] = 0x01;          /* ver2 | pairwise | MIC */
-    f[7] = 0; f[8] = 16;
-    memcpy(f + 9, eap + 9, 8);         /* M3 replay */
+        /* M4: replay = M3 replay, key data yok */
+        memset(f, 0, sizeof(f));
+        f[0] = 1; f[1] = 3;
+        f[4] = 2;
+        f[5] = 0x0A; f[6] = 0x01;          /* ver2 | pairwise | MIC */
+        f[7] = 0; f[8] = 16;
+        memcpy(f + 9, eb + 9, 8);          /* M3 replay */
+    }
     f[97] = 0; f[98] = 0;
     f[2] = 0; f[3] = 95;                    /* EAPOL uzunlugu: 95 */
     wpa2_mic(g_ptk, f, 99, mic);            /* MIC alani 0 iken hesapla */
@@ -1249,7 +1297,7 @@ static int drv_connect(const char *ssid, const char *pass) {
             msleep(30);
             for (i = 0; i < 150; i++) {
                 int rn = 0, rate = 0;
-                if (rx_frame_raw(f, &rn, &rate) != 1) { msleep(2); continue; }
+                if (rx_frame_raw(f, (uint16_t)sizeof(f), &rn, &rate) != 1) { msleep(2); continue; }
                 if (parse_beacon(f, rn, g_last_rssi, &p) &&
                     strcmp(p.ssid, ssid) == 0) {
                     if (p.channel == 0) p.channel = ch;
@@ -1372,10 +1420,10 @@ bool ath9k_receive_packet(void *ctx, uint8_t *buf, uint16_t *length) {
 
     for (;;) {
         int n = 0, rate = 0, hdrlen, plen;
-        uint16_t fc, etype;
+        uint16_t fc, et_be;
         uint8_t *payload;
 
-        if (rx_frame_raw(f, &n, &rate) != 1) return false;
+        if (rx_frame_raw(f, (uint16_t)sizeof(f), &n, &rate) != 1) return false;
         if (n < 30) continue;
         fc = g16(f);
         if ((fc & 0x00FC) != 0x0008 && (fc & 0x00FC) != 0x0088) continue;
@@ -1402,17 +1450,16 @@ bool ath9k_receive_packet(void *ctx, uint8_t *buf, uint16_t *length) {
 
         /* LLC/SNAP (RFC 1042) zorunlu */
         if (n < hdrlen + 8) continue;
-        if (f[hdrlen] != 0xAA || f[hdrlen + 1] != 0xAA ||
-            f[hdrlen + 6] != 0x88) continue;
-        etype = g16(f + hdrlen + 6);
-        if (etype == 0x888E) continue;                /* EAPOL veri yolu disi */
+        if (f[hdrlen] != 0xAA || f[hdrlen + 1] != 0xAA) continue;
+        et_be = ((uint16_t)f[hdrlen + 6] << 8) | (uint16_t)f[hdrlen + 7];
+        if (et_be == 0x888E) continue;                /* EAPOL veri yolu disi */
 
         payload  = f + hdrlen + 8;
         plen     = n - hdrlen - 8;
-        if (etype == 0x0800 && plen >= 20) {          /* IPv4: FCS/artik baytlari kirp */
+        if (et_be == 0x0800 && plen >= 20) {          /* IPv4: FCS/artik baytlari kirp */
             int iplen = ((int)payload[2] << 8) | payload[3];
             if (iplen >= 20 && iplen <= plen) plen = iplen;
-        } else if (etype == 0x0806 && plen >= 28) {
+        } else if (et_be == 0x0806 && plen >= 28) {
             plen = 28;                                /* ARP sabit uzunluk */
         }
         if (plen < 0 || 14 + plen > 1514) continue;
@@ -1420,7 +1467,8 @@ bool ath9k_receive_packet(void *ctx, uint8_t *buf, uint16_t *length) {
         /* Ethernet cercevesi: FromDS'de DA=addr1, SA=addr3 */
         mac_cpy(buf, f + 4);
         mac_cpy(buf + 6, f + 16);
-        p16(buf + 12, etype);
+        buf[12] = f[hdrlen + 6];
+        buf[13] = f[hdrlen + 7];
         memcpy(buf + 14, payload, (size_t)plen);
         *length = (uint16_t)(14 + plen);
         return true;
@@ -1458,5 +1506,27 @@ int ath9k_selftest(void) {
     if (r[0] != RATE_54M || r[3] != RATE_1M || tr[0] == 0) return -3;
     ath9k_select_tx_rates(0, 36, -85, r, tr);
     if (r[0] != RATE_12M || r[3] != RATE_6M) return -4;
+
+    /* Host CCMP encrypt + decrypt dogrulamasi (>32-bit PN dahil) */
+    {
+        uint8_t tk[16] = {
+            0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,
+            0x09,0x0A,0x0B,0x0C,0x0D,0x0E,0x0F,0x10
+        };
+        uint8_t frm[128];
+        memset(frm, 0, sizeof(frm));
+        p16(frm + 0, FC_DATA_TODS);
+        for (int k = 0; k < 6; k++) {
+            frm[4 + k]  = (uint8_t)(0x10 + k);
+            frm[10 + k] = (uint8_t)(0x20 + k);
+            frm[16 + k] = (uint8_t)(0x30 + k);
+        }
+        memcpy(frm + 24, "ARCTIAN-CCMP-TEST", 17);
+        int flen = 24 + 17;
+        if (ccmp_encrypt(tk, frm, 24, &flen, 0x0000010203040506ULL) != 0) return -5;
+        if (flen != 24 + 8 + 17 + 8) return -6;
+        if (ccmp_decrypt(tk, frm, 24, &flen) != 0) return -7;
+        if (flen != 24 + 17 || memcmp(frm + 24, "ARCTIAN-CCMP-TEST", 17) != 0) return -8;
+    }
     return 0;
 }

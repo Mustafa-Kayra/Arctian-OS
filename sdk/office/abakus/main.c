@@ -24,10 +24,10 @@
 #define C_INK    0xC9CED8
 #define C_ERR    0xE06C6C
 
-#define COLW 172           /* A..G sabit genislik (1204 = 44 + 7*172) */
+#define COLW 120           /* A..J genislik (1204+ kaydirilabilir) */
 #define ROWH 26
-#define NROW 10
-#define NCOL 7
+#define NROW 24
+#define NCOL 10
 #define CELLW 64           /* ham icerik siniri (fx girdisi de bu kadar) */
 
 static int g_w, g_h, g_s;
@@ -331,6 +331,9 @@ static double cell_val(int r, int c)
     g_disp[r][c][0] = 0;
     if (raw[0]) {
         if (raw[0] == '=') {
+            const char *saved_cp = g_cp;
+            int saved_perr = g_perr;
+            int saved_depth = g_depth;
             g_cp = raw + 1;
             g_perr = 0;
             g_depth = 0;
@@ -338,6 +341,9 @@ static double cell_val(int r, int c)
             skip_ws();
             if (g_cyc || g_perr || *g_cp) err = g_cyc ? 2 : 1;
             else isnum = 1;
+            g_cp = saved_cp;
+            g_perr = saved_perr;
+            g_depth = saved_depth;
         } else if (pnum_loc(raw, &v)) {
             isnum = 1;
         }
@@ -369,15 +375,17 @@ static void recompute(void)
             g_done[r][c] = 0;
             g_mvis[r][c] = 0;
         }
-    g_cyc = 0;
     for (int r = 0; r < NROW; r++)
-        for (int c = 0; c < NCOL; c++) cell_val(r, c);
+        for (int c = 0; c < NCOL; c++) {
+            g_cyc = 0;
+            cell_val(r, c);
+        }
 }
 
 /* ---- ornek icerik (specten; D sutunu artik gercek formul) ---- */
 static void seed_default(void)
 {
-    static const char *init[NROW][NCOL] = {
+    static const char *init[10][7] = {
         { "Kalem", "Adet", "Birim fiyat", "Tutar", "Not", "", "" },
         { "Sunucu kirası", "12", "8.500", "=B2*C2", "", "", "" },
         { "Lisanslar", "25", "4.200", "=B3*C3", "", "", "" },
@@ -390,13 +398,14 @@ static void seed_default(void)
         { "Toplam", "", "", "=TOPLA(D2:D7)", "", "", "" },
     };
     for (int r = 0; r < NROW; r++)
-        for (int c = 0; c < NCOL; c++) scpy(g_raw[r][c], CELLW, init[r][c]);
+        for (int c = 0; c < NCOL; c++)
+            scpy(g_raw[r][c], CELLW, (r < 10 && c < 7) ? init[r][c] : "");
 }
 
 /* ---- secim durumu + kabuk widget'lari ---- */
 static wolf_id g_cell[NROW][NCOL];
 static wolf_id g_lab[NROW][NCOL];
-static wolf_id g_frame;
+static int g_prev_sel = -1;
 static wolf_id g_name, g_fx, g_status, g_title_lab;
 static wolf_id g_sheet_tab[2], g_sheet_ul;
 static int g_sel = NCOL + 3;               /* D2 */
@@ -618,9 +627,21 @@ static void refresh_grid(void)
 
 static void frame_place(void)
 {
-    int gx = (g_w - S(1204)) / 2;
-    int r = g_sel / NCOL, c = g_sel % NCOL;
-    wolf_move(g_frame, gx + S(44) + c * S(COLW), S(170) + S(24) + r * S(ROWH));
+    if (g_prev_sel >= 0 && g_prev_sel < NROW * NCOL) {
+        wolf_id oldc = g_cell[g_prev_sel / NCOL][g_prev_sel % NCOL];
+        if (oldc) {
+            wolf_style(oldc, WOLF_SP_BORDER_WIDTH, 1, 0);
+            wolf_style(oldc, WOLF_SP_BORDER_COLOR, C_PLINE, 0);
+        }
+    }
+    if (g_sel >= 0 && g_sel < NROW * NCOL) {
+        wolf_id curc = g_cell[g_sel / NCOL][g_sel % NCOL];
+        if (curc) {
+            wolf_style(curc, WOLF_SP_BORDER_WIDTH, 2, 0);
+            wolf_style(curc, WOLF_SP_BORDER_COLOR, C_ACC, 0);
+        }
+        g_prev_sel = g_sel;
+    }
 }
 
 static void select_cell(int r, int c);
@@ -676,7 +697,7 @@ static void do_save(wolf_id w, void *u);
 /* acilis argumani ya da varsayilan dosyayi yukler; 0 = yuklenmedi. */
 static int try_open(int notify)
 {
-    static char buf[4096];
+    static char buf[16384];
     int n = wolf_fs_read(g_file, buf, (int)sizeof buf - 1);
     if (n <= 0) {
         if (notify) {
@@ -723,24 +744,35 @@ static void select_cell(int r, int c)
 static void grid(void)
 {
     int gx = (g_w - S(1204)) / 2;
+    if (gx < 0) gx = 0;
+    int gw = g_w - 2 * gx;
     int gy = S(170);
+    int avail_h = g_h - gy - S(28) - S(32) - S(4);
+    int full_h = S(24) + NROW * S(ROWH);
+    int gh = (full_h < avail_h) ? full_h : avail_h;
+    if (gh < S(120)) gh = S(120);
 
-    wolf_id gp = wolf_panel(g_root, gx, gy, S(1204), S(24) + NROW * S(ROWH));
+    wolf_id gp = wolf_panel(g_root, gx, gy, gw, gh);
     bgc(gp, C_CELL); rad(gp, 0); bgo(gp, 100); brd_c(gp, 15, C_PLINE);
     wolf_scrollable(gp, 2);
 
-    /* ust bant: bos solat + A..G */
+    /* ust bant: bos sol + A..J (tek widget/hucre: slot butcesi icinde kalir) */
     wolf_id cn = wolf_panel(gp, 0, 0, S(44), S(24));
     bgc(cn, C_HDR); bgo(cn, 100); rad(cn, 0);
     wolf_style(cn, WOLF_SP_BORDER_WIDTH, 1, 0);
     wolf_style(cn, WOLF_SP_BORDER_COLOR, C_PLINE, 0);
     for (int c = 0; c < NCOL; c++) {
-        wolf_id h = wolf_panel(gp, S(44) + c * S(COLW), 0, S(COLW), S(24));
+        char t[2] = { (char)('A' + c), 0 };
+        wolf_id h = wolf_label(gp, S(44) + c * S(COLW), 0, t);
+        wolf_resize(h, S(COLW), S(24));
         bgc(h, C_HDR); bgo(h, 100); rad(h, 0);
         wolf_style(h, WOLF_SP_BORDER_WIDTH, 1, 0);
         wolf_style(h, WOLF_SP_BORDER_COLOR, C_PLINE, 0);
-        char t[2] = { (char)('A' + c), 0 };
-        lab(h, 0, (S(24) - F(12) - 6) / 2, COLW, t, 12, C_META, 1);
+        wolf_style(h, WOLF_SP_BORDER_SIDE, 15, 0);
+        wolf_style(h, WOLF_SP_PAD_TOP, (S(24) - F(12) - 4) / 2, 0);
+        wolf_style(h, WOLF_SP_TEXT_ALIGN, 1, 0);
+        wolf_style(h, WOLF_SP_TEXT_LONG, 1, 0);
+        fnt(h, 12); tcol(h, C_META);
     }
     /* satir basliklari: tek etiket, iki satirlik paneller (slot icin) */
     for (int r = 0; r < NROW; r += 2) {
@@ -763,39 +795,45 @@ static void grid(void)
         fnt(t1, 12); tcol(t1, C_META);
     }
 
-    /* hucreler: panel (tiklanabilir) + icerik etiketi (bosken de var ki
-     * hesaptan sonra dogrudan uzerine yazabilelim) */
+    /* hucreler: tek tiklanabilir styled label (24x10 = 240 widget < 512) */
+    int pt = (S(ROWH) - F(12) - 4) / 2;
+    if (pt < 1) pt = 1;
     for (int r = 0; r < NROW; r++) {
         for (int c = 0; c < NCOL; c++) {
             int x = S(44) + c * S(COLW);
             int y = S(24) + r * S(ROWH);
-            wolf_id p = wolf_panel(gp, x, y, S(COLW), S(ROWH));
-            bgc(p, C_CELL); bgo(p, 100); rad(p, 0);
-            wolf_style(p, WOLF_SP_BORDER_WIDTH, 1, 0);
-            wolf_style(p, WOLF_SP_BORDER_COLOR, C_PLINE, 0);
-            wolf_set_click(p, 1); hov(p, 0x1A1E26);
-            wolf_on_click_ex(p, cell_cb, (void *)(long)(r * NCOL + c));
-            g_cell[r][c] = p;
-
             int al = (g_isnum[r][c] || (c >= 1 && c <= 3)) ? 2 : 0;
             uint32_t col = r == 0 ? C_META : (r == NROW - 1 ? C_TXT : C_INK);
             if (g_errc[r][c]) col = C_ERR;
-            g_lab[r][c] = lab(p, S(8), (S(ROWH) - F(12) - 6) / 2, COLW - 16,
-                              g_disp[r][c], 12, col, al);
+
+            wolf_id l = wolf_label(gp, x, y, g_disp[r][c]);
+            wolf_resize(l, S(COLW), S(ROWH));
+            bgc(l, C_CELL); bgo(l, 100); rad(l, 0);
+            wolf_style(l, WOLF_SP_BORDER_WIDTH, 1, 0);
+            wolf_style(l, WOLF_SP_BORDER_COLOR, C_PLINE, 0);
+            wolf_style(l, WOLF_SP_BORDER_SIDE, 15, 0);
+            wolf_style(l, WOLF_SP_PAD_TOP, pt, 0);
+            wolf_style(l, WOLF_SP_PAD_LEFT, S(6), 0);
+            wolf_style(l, WOLF_SP_PAD_RIGHT, S(6), 0);
+            wolf_style(l, WOLF_SP_TEXT_LONG, 2, 0);
+            wolf_style(l, WOLF_SP_TEXT_ALIGN, al, 0);
+            fnt(l, 12); tcol(l, col);
+            wolf_set_click(l, 1); hov(l, 0x1A1E26);
+            wolf_on_click_ex(l, cell_cb, (void *)(long)(r * NCOL + c));
+            g_cell[r][c] = l;
+            g_lab[r][c] = l;
         }
     }
 
     /* hucrelerden footer'a kadar bos izgara zemini (Excel gri alani) */
-    int gbot = gy + S(24) + NROW * S(ROWH);
-    wolf_id fill = wolf_panel(g_root, gx, gbot, S(1204),
-                              g_h - S(28) - S(32) - gbot);
-    bgc(fill, C_CELL); bgo(fill, 100); rad(fill, 0);
+    int gbot = gy + gh;
+    if (g_h - S(28) - S(32) > gbot) {
+        wolf_id fill = wolf_panel(g_root, gx, gbot, gw,
+                                  g_h - S(28) - S(32) - gbot);
+        bgc(fill, C_CELL); bgo(fill, 100); rad(fill, 0);
+    }
 
-    /* secim cercevesi: en ustte, bos zemin, 2 px mavi */
-    g_frame = wolf_panel(g_root, 0, 0, S(COLW), S(ROWH));
-    bgo(g_frame, 0); rad(g_frame, 0);
-    wolf_style(g_frame, WOLF_SP_BORDER_WIDTH, 2, 0);
-    wolf_style(g_frame, WOLF_SP_BORDER_COLOR, C_ACC, 0);
+    g_prev_sel = -1;
     frame_place();
 }
 
@@ -919,7 +957,7 @@ static void on_pick_open(const char *path, void *u)
 static void save_cur_file(void)
 {
     if (g_dirty) commit_cur();
-    static char buf[8192];
+    static char buf[16384];
     int len = 0;
     csv_build(buf, sizeof buf, &len);
     if (wolf_fs_write(g_file, buf, len) == 0) {

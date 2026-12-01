@@ -12,5 +12,7 @@ int         diskcrypt_disable(const char *pass);
 const char *diskcrypt_status(void);
 uint32_t    diskcrypt_region_base(void);
 uint32_t    diskcrypt_region_end(void);
+uint64_t    diskcrypt_region_base64(void);
+uint64_t    diskcrypt_region_end64(void);
 
 #endif

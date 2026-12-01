@@ -1,4 +1,5 @@
 #include "app.h"
+#include "dsk.h"
 #include "adl_wolf.h"
 #include "lv_port.h"
 #include "svg.h"
@@ -30,6 +31,7 @@ static lv_obj_t *g_fw_name;
 static lv_obj_t *g_fw_dir;
 static lv_obj_t *g_fw_proto;
 static lv_obj_t *g_fw_action;
+static lv_obj_t *g_fw_ip;
 static char      s_fw_msg[96];
 
 static lv_obj_t   *g_acc_user;
@@ -45,6 +47,7 @@ static int  s_pool_n = 0;
 static lv_obj_t   *g_upd_msg;
 static lv_obj_t   *g_upd_bar;
 static lv_timer_t *g_upd_timer;
+static lv_obj_t   *g_upd_notes_lbl;
 
 static const char *const g_nav_labels[S_NPAGES] = {
     "Görünüm", "Ağ ve internet", "Bildirimler", "Gizlilik ve güvenlik",
@@ -93,14 +96,6 @@ static lv_obj_t *s_svg_icon(lv_obj_t *parent, const char *svg, int size) {
 }
 
 static int slen(const char *s) { int n = 0; if (s) while (s[n]) n++; return n; }
-
-static void scpy(char *d, int cap, const char *s) {
-    int i = 0;
-    if (cap <= 0) return;
-    if (!s) { d[0] = 0; return; }
-    for (; s[i] && i < cap - 1; i++) d[i] = s[i];
-    d[i] = 0;
-}
 
 static int seq(const char *a, const char *b) {
     if (!a || !b) return 0;
@@ -407,7 +402,8 @@ static void s_bright_cb(lv_event_t *e) {
     if (v < 30) v = 30;
     if (v > 100) v = 100;
     if (arctian_settings && arctian_settings->set_int) arctian_settings->set_int("bright", v);
-    if (s_asi && s_asi->power && s_asi->power->brightness_set) s_asi->power->brightness_set(v);
+    else if (s_asi && s_asi->power && s_asi->power->brightness_set) s_asi->power->brightness_set(v);
+    qc_apply_overlays();
 }
 
 static void s_vol_cb(lv_event_t *e) {
@@ -612,6 +608,7 @@ static void s_dhcp_work(void *u) {
 
 static void s_dhcp_done(int status, void *user) {
     (void)status; (void)user;
+    if (!g_win || !g_content) return;
     if (g_page == 1 && !s_search_q[0]) s_page(1);
 }
 
@@ -641,12 +638,15 @@ static void s_upd_refresh(void) {
     }
 }
 
+static void s_upd_plan_refresh(void);
+
 static void s_upd_timer_cb(lv_timer_t *t) {
     (void)t;
     s_upd_refresh();
     const update_status_t *st = update_status();
     if (st->state != UPDATE_CHECKING && st->state != UPDATE_DOWNLOADING) {
         if (g_upd_timer) { lv_timer_delete(g_upd_timer); g_upd_timer = 0; }
+        s_upd_plan_refresh();
     }
 }
 
@@ -714,6 +714,55 @@ static void s_fw_toggle_cb(lv_event_t *e) {
     s_page(3);
 }
 
+static int sfw_parse_cidr(const char *s, uint8_t ip[4], uint8_t mask[4]) {
+    for (int i = 0; i < 4; i++) { ip[i] = 0; mask[i] = 0; }
+    if (!s || !*s) return 1; /* bos = hepsi */
+    int p = 0;
+    for (int oc = 0; oc < 4; oc++) {
+        if (s[p] < '0' || s[p] > '9') return 0;
+        int v = 0;
+        while (s[p] >= '0' && s[p] <= '9') {
+            v = v * 10 + (s[p] - '0');
+            if (v > 255) return 0;
+            p++;
+        }
+        ip[oc] = (uint8_t)v;
+        if (oc < 3) {
+            if (s[p] != '.') return 0;
+            p++;
+        }
+    }
+    int prefix = 32;
+    if (s[p] == '/') {
+        p++;
+        if (s[p] < '0' || s[p] > '9') return 0;
+        prefix = 0;
+        while (s[p] >= '0' && s[p] <= '9') {
+            prefix = prefix * 10 + (s[p] - '0');
+            if (prefix > 32) return 0;
+            p++;
+        }
+    }
+    if (s[p] != 0) return 0;
+    uint32_t m = (prefix == 0) ? 0u : (0xFFFFFFFFu << (32 - prefix));
+    mask[0] = (uint8_t)((m >> 24) & 0xFFu);
+    mask[1] = (uint8_t)((m >> 16) & 0xFFu);
+    mask[2] = (uint8_t)((m >> 8) & 0xFFu);
+    mask[3] = (uint8_t)(m & 0xFFu);
+    return 1;
+}
+
+static int sfw_mask_prefix(const uint8_t mask[4]) {
+    uint32_t m = ((uint32_t)mask[0] << 24) | ((uint32_t)mask[1] << 16) |
+                 ((uint32_t)mask[2] << 8) | (uint32_t)mask[3];
+    int p = 0;
+    for (int b = 31; b >= 0; b--) {
+        if (m & (1u << b)) p++;
+        else break;
+    }
+    return p;
+}
+
 static void s_fw_add_cb(lv_event_t *e) {
     (void)e;
     s_fw_msg[0] = 0;
@@ -729,6 +778,14 @@ static void s_fw_add_cb(lv_event_t *e) {
     int pi = lv_dropdown_get_selected(g_fw_proto);
     r.proto = (pi == 0) ? ASI_FW_PROTO_ANY : (pi == 1 ? ASI_FW_PROTO_TCP : ASI_FW_PROTO_UDP);
     r.action = (lv_dropdown_get_selected(g_fw_action) == 0) ? ASI_FW_DENY : ASI_FW_ALLOW;
+
+    char ipstr[24];
+    sfw_read(g_fw_ip, ipstr, sizeof(ipstr));
+    if (!sfw_parse_cidr(ipstr, r.ip, r.mask)) {
+        scpy(s_fw_msg, sizeof(s_fw_msg), "Geçersiz IP/CIDR (ör. 10.0.2.0/24)");
+        s_page(3);
+        return;
+    }
 
     char pt[24];
     sfw_read(g_fw_port, pt, sizeof(pt));
@@ -751,6 +808,25 @@ static void s_fw_add_cb(lv_event_t *e) {
 
     int rc = fw->add(&r);
     scpy(s_fw_msg, sizeof(s_fw_msg), rc < 0 ? "Kural eklenemedi (liste dolu?)" : "Kural eklendi.");
+    s_page(3);
+}
+
+static void s_fw_rule_toggle_cb(lv_event_t *e) {
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    asi_firewall_t *fw = s_asi ? s_asi->firewall : 0;
+    if (!fw || !fw->count || !fw->rule || !fw->clear || !fw->add) return;
+    int n = fw->count();
+    if (idx < 0 || idx >= n || n > ASI_FW_MAX_RULES) return;
+    asi_fw_rule_t rules[ASI_FW_MAX_RULES];
+    int got = 0;
+    for (int i = 0; i < n; i++) {
+        if (fw->rule(i, &rules[got]) == 0) got++;
+    }
+    if (idx >= got) return;
+    rules[idx].enabled = rules[idx].enabled ? 0 : 1;
+    fw->clear();
+    for (int i = 0; i < got; i++) fw->add(&rules[i]);
+    scpy(s_fw_msg, sizeof(s_fw_msg), rules[idx].enabled ? "Kural etkinleştirildi." : "Kural devre dışı bırakıldı.");
     s_page(3);
 }
 
@@ -780,8 +856,8 @@ static void s_page_firewall(lv_obj_t *c) {
         for (int i = 0; i < n; i++) {
             asi_fw_rule_t r;
             if (!fw->rule || fw->rule(i, &r) != 0) continue;
-            lv_obj_t *row = srow_start(c, 34);
-            char txt[96];
+            lv_obj_t *row = srow_start(c, 36);
+            char txt[160];
             scpy(txt, sizeof(txt), r.name[0] ? r.name : "kural");
             scat(txt, sizeof(txt), "  ");
             scat(txt, sizeof(txt), r.dir == ASI_FW_DIR_IN ? "gelen" :
@@ -789,6 +865,19 @@ static void s_page_firewall(lv_obj_t *c) {
             scat(txt, sizeof(txt), " ");
             scat(txt, sizeof(txt), r.proto == ASI_FW_PROTO_TCP ? "TCP" :
                                      r.proto == ASI_FW_PROTO_UDP ? "UDP" : "hepsi");
+            if (r.ip[0] || r.ip[1] || r.ip[2] || r.ip[3] ||
+                r.mask[0] || r.mask[1] || r.mask[2] || r.mask[3]) {
+                char ipb[20], nb[8];
+                sip(ipb, sizeof(ipb), r.ip);
+                scat(txt, sizeof(txt), " ");
+                scat(txt, sizeof(txt), ipb);
+                int pfx = sfw_mask_prefix(r.mask);
+                if (pfx < 32) {
+                    snum(nb, sizeof(nb), (unsigned)pfx);
+                    scat(txt, sizeof(txt), "/");
+                    scat(txt, sizeof(txt), nb);
+                }
+            }
             scat(txt, sizeof(txt), " ");
             if (r.port_lo || r.port_hi) {
                 char a[8];
@@ -805,9 +894,22 @@ static void s_page_firewall(lv_obj_t *c) {
                 scat(txt, sizeof(txt), ":*");
             }
             scat(txt, sizeof(txt), r.action == ASI_FW_ALLOW ? "  izin" : "  engel");
+            {
+                char hb[16];
+                snum(hb, sizeof(hb), r.hits);
+                scat(txt, sizeof(txt), "  (");
+                scat(txt, sizeof(txt), hb);
+                scat(txt, sizeof(txt), " eşleşme)");
+            }
+            if (!r.enabled) scat(txt, sizeof(txt), "  [Pasif]");
             lv_obj_t *l = lv_label_create(row);
             lv_label_set_text(l, txt);
-            lv_obj_set_style_text_color(l, lv_color_hex(ADL_TEXT), 0);
+            lv_obj_set_flex_grow(l, 1);
+            lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+            lv_obj_set_style_text_color(l, lv_color_hex(r.enabled ? ADL_TEXT : ADL_TEXT_DIM), 0);
+            lv_obj_t *bt = sbutton(row, r.enabled ? "Kapat" : "Aç",
+                                   ADL_SURFACE_2, r.enabled ? ADL_TEXT : SC_ACC, 66, 30);
+            lv_obj_add_event_cb(bt, s_fw_rule_toggle_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
             lv_obj_t *bd = sbutton(row, "Kaldır", ADL_SURFACE_2, ADL_DANGER, 76, 30);
             lv_obj_add_event_cb(bd, s_fw_del_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
         }
@@ -816,30 +918,37 @@ static void s_page_firewall(lv_obj_t *c) {
     stitle(c, "Yeni Kural");
     lv_obj_t *f1 = srow_start(c, 44);
     g_fw_name = lv_textarea_create(f1);
-    lv_obj_set_size(g_fw_name, 140, 38);
+    lv_obj_set_size(g_fw_name, 130, 38);
     lv_textarea_set_one_line(g_fw_name, true);
     lv_textarea_set_max_length(g_fw_name, ASI_FW_NAME_MAX - 1);
     lv_textarea_set_placeholder_text(g_fw_name, "Ad");
 
     g_fw_dir = lv_dropdown_create(f1);
     lv_dropdown_set_options(g_fw_dir, "Gelen\nGiden\nHer ikisi");
-    lv_obj_set_width(g_fw_dir, 120);
+    lv_obj_set_width(g_fw_dir, 115);
 
     g_fw_proto = lv_dropdown_create(f1);
     lv_dropdown_set_options(g_fw_proto, "Hepsi\nTCP\nUDP");
-    lv_obj_set_width(g_fw_proto, 100);
+    lv_obj_set_width(g_fw_proto, 95);
 
     g_fw_action = lv_dropdown_create(f1);
     lv_dropdown_set_options(g_fw_action, "Engelle\nİzin ver");
-    lv_obj_set_width(g_fw_action, 110);
+    lv_obj_set_width(g_fw_action, 105);
 
     g_fw_port = lv_textarea_create(f1);
-    lv_obj_set_size(g_fw_port, 120, 38);
+    lv_obj_set_size(g_fw_port, 110, 38);
     lv_textarea_set_one_line(g_fw_port, true);
     lv_textarea_set_max_length(g_fw_port, 12);
     lv_textarea_set_placeholder_text(g_fw_port, "Port (80)");
 
-    lv_obj_t *addb = sbutton(c, "Kural Ekle", ADL_ACCENT, 0xFFFFFF, 140, 36);
+    lv_obj_t *f2 = srow_start(c, 44);
+    g_fw_ip = lv_textarea_create(f2);
+    lv_obj_set_size(g_fw_ip, 220, 38);
+    lv_textarea_set_one_line(g_fw_ip, true);
+    lv_textarea_set_max_length(g_fw_ip, 20);
+    lv_textarea_set_placeholder_text(g_fw_ip, "IP/CIDR (ör. 10.0.2.0/24)");
+
+    lv_obj_t *addb = sbutton(f2, "Kural Ekle", ADL_ACCENT, 0xFFFFFF, 140, 38);
     lv_obj_add_event_cb(addb, s_fw_add_cb, LV_EVENT_CLICKED, 0);
     if (s_fw_msg[0]) sdesc(c, s_fw_msg);
 }
@@ -1382,6 +1491,31 @@ static void s_upd_set(const char *k, int v) {
         arctian_settings->set_int(k, v);
 }
 
+static int s_hex_nib(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static void s_url_decode(char *out, int cap, const char *src) {
+    int o = 0;
+    if (cap <= 0) return;
+    if (!src) { out[0] = 0; return; }
+    for (int i = 0; src[i] && o < cap - 1; i++) {
+        if (src[i] == '%' && src[i + 1] && src[i + 2]) {
+            int hi = s_hex_nib(src[i + 1]), lo = s_hex_nib(src[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out[o++] = (char)((hi << 4) | lo);
+                i += 2;
+                continue;
+            }
+        }
+        out[o++] = src[i];
+    }
+    out[o] = 0;
+}
+
 static void s_upd_plan_refresh(void) {
     if (!g_upd_plan_lbl) return;
     const update_manifest_t *m = update_manifest();
@@ -1409,6 +1543,19 @@ static void s_upd_plan_refresh(void) {
         scpy(b, sizeof(b), "Sunucu sürümü: "); scat(b, sizeof(b), m->version);
     }
     lv_label_set_text(g_upd_plan_lbl, b);
+    if (g_upd_notes_lbl) {
+        if (m->notes[0]) {
+            char dec[160], line[192];
+            s_url_decode(dec, sizeof(dec), m->notes);
+            scpy(line, sizeof(line), "Sürüm Notları: ");
+            scat(line, sizeof(line), dec);
+            lv_label_set_text(g_upd_notes_lbl, line);
+            lv_obj_remove_flag(g_upd_notes_lbl, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_label_set_text(g_upd_notes_lbl, "");
+            lv_obj_add_flag(g_upd_notes_lbl, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
     if (g_upd_auto_lbl) {
         lv_label_set_text(g_upd_auto_lbl,
             s_upd_get("update_auto", 1) ? "Otomatik güncellemeler: Açık"
@@ -1433,8 +1580,12 @@ static void s_upd_delay_cb(lv_event_t *e) {
 
 static void s_upd_apply_cb2(lv_event_t *e) {
     (void)e;
-    update_set_ready(1);
-    update_install_now();
+    if (update_ready()) {
+        update_install_now();
+        s_upd_refresh();
+    } else {
+        s_upd_start(1);
+    }
     s_upd_plan_refresh();
 }
 
@@ -1467,17 +1618,31 @@ static void s_page_update(void) {
     stitle(c3, "Durum");
     skv(c3, "Kurulu Sürüm", update_applied_version());
     skv(c3, "Derleme", update_current_version());
+    skv(c3, "Aktif Yuva", (slot_active() == SLOT_B) ? "Slot B" : "Slot A");
     skv(c3, "Sunucu", update_base_url());
     skv(c3, "Manifesto İmzası", update_manifest_verified() ? "Geçerli" : "Yok");
     skv(c3, "Hazır Paket", update_ready() ? "Var" : "Yok");
     g_upd_plan_lbl = lv_label_create(c3);
     lv_obj_set_style_text_color(g_upd_plan_lbl, lv_color_hex(ADL_TEXT_DIM), 0);
+    g_upd_notes_lbl = lv_label_create(c3);
+    lv_obj_set_width(g_upd_notes_lbl, LV_PCT(100));
+    lv_label_set_long_mode(g_upd_notes_lbl, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_color(g_upd_notes_lbl, lv_color_hex(ADL_TEXT), 0);
+    if (f12) lv_obj_set_style_text_font(g_upd_notes_lbl, f12, 0);
+    g_upd_msg = lv_label_create(c3);
+    lv_obj_set_style_text_color(g_upd_msg, lv_color_hex(ADL_TEXT), 0);
+    if (f12) lv_obj_set_style_text_font(g_upd_msg, f12, 0);
+    g_upd_bar = lv_bar_create(c3);
+    lv_obj_set_size(g_upd_bar, LV_PCT(100), 8);
+    lv_bar_set_range(g_upd_bar, 0, 100);
+    lv_obj_add_flag(g_upd_bar, LV_OBJ_FLAG_HIDDEN);
     lv_obj_t *r2 = srow_start(c3, 46);
     lv_obj_t *b1 = sbutton(r2, "Kontrol Et", ADL_ACCENT, 0xFFFFFF, 150, 40);
     lv_obj_add_event_cb(b1, s_upd_check_cb, LV_EVENT_CLICKED, 0);
     lv_obj_t *b2 = sbutton(r2, "Kur", ADL_SURFACE_2, ADL_TEXT, 110, 40);
     lv_obj_add_event_cb(b2, s_upd_apply_cb2, LV_EVENT_CLICKED, 0);
     sdesc(c3, "\"Kur\" gecikmeyi yok sayar: bu kullanıcı kararıdır.");
+    s_upd_refresh();
     s_upd_plan_refresh();
 }
 
@@ -1690,6 +1855,7 @@ static void s_search_click_cb(lv_event_t *e) {
 }
 
 static void s_page(int p) {
+    if (!g_win || !g_content) return;
     if (p < 0 || p >= S_NPAGES) p = 0;
     g_page = p;
     s_pool_n = 0;
@@ -1697,7 +1863,8 @@ static void s_page(int p) {
     g_fw_port = 0; g_fw_name = 0; g_fw_dir = 0; g_fw_proto = 0; g_fw_action = 0;
     g_acc_user = 0; g_acc_pw = 0; g_pw_new1 = 0; g_pw_new2 = 0;
     if (g_upd_timer) { lv_timer_delete(g_upd_timer); g_upd_timer = 0; }
-    g_upd_msg = 0; g_upd_bar = 0; g_upd_plan_lbl = 0; g_upd_delay_lbl = 0; g_upd_auto_lbl = 0;
+    g_upd_msg = 0; g_upd_bar = 0; g_upd_plan_lbl = 0; g_upd_delay_lbl = 0; g_upd_auto_lbl = 0; g_upd_notes_lbl = 0;
+    g_fw_port = 0; g_fw_name = 0; g_fw_dir = 0; g_fw_proto = 0; g_fw_action = 0; g_fw_ip = 0;
     if (g_crypt_group) lv_group_remove_all_objs(g_crypt_group);
     if (g_acc_grp) lv_group_remove_all_objs(g_acc_grp);
     {
@@ -1872,7 +2039,8 @@ static void s_win_del_cb(lv_event_t *e) {
     if (g_crypt_group) { lv_group_delete(g_crypt_group); g_crypt_group = 0; }
     if (g_acc_grp) { lv_group_delete(g_acc_grp); g_acc_grp = 0; }
     g_search_ta = 0; s_search_q[0] = 0;
-    g_upd_msg = 0; g_upd_bar = 0; g_upd_plan_lbl = 0;
+    g_upd_msg = 0; g_upd_bar = 0; g_upd_plan_lbl = 0; g_upd_notes_lbl = 0;
+    g_fw_port = 0; g_fw_name = 0; g_fw_dir = 0; g_fw_proto = 0; g_fw_action = 0; g_fw_ip = 0;
     g_crypt_ta = 0;
     g_acc_user = 0; g_acc_pw = 0; g_pw_new1 = 0; g_pw_new2 = 0; s_acc_msg[0] = 0;
     g_win = 0; g_nav = 0; g_content = 0;

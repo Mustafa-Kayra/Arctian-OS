@@ -17,5 +17,8 @@ SECTIONS
         bss_end = .;
     }
 
+    ASSERT(bss_end <= 0x01000000,
+           "kernel_plus: veri+bss DESKTOP_BASE (0x01000000) bolgesine tasiyor")
+
     /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame) }
 }

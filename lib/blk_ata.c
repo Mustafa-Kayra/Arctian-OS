@@ -152,7 +152,7 @@ static int ata_dma_one(ata_ctx_t *c, uint64_t lba64, uint32_t count, int write) 
         outb(io + 5, (uint8_t)(lba64 >> 16));
         outb(io + 6, (uint8_t)(0xE0 | (c->drive << 4) | ((lba64 >> 24) & 0x0F)));
         dly(io);
-        outb(io + 7, write ? 0xC4 : 0xC5);
+        outb(io + 7, write ? 0x35 : 0x25); /* WRITE DMA EXT / READ DMA EXT */
     } else {
         outb(io + 6, (uint8_t)(0xE0 | (c->drive << 4) | ((lba >> 24) & 0x0F)));
         dly(io);
@@ -181,13 +181,14 @@ static int ata_dma_one(ata_ctx_t *c, uint64_t lba64, uint32_t count, int write) 
 static int ata_dma(void *ctx, uint64_t lba, uint32_t count, void *buf, int write) {
     ata_ctx_t *c = (ata_ctx_t *)ctx;
     if (!s_dma_on || !c->bm) return -1;
-    if (lba > 0x0FFFFFFFu && !c->lba48) return -1;
+    if (count == 0) return 0;
+    if ((lba + count - 1ull) > 0x0FFFFFFFull && !c->lba48) return -1;
     uint8_t *p = (uint8_t *)buf;
     while (count) {
         uint32_t chunk = count > ATA_DMA_MAX ? ATA_DMA_MAX : count;
         uint32_t bytes = chunk * 512u;
         if (write) memcpy(s_dma, p, bytes);
-        if (ata_dma_one(c, (uint32_t)lba, chunk, write) != 0) return -1;
+        if (ata_dma_one(c, lba, chunk, write) != 0) return -1;
         if (!write) memcpy(p, s_dma, bytes);
         lba += chunk;
         count -= chunk;

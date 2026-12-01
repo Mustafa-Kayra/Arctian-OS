@@ -93,8 +93,11 @@ void update_app_indicators(void) {
 static winrec_t *s_rec_free[REC_FREE_CAP];
 static int s_rec_free_n;
 
+static void win_clear_transient_refs(winrec_t *r);
+
 void win_close_rec(winrec_t *r) {
     if (!r) return;
+    win_clear_transient_refs(r);
     win_geom_save(r);
     if (r->pid > 0 && g_asi->proc && g_asi->proc->app_close) {
         g_asi->proc->app_close(r->pid, 0);
@@ -110,6 +113,7 @@ void win_close_rec(winrec_t *r) {
     else if (g_asi && g_asi->mem && g_asi->mem->free)
         g_asi->mem->free(r);
     update_app_indicators();
+    tb_adaptive_sync();
 }
 
 
@@ -153,7 +157,11 @@ void win_close_cb(lv_event_t *e) {
 
 void win_min_cb(lv_event_t *e) {
     winrec_t *r = (winrec_t *)lv_event_get_user_data(e);
-    if (r && r->win) lv_obj_add_flag(r->win, LV_OBJ_FLAG_HIDDEN);
+    if (r && r->win) {
+        lv_obj_add_flag(r->win, LV_OBJ_FLAG_HIDDEN);
+        update_app_indicators();
+        tb_adaptive_sync();
+    }
 }
 
 
@@ -330,13 +338,14 @@ void workspace_apply(void) {
     winrec_t *top = winrec_top();
     if (top && top->win) lv_obj_move_foreground(top->win);
     update_app_indicators();
+    tb_adaptive_sync();
 }
 
 /* Alan degisiminde kisa bir HUD gosterir (0.6): ust ortada "2 / 3".
  * Bildirim yigina da kayit dusulur. */
 static void ws_hud_del_cb(lv_timer_t *t) {
     lv_obj_t *o = (lv_obj_t *)lv_timer_get_user_data(t);
-    if (o) lv_obj_delete(o);
+    if (o && lv_obj_is_valid(o)) lv_obj_delete(o);
     lv_timer_delete(t);
 }
 
@@ -403,6 +412,7 @@ void workspace_move_top(int delta) {
     }
     update_app_indicators();
     tb_ws_refresh();
+    tb_adaptive_sync();
 
     char b[8];
     b[0] = (char)('1' + nw);
@@ -515,11 +525,11 @@ static void snap_move_to(lv_obj_t *w, int x, int y, int ww, int hh) {
     snap_anim_prop(w, snap_anim_h, lv_obj_get_height(w), hh);
 }
 
-/* Maksimize: mevcut geometriyi ve kose/kenarlik bicimini hatirla; ekrani sifir
- * boslukla (sol/sag/ust=0, alt=dock ust kenari) doldur. */
-static void win_apply_max(winrec_t *r) {
+/* Normal geometriyi hatirla (maksimize veya sol/sag snap oncesi). */
+static void win_save_pre_geom(winrec_t *r) {
+    if (!r || !r->win) return;
     lv_obj_t *w = r->win;
-    if (!lv_obj_has_flag(w, LV_OBJ_FLAG_USER_1)) {
+    if (!lv_obj_has_flag(w, LV_OBJ_FLAG_USER_1) && r->snap_side == 0) {
         lv_obj_update_layout(w);
         r->max_saved_w = lv_obj_get_width(w);
         r->max_saved_h = lv_obj_get_height(w);
@@ -529,17 +539,31 @@ static void win_apply_max(winrec_t *r) {
         lv_obj_t *tb = lv_obj_get_child(w, 0);
         r->max_saved_tb_r = tb ? lv_obj_get_style_radius(tb, 0) : r->max_saved_r;
     }
+}
+
+/* Maksimize: mevcut geometriyi ve kose/kenarlik bicimini hatirla; ince ustbarin
+ * hemen altindan ekranin en alt kenarina kadar tam doldur (dock asagi iner). */
+static void win_apply_max(winrec_t *r) {
+    lv_obj_t *w = r->win;
+    win_save_pre_geom(r);
+    r->snap_side = 0;
     lv_obj_add_flag(w, LV_OBJ_FLAG_USER_1);
     lv_obj_set_style_align(w, LV_ALIGN_DEFAULT, 0);
     win_apply_chrome(r, 1);
     win_layout_children(r);
-    snap_move_to(w, 0, 0, g_asi->gfx->width(), snap_bottom());
+    int top_h = tb_topbar_height();
+    int sh = g_asi->gfx->height();
+    int mh = sh - top_h;
+    if (mh < dpi_px(180)) { top_h = 0; mh = sh; }
+    snap_move_to(w, 0, top_h, g_asi->gfx->width(), mh);
+    tb_adaptive_sync();
 }
 
-/* Geri al: buyutulmeden onceki geometri ve kose/kenarlik; kayit yoksa 520x340. */
+/* Geri al: buyutulmeden/snap'ten onceki geometri ve kose/kenarlik; kayit yoksa 520x340. */
 static void win_restore_max(winrec_t *r) {
     lv_obj_t *w = r->win;
     lv_obj_remove_flag(w, LV_OBJ_FLAG_USER_1);
+    r->snap_side = 0;
     win_apply_chrome(r, 0);
     win_layout_children(r);
     if (r->max_saved_w > 0 && r->max_saved_h > 0) {
@@ -550,6 +574,7 @@ static void win_restore_max(winrec_t *r) {
         snap_move_to(w, (g_asi->gfx->width() - dw) / 2,
                      (g_asi->gfx->height() - dh) / 2, dw, dh);
     }
+    tb_adaptive_sync();
 }
 
 /* Yerlesimi uygula. Sol/sag yari bitisik: sol 0..sw/2, sag sw/2..sw,
@@ -564,19 +589,28 @@ static void win_snap_layout(winrec_t *r, int mode) {
     int lw = sw / 2;
     int rw = sw - sw / 2;
     if (mode == SNAP_LEFT) {
+        win_save_pre_geom(r);
         lv_obj_remove_flag(w, LV_OBJ_FLAG_USER_1);
+        r->snap_side = SNAP_LEFT;
         win_apply_chrome(r, 0);
         win_layout_children(r);
         snap_move_to(w, 0, 0, lw, bottom);
+        tb_adaptive_sync();
     } else if (mode == SNAP_RIGHT) {
+        win_save_pre_geom(r);
         lv_obj_remove_flag(w, LV_OBJ_FLAG_USER_1);
+        r->snap_side = SNAP_RIGHT;
         win_apply_chrome(r, 0);
         win_layout_children(r);
         snap_move_to(w, sw - rw, 0, rw, bottom);
+        tb_adaptive_sync();
     } else if (mode == SNAP_MAX) {
         if (lv_obj_has_flag(w, LV_OBJ_FLAG_USER_1)) {
-            snap_move_to(w, 0, 0, sw, bottom);
-            return;  /* zaten buyuk: ust kenara geri oturt */
+            int top_h = tb_topbar_height();
+            int sh = g_asi->gfx->height();
+            snap_move_to(w, 0, top_h, sw, (sh > top_h + 180) ? (sh - top_h) : sh);
+            tb_adaptive_sync();
+            return;  /* zaten buyuk: ince ustbarin altina geri oturt */
         }
         win_apply_max(r);
     }
@@ -613,8 +647,10 @@ void win_snap_hotkey(int hk) {
         if (lv_obj_has_flag(r->win, LV_OBJ_FLAG_USER_1)) win_restore_max(r);
         else win_apply_max(r);
     } else if (hk == 23) {
-        if (lv_obj_has_flag(r->win, LV_OBJ_FLAG_USER_1)) win_restore_max(r);
-        else return;
+        if (lv_obj_has_flag(r->win, LV_OBJ_FLAG_USER_1) || r->snap_side != 0)
+            win_restore_max(r);
+        else
+            return;
     } else {
         return;
     }
@@ -639,6 +675,19 @@ static int       s_rs_dir = RESIZE_NONE;
 static int       s_rs_sx = 0, s_rs_sy = 0;
 static int       s_rs_ox = 0, s_rs_oy = 0, s_rs_ow = 0, s_rs_oh = 0;
 static int       s_rs_pl = 0;
+
+static void win_clear_transient_refs(winrec_t *r) {
+    if (s_rel_rec == r) {
+        if (s_rel_timer) { lv_timer_delete(s_rel_timer); s_rel_timer = 0; }
+        s_rel_rec = 0;
+        s_rel_win = 0;
+    }
+    if (s_rs_rec == r) {
+        s_rs_rec = 0;
+        s_rs_win = 0;
+        s_rs_dir = RESIZE_NONE;
+    }
+}
 
 int win_resize_is_active(void) {
     return s_rs_win != 0;
@@ -695,8 +744,14 @@ void win_resize_poll(void) {
     int my = g_asi->input->mouse_y();
     int left = (g_asi->input->mouse_buttons() & 1) ? 1 : 0;
 
+    static uint64_t s_rs_last_ms = 0;
+    static int32_t  s_rs_saved_shw = 0;
+
     if (s_rs_win) {
         if (!left || !winrec_alive(s_rs_rec) || s_rs_rec->win != s_rs_win) {
+            if (winrec_alive(s_rs_rec) && s_rs_rec->win == s_rs_win && s_rs_saved_shw > 0)
+                lv_obj_set_style_shadow_width(s_rs_win, s_rs_saved_shw, 0);
+            s_rs_saved_shw = 0;
             s_rs_win = 0;
             s_rs_rec = 0;
             s_rs_dir = RESIZE_NONE;
@@ -704,6 +759,12 @@ void win_resize_poll(void) {
             s_rs_pl = left;
             return;
         }
+        uint64_t now_ms = (g_asi->time && g_asi->time->ticks_ms) ? g_asi->time->ticks_ms() : 0;
+        if (now_ms && s_rs_last_ms && (now_ms - s_rs_last_ms) < 16u) {
+            s_rs_pl = left;
+            return;
+        }
+        s_rs_last_ms = now_ms;
         int sw = g_asi->gfx->width();
         int sh = g_asi->gfx->height();
         int min_w = 260;
@@ -767,6 +828,9 @@ void win_resize_poll(void) {
                 s_rs_oy = lv_obj_get_y(r->win);
                 s_rs_ow = lv_obj_get_width(r->win);
                 s_rs_oh = lv_obj_get_height(r->win);
+                s_rs_saved_shw = lv_obj_get_style_shadow_width(r->win, LV_PART_MAIN);
+                if (s_rs_saved_shw > 0) lv_obj_set_style_shadow_width(r->win, 0, 0);
+                s_rs_last_ms = 0;
                 lv_obj_set_style_align(r->win, LV_ALIGN_DEFAULT, 0);
                 lv_obj_move_foreground(r->win);
             }
@@ -779,6 +843,10 @@ void win_resize_poll(void) {
 /* baslik cubugundan surukleme (delta tabanli, guvenli) */
 void title_drag_cb(lv_event_t *e) {
     if (win_resize_is_active()) return;
+    static int s_drag_sy = 0;
+    static int s_drag_saved_shw = -1;
+    static lv_obj_t *s_drag_win = 0;
+    static uint64_t s_drag_last_ms = 0;
     lv_event_code_t code = lv_event_get_code(e);
     lv_obj_t *win = (lv_obj_t *)lv_event_get_user_data(e);
     if (!win) return;
@@ -789,16 +857,65 @@ void title_drag_cb(lv_event_t *e) {
         lv_indev_get_point(indev, &p);
         g_last_x = p.x;
         g_last_y = p.y;
+        s_drag_sy = p.y;
+        s_drag_last_ms = 0;
+        s_drag_win = win;
+        s_drag_saved_shw = lv_obj_get_style_shadow_width(win, LV_PART_MAIN);
+        if (s_drag_saved_shw > 0) lv_obj_set_style_shadow_width(win, 0, 0);
         lv_obj_set_style_align(win, LV_ALIGN_DEFAULT, 0);
         lv_obj_move_foreground(win);
     } else if (code == LV_EVENT_PRESSING) {
+        if (g_asi && g_asi->time && g_asi->time->ticks_ms) {
+            uint64_t now = g_asi->time->ticks_ms();
+            if (s_drag_last_ms && now - s_drag_last_ms < 16u) return;
+            s_drag_last_ms = now;
+        }
         lv_indev_t *indev = lv_indev_get_act();
         lv_point_t p;
         lv_indev_get_point(indev, &p);
+        if (lv_obj_has_flag(win, LV_OBJ_FLAG_USER_1)) {
+            if (p.y - s_drag_sy < dpi_px(8)) {
+                g_last_x = p.x;
+                g_last_y = p.y;
+                return;
+            }
+            winrec_t *r = winrec_own(win);
+            if (r) {
+                int sw = g_asi->gfx->width();
+                int sh = g_asi->gfx->height();
+                int rw = r->max_saved_w > 0 ? r->max_saved_w : dpi_px(520);
+                int rh = r->max_saved_h > 0 ? r->max_saved_h : dpi_px(340);
+                if (rw > sw) rw = sw;
+                if (rh > sh - dpi_px(40)) rh = sh - dpi_px(40);
+                lv_anim_delete(win, snap_anim_x);
+                lv_anim_delete(win, snap_anim_y);
+                lv_anim_delete(win, snap_anim_w);
+                lv_anim_delete(win, snap_anim_h);
+                lv_obj_remove_flag(win, LV_OBJ_FLAG_USER_1);
+                r->snap_side = 0;
+                win_apply_chrome(r, 0);
+                lv_obj_set_size(win, rw, rh);
+                win_layout_children(r);
+                int rx = p.x - rw / 2;
+                if (rx < 0) rx = 0;
+                if (rx + rw > sw) rx = sw - rw;
+                int ry = p.y - dpi_px(18);
+                if (ry < 0) ry = 0;
+                lv_obj_set_pos(win, rx, ry);
+                tb_adaptive_sync();
+            }
+            g_last_x = p.x;
+            g_last_y = p.y;
+            return;
+        }
         int dx = p.x - g_last_x;
         int dy = p.y - g_last_y;
         g_last_x = p.x;
         g_last_y = p.y;
+        if (dx != 0 || dy != 0) {
+            winrec_t *r = winrec_own(win);
+            if (r) r->snap_side = 0;
+        }
 
         int nx = lv_obj_get_x(win) + dx;
         int ny = lv_obj_get_y(win) + dy;
@@ -813,18 +930,23 @@ void title_drag_cb(lv_event_t *e) {
         if (ny > sh - dpi_px(120)) ny = sh - dpi_px(120);   /* altta gorunur kenar */
         lv_obj_set_pos(win, nx, ny);
     } else if (code == LV_EVENT_RELEASED) {
+        if (s_drag_win == win && s_drag_saved_shw > 0) {
+            lv_obj_set_style_shadow_width(win, s_drag_saved_shw, 0);
+        }
+        s_drag_win = 0;
+        s_drag_saved_shw = -1;
+        lv_indev_t *indev = lv_indev_get_act();
+        lv_point_t p = { g_last_x, g_last_y };
+        if (indev) lv_indev_get_point(indev, &p);
         int sw = g_asi->gfx->width();
-        int x = lv_obj_get_x(win);
-        int y = lv_obj_get_y(win);
-        int ww = lv_obj_get_width(win);
         int snap = dpi_px(8);        /* kenara yapisma esigi dpi olcekli */
         winrec_t *r = winrec_own(win);
         if (!r) return;
-        /* ust kenar once gelir: maksimize; sonra sol/sag yari */
-        if (y <= snap) win_snap_layout(r, SNAP_MAX);
+        /* ust kenar once gelir: maksimize; sonra sol/sag yari (imlec koordinati) */
+        if (p.y <= snap) win_snap_layout(r, SNAP_MAX);
         else if (!lv_obj_has_flag(win, LV_OBJ_FLAG_USER_1)) {
-            if (x <= snap) win_snap_layout(r, SNAP_LEFT);
-            else if (x + ww >= sw - snap) win_snap_layout(r, SNAP_RIGHT);
+            if (p.x <= snap) win_snap_layout(r, SNAP_LEFT);
+            else if (p.x >= sw - snap) win_snap_layout(r, SNAP_RIGHT);
         }
     }
 }
@@ -917,12 +1039,8 @@ lv_obj_t *create_window(const char *title, int w, int h) {
     lv_obj_t *t = label(tb, title, 0xC9CED8);
     /* spec: baslik metni 12 px #c9ced8 (tema fontu 15 px'tir) */
     {
-        extern const unsigned char font_ttf[];
-        extern const unsigned int  font_ttf_len;
-        static lv_font_t *s_title_font = 0;
-        if (!s_title_font)
-            s_title_font = lv_tiny_ttf_create_data(font_ttf, font_ttf_len, 12);
-        if (s_title_font) lv_obj_set_style_text_font(t, s_title_font, 0);
+        lv_font_t *tf = adl_font_get(12);
+        if (tf) lv_obj_set_style_text_font(t, tf, 0);
     }
     lv_obj_align(t, LV_ALIGN_LEFT_MID, dpi_px(12), 0);
 
@@ -938,6 +1056,7 @@ lv_obj_t *create_window(const char *title, int w, int h) {
     r->hotkey = 0; r->drop = 0;   /* geri donen kayıtta eski callback kalmasin */
     r->max_saved_w = r->max_saved_h = r->max_saved_x = r->max_saved_y = 0;
     r->max_saved_r = r->max_saved_tb_r = -1;
+    r->snap_side = 0;
     r->fgroup = 0;
     r->ws = g_ws;
     r->ws_hidden = 0;
@@ -1003,6 +1122,7 @@ lv_obj_t *create_window_fs(const char *title, int w, int h) {
         r->hotkey = 0; r->drop = 0;
         r->max_saved_w = r->max_saved_h = r->max_saved_x = r->max_saved_y = 0;
     r->max_saved_r = r->max_saved_tb_r = -1;
+        r->snap_side = 0;
         r->fgroup = 0;
         r->ws = g_ws;
         r->ws_hidden = 0;
@@ -1032,6 +1152,35 @@ int win_fs_active(void) {
         return 1;
     }
     return 0;
+}
+
+/* Ekranda gorunur maksimize (USER_1) pencere var mi? */
+int win_max_active(void) {
+    for (int i = 0; i < MAX_WINS; i++) {
+        winrec_t *r = g_recs[i];
+        if (!r || !r->win) continue;
+        if (lv_obj_has_flag(r->win, LV_OBJ_FLAG_HIDDEN)) continue;
+        if (lv_obj_has_flag(r->win, LV_OBJ_FLAG_USER_1)) return 1;
+    }
+    return 0;
+}
+
+const char *win_max_active_title(void) {
+    lv_obj_t *scr = lv_screen_active();
+    if (scr) {
+        uint32_t n = lv_obj_get_child_count(scr);
+        for (int i = (int)n - 1; i >= 0; i--) {
+            lv_obj_t *ch = lv_obj_get_child(scr, i);
+            if (!ch || lv_obj_has_flag(ch, LV_OBJ_FLAG_HIDDEN)) continue;
+            if (!lv_obj_has_flag(ch, LV_OBJ_FLAG_USER_1) &&
+                !lv_obj_has_flag(ch, LV_OBJ_FLAG_USER_3)) continue;
+            for (int j = 0; j < MAX_WINS; j++) {
+                if (g_recs[j] && g_recs[j]->win == ch)
+                    return g_recs[j]->title[0] ? g_recs[j]->title : "Arctian OS";
+            }
+        }
+    }
+    return "Arctian OS";
 }
 
 
@@ -1091,5 +1240,74 @@ winrec_t *win_at(int x, int y) {
                 return g_recs[j];
     }
     return 0;
+}
+
+void win_relayout_for_resolution(int aw, int ah) {
+    if (aw < 1 || ah < 1) return;
+    int bottom = snap_bottom();
+    int min_w = 260, min_h = 180;
+    if (min_w > aw) min_w = aw;
+    if (min_h > ah) min_h = ah;
+    int max_h = bottom - dpi_px(8);
+    if (max_h < min_h) max_h = ah;
+
+    for (int i = 0; i < MAX_WINS; i++) {
+        winrec_t *r = g_recs[i];
+        if (!r || !r->win) continue;
+        lv_obj_t *w = r->win;
+        lv_anim_delete(w, snap_anim_x);
+        lv_anim_delete(w, snap_anim_y);
+        lv_anim_delete(w, snap_anim_w);
+        lv_anim_delete(w, snap_anim_h);
+
+        if (lv_obj_has_flag(w, LV_OBJ_FLAG_USER_3)) {
+            lv_obj_set_pos(w, 0, 0);
+            lv_obj_set_size(w, aw, ah);
+        } else if (lv_obj_has_flag(w, LV_OBJ_FLAG_USER_1)) {
+            if (r->max_saved_w > aw) r->max_saved_w = aw;
+            if (r->max_saved_h > max_h) r->max_saved_h = max_h;
+            if (r->max_saved_x + r->max_saved_w > aw)
+                r->max_saved_x = (aw > r->max_saved_w) ? (aw - r->max_saved_w) : 0;
+            if (r->max_saved_y + r->max_saved_h > bottom)
+                r->max_saved_y = (bottom > r->max_saved_h) ? (bottom - r->max_saved_h) : 0;
+            if (r->max_saved_x < 0) r->max_saved_x = 0;
+            if (r->max_saved_y < 0) r->max_saved_y = 0;
+            int top_h = tb_topbar_height();
+            int mh = (ah > top_h + min_h) ? (ah - top_h) : ah;
+            lv_obj_set_pos(w, 0, (ah > top_h + min_h) ? top_h : 0);
+            lv_obj_set_size(w, aw, mh);
+        } else if (r->snap_side == SNAP_LEFT) {
+            lv_obj_set_pos(w, 0, 0);
+            lv_obj_set_size(w, aw / 2, bottom);
+        } else if (r->snap_side == SNAP_RIGHT) {
+            int rw = aw - aw / 2;
+            lv_obj_set_pos(w, aw - rw, 0);
+            lv_obj_set_size(w, rw, bottom);
+        } else {
+            int wx = lv_obj_get_x(w);
+            int wy = lv_obj_get_y(w);
+            int ww = lv_obj_get_width(w);
+            int wh = lv_obj_get_height(w);
+            if (ww > aw) ww = aw;
+            if (ww < min_w) ww = min_w;
+            if (wh > max_h) wh = max_h;
+            if (wh < min_h) wh = min_h;
+            if (wx + ww > aw) wx = aw - ww;
+            if (wx < 0) wx = 0;
+            if (wy + wh > bottom) wy = bottom - wh;
+            if (wy < 0) wy = 0;
+            lv_obj_set_pos(w, wx, wy);
+            lv_obj_set_size(w, ww, wh);
+        }
+        win_layout_children(r);
+        lv_obj_update_layout(w);
+        if (r->relayout) {
+            lv_obj_t *body = win_body_of(w);
+            r->relayout(body ? body : w);
+        }
+    }
+    if (s_rel_timer) { lv_timer_delete(s_rel_timer); s_rel_timer = 0; }
+    s_rel_rec = 0;
+    s_rel_win = 0;
 }
 

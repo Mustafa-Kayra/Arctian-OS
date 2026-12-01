@@ -44,6 +44,7 @@ void clock_tick(void) {
     }
     tb[n] = 0;
     lv_label_set_text(g_clock_label, tb);
+    tb_topbar_set_clock(tb);
 
     if (g_date_label) {
         char db[14];
@@ -95,7 +96,7 @@ void cal_nav_cb(lv_event_t *e) {
 
 
 void cal_out_cb(lv_event_t *e) {
-    (void)e;
+    if (lv_event_get_target(e) != g_cal_overlay) return;
     if (g_cal_overlay) { lv_obj_delete(g_cal_overlay); g_cal_overlay = 0; }
 }
 
@@ -120,6 +121,8 @@ void cal_render(void) {
 
     lv_obj_t *panel = lv_obj_create(g_cal_overlay);
     base_obj(panel, ADL_SURFACE, 14, ADL_BORDER);
+    lv_obj_add_flag(panel, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(panel, LV_OBJ_FLAG_EVENT_BUBBLE);
     lv_obj_set_style_bg_opa(panel, 245, 0);
     lv_obj_set_style_shadow_width(panel, 30, 0);
     lv_obj_set_style_shadow_color(panel, lv_color_hex(0x000000), 0);
@@ -134,6 +137,7 @@ void cal_render(void) {
     lv_obj_set_size(prev, 28, 24);
     lv_obj_set_pos(prev, 8, 8);
     lv_obj_add_flag(prev, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(prev, LV_OBJ_FLAG_EVENT_BUBBLE);
     lv_obj_add_event_cb(prev, cal_nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)(-1));
     lv_obj_t *pl = label(prev, "<", ADL_TEXT);
     lv_obj_center(pl);
@@ -144,6 +148,7 @@ void cal_render(void) {
     lv_obj_set_size(next, 28, 24);
     lv_obj_set_pos(next, 256 - 36, 8);
     lv_obj_add_flag(next, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(next, LV_OBJ_FLAG_EVENT_BUBBLE);
     lv_obj_add_event_cb(next, cal_nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)(1));
     lv_obj_t *nl = label(next, ">", ADL_TEXT);
     lv_obj_center(nl);

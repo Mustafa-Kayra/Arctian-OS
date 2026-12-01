@@ -17,8 +17,29 @@ typedef uint64_t u64p __attribute__((aligned(1), may_alias));
 void *memcpy(void *dst, const void *src, size_t n) {
     unsigned char *d = (unsigned char *)dst;
     const unsigned char *s = (const unsigned char *)src;
-    while (n && ((size_t)d & 7u)) { *d++ = *s++; n--; }
-    while (n >= 8) { *(u64p *)d = *(const u64p *)s; d += 8; s += 8; n -= 8; }
+    if (n >= 64u) {
+        size_t cnt = n >> 6;
+        __asm__ volatile(
+            "1:\n\t"
+            "movdqu (%1), %%xmm0\n\t"
+            "movdqu 16(%1), %%xmm1\n\t"
+            "movdqu 32(%1), %%xmm2\n\t"
+            "movdqu 48(%1), %%xmm3\n\t"
+            "movdqu %%xmm0, (%0)\n\t"
+            "movdqu %%xmm1, 16(%0)\n\t"
+            "movdqu %%xmm2, 32(%0)\n\t"
+            "movdqu %%xmm3, 48(%0)\n\t"
+            "addq $64, %0\n\t"
+            "addq $64, %1\n\t"
+            "decq %2\n\t"
+            "jnz 1b"
+            : "+r"(d), "+r"(s), "+r"(cnt)
+            :
+            : "memory", "cc", "xmm0", "xmm1", "xmm2", "xmm3"
+        );
+        n &= 63u;
+    }
+    while (n >= 8u) { *(u64p *)d = *(const u64p *)s; d += 8; s += 8; n -= 8; }
     while (n--) *d++ = *s++;
     return dst;
 }
@@ -26,10 +47,29 @@ void *memcpy(void *dst, const void *src, size_t n) {
 void *memset(void *dst, int c, size_t n) {
     unsigned char *d = (unsigned char *)dst;
     unsigned char b = (unsigned char)c;
-    while (n && ((size_t)d & 7u)) { *d++ = b; n--; }
-    if (n >= 8) {
+    if (n >= 64u) {
         uint64_t pat = (uint64_t)b * 0x0101010101010101ull;
-        while (n >= 8) { *(u64p *)d = pat; d += 8; n -= 8; }
+        size_t cnt = n >> 6;
+        __asm__ volatile(
+            "movq %2, %%xmm0\n\t"
+            "punpcklqdq %%xmm0, %%xmm0\n\t"
+            "1:\n\t"
+            "movdqu %%xmm0, (%0)\n\t"
+            "movdqu %%xmm0, 16(%0)\n\t"
+            "movdqu %%xmm0, 32(%0)\n\t"
+            "movdqu %%xmm0, 48(%0)\n\t"
+            "addq $64, %0\n\t"
+            "decq %1\n\t"
+            "jnz 1b"
+            : "+r"(d), "+r"(cnt)
+            : "r"(pat)
+            : "memory", "cc", "xmm0"
+        );
+        n &= 63u;
+    }
+    if (n >= 8u) {
+        uint64_t pat = (uint64_t)b * 0x0101010101010101ull;
+        while (n >= 8u) { *(u64p *)d = pat; d += 8; n -= 8; }
     }
     while (n--) *d++ = b;
     return dst;
@@ -97,9 +137,9 @@ double ceil(double x) {
 }
 
 double sqrt(double x) {
-    if (x <= 0) return 0;
-    double r = x > 1.0 ? x : 1.0;
-    for (int i = 0; i < 48; i++) r = 0.5 * (r + x / r);
+    if (x <= 0.0) return 0.0;
+    double r;
+    __asm__ volatile("sqrtsd %1, %0" : "=x"(r) : "x"(x));
     return r;
 }
 

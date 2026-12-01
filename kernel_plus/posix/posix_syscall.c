@@ -1,6 +1,8 @@
 /* x86-64 SYSCALL/SYSRET kurulumu ve Linux ABI uyumlu POSIX syscall dagiticisi. */
 #include "posix.h"
 #include "isr.h"
+#include "afs.h"
+#include "caps.h"
 #include "clock.h"
 #include "percpu.h"
 #include "percpu_gdt.h"
@@ -40,7 +42,7 @@ void posix_syscall_enable_cpu(void) {
             pc->syscall_kstack = ktop ? ktop
                 : (uint64_t)(uintptr_t)(s_syscall_fallback_stack + sizeof(s_syscall_fallback_stack));
         }
-        wrmsr64(MSR_GS_BASE, 0);
+        wrmsr64(MSR_GS_BASE, (uint64_t)(uintptr_t)pc);
         wrmsr64(MSR_KERNEL_GS_BASE, (uint64_t)(uintptr_t)pc);
     }
 
@@ -183,6 +185,165 @@ static void posix_fill_rlimit(int resource, uint64_t lim[2]) {
     }
 }
 
+/* ---- Linux x86-64 statx (NR_statx = 332) ---- */
+typedef struct {
+    uint32_t tv_sec_lo;
+    uint32_t tv_sec_hi;
+    uint32_t tv_nsec;
+    int32_t  __reserved;
+} posix_statx_ts_t;
+
+typedef struct {
+    uint32_t stx_mask;
+    uint32_t stx_blksize;
+    uint64_t stx_attributes;
+    uint32_t stx_nlink;
+    uint32_t stx_uid;
+    uint32_t stx_gid;
+    uint16_t stx_mode;
+    uint16_t __spare0[1];
+    uint64_t stx_ino;
+    uint64_t stx_size;
+    uint64_t stx_blocks;
+    uint64_t stx_attributes_mask;
+    posix_statx_ts_t stx_atime;
+    posix_statx_ts_t stx_btime;
+    posix_statx_ts_t stx_ctime;
+    posix_statx_ts_t stx_mtime;
+    uint32_t stx_rdev_major;
+    uint32_t stx_rdev_minor;
+    uint32_t stx_dev_major;
+    uint32_t stx_dev_minor;
+    uint64_t stx_mnt_id;
+    uint32_t stx_dio_mem_align;
+    uint32_t stx_dio_offset_align;
+    uint64_t __spare3[12];
+} __attribute__((packed)) posix_statx_t;
+
+_Static_assert(sizeof(posix_statx_t) == 256, "posix_statx_t 256 bayt olmali");
+
+static void statx_resolve_path(posix_proc_t *p, int dirfd, const char *in, char *out, size_t cap) {
+    if (!in || !in[0]) { strncpy(out, "/", cap); out[cap - 1] = 0; return; }
+    if (in[0] == '/' || (in[0] && in[1] == ':')) {
+        strncpy(out, in, cap - 1);
+        out[cap - 1] = 0;
+        return;
+    }
+    const char *base = p ? p->cwd : "/";
+    if (dirfd != AT_FDCWD && dirfd >= 0 && p) {
+        posix_file_t *df = posix_fd_get(p, dirfd);
+        if (df && df->path[0]) base = df->path;
+    }
+    size_t cl = strlen(base);
+    size_t pos = 0;
+    for (size_t i = 0; i < cl && pos + 1 < cap; i++) out[pos++] = base[i];
+    if (pos > 0 && out[pos - 1] != '/' && pos + 1 < cap) out[pos++] = '/';
+    for (size_t i = 0; in[i] && pos + 1 < cap; i++) out[pos++] = in[i];
+    out[pos] = 0;
+}
+
+static void *statx_afs_lookup(const char *path) {
+    void *h = afs_find_handle(path);
+    if (h) return h;
+    const char *p = (path[0] == '/') ? path + 1 : path;
+    h = afs_find_handle(p);
+    if (h) return h;
+    char cpath[208];
+    cpath[0] = 'C'; cpath[1] = ':'; cpath[2] = '/';
+    size_t n = strlen(p);
+    if (n + 4 > sizeof(cpath)) return 0;
+    memcpy(cpath + 3, p, n + 1);
+    h = afs_find_handle(cpath);
+    if (h) return h;
+    if (n > 0 && cpath[3 + n - 1] != '/' && n + 5 <= sizeof(cpath)) {
+        cpath[3 + n] = '/';
+        cpath[3 + n + 1] = 0;
+        h = afs_find_handle(cpath);
+    }
+    return h;
+}
+
+static int64_t posix_sys_statx(posix_proc_t *p, int dirfd, uint64_t path_va,
+                               int flags, uint32_t mask, uint64_t statx_va) {
+    (void)mask;
+    if (!statx_va) return -EFAULT;
+
+    posix_statx_t stx;
+    memset(&stx, 0, sizeof(stx));
+    stx.stx_mask = 0x07FFu; /* STATX_BASIC_STATS */
+    stx.stx_blksize = 4096u;
+    stx.stx_nlink = 1u;
+    stx.stx_dev_major = 1u;
+
+    if ((flags & AT_EMPTY_PATH) && dirfd >= 0) {
+        char raw_chk[4];
+        if (!path_va || (posix_ucstr_in(raw_chk, sizeof(raw_chk), path_va) == 0 && raw_chk[0] == 0)) {
+            posix_file_t *f = posix_fd_get(p, dirfd);
+            if (!f) return -EBADF;
+            stx.stx_ino = (uint64_t)(uintptr_t)f;
+            if (f->kind == PFD_CONSOLE || f->kind == PFD_DEVNULL || f->kind == PFD_URANDOM) {
+                stx.stx_mode = (uint16_t)(S_IFCHR | 0666u);
+            } else if (f->kind == PFD_PIPE_R || f->kind == PFD_PIPE_W) {
+                stx.stx_mode = (uint16_t)(S_IFIFO | 0600u);
+            } else if (f->kind == PFD_SOCK_INET || f->kind == PFD_SOCK_UNIX) {
+                stx.stx_mode = (uint16_t)(S_IFSOCK | 0777u);
+            } else if (f->kind == PFD_VFILE) {
+                stx.stx_mode = (uint16_t)(S_IFREG | 0444u);
+                stx.stx_size = f->vlen;
+            } else if (f->kind == PFD_SHM || f->kind == PFD_GFX) {
+                stx.stx_mode = (uint16_t)(S_IFREG | 0666u);
+                int sid = (f->kind == PFD_GFX) ? posix_gfx_shm_id(f->obj_id) : f->obj_id;
+                stx.stx_size = posix_shm_size(sid);
+            } else if (f->kind == PFD_AFS && f->afs_handle) {
+                asi_stat_t ast;
+                memset(&ast, 0, sizeof(ast));
+                if (afs_stat_handle(f->afs_handle, &ast) == 0) {
+                    stx.stx_uid = ast.uid;
+                    stx.stx_gid = ast.gid;
+                    stx.stx_mode = (uint16_t)(ast.is_dir ? (S_IFDIR | 0755u) : (S_IFREG | 0644u));
+                    stx.stx_size = ast.size;
+                } else {
+                    stx.stx_mode = (uint16_t)(f->is_dir ? (S_IFDIR | 0755u) : (S_IFREG | 0644u));
+                }
+            } else {
+                stx.stx_mode = (uint16_t)(S_IFREG | 0644u);
+            }
+            stx.stx_blocks = (stx.stx_size + 511ull) / 512ull;
+            return posix_ucopy_out(statx_va, &stx, sizeof(stx));
+        }
+    }
+
+    char raw[192], path[192];
+    if (posix_ucstr_in(raw, sizeof(raw), path_va) < 0) return -EFAULT;
+    statx_resolve_path(p, dirfd, raw, path, sizeof(path));
+
+    if (strcmp(path, "/") == 0 || strcmp(path, "/etc") == 0 || strcmp(path, "/dev") == 0) {
+        stx.stx_mode = (uint16_t)(S_IFDIR | 0755u);
+    } else if (strcmp(path, "/etc/resolv.conf") == 0) {
+        stx.stx_mode = (uint16_t)(S_IFREG | 0444u);
+        stx.stx_size = 24u;
+    } else if (strcmp(path, "/etc/hosts") == 0) {
+        stx.stx_mode = (uint16_t)(S_IFREG | 0444u);
+        stx.stx_size = 20u;
+    } else if (strcmp(path, "/dev/null") == 0 || strcmp(path, "/dev/urandom") == 0 ||
+               strcmp(path, "/dev/dsp") == 0 || strcmp(path, "/dev/audio") == 0) {
+        stx.stx_mode = (uint16_t)(S_IFCHR | 0666u);
+    } else {
+        void *h = statx_afs_lookup(path);
+        if (!h) return -ENOENT;
+        asi_stat_t ast;
+        memset(&ast, 0, sizeof(ast));
+        int is_dir = (afs_stat_handle(h, &ast) == 0 && ast.is_dir);
+        stx.stx_uid = ast.uid;
+        stx.stx_gid = ast.gid;
+        stx.stx_mode = (uint16_t)(is_dir ? (S_IFDIR | 0755u) : (S_IFREG | 0644u));
+        stx.stx_size = ast.size;
+        stx.stx_ino = (uint64_t)(uintptr_t)h;
+    }
+    stx.stx_blocks = (stx.stx_size + 511ull) / 512ull;
+    return posix_ucopy_out(statx_va, &stx, sizeof(stx));
+}
+
 /* ---- Ana Linux x86-64 Syscall Dagitici ---- */
 void posix_syscall_dispatch(posix_regs_t *regs) {
     /* Kesmeleri ac: bloklayan syscall'lar (futex/poll/wait4/sleep/net)
@@ -213,24 +374,8 @@ void posix_syscall_dispatch(posix_regs_t *regs) {
     case NR_lseek:      ret = posix_sys_lseek(p, (int)a1, (int64_t)a2, (int)a3); break;
     case NR_readv:      ret = posix_sys_readv(p, (int)a1, a2, (int)a3); break;
     case NR_writev:     ret = posix_sys_writev(p, (int)a1, a2, (int)a3); break;
-    case NR_pread64: {
-        posix_file_t *f = posix_fd_get(p, (int)a1);
-        if (!f) { ret = -EBADF; break; }
-        uint64_t saved = f->offset;
-        f->offset = a4;
-        ret = posix_sys_read(p, (int)a1, a2, a3);
-        f->offset = saved;
-        break;
-    }
-    case NR_pwrite64: {
-        posix_file_t *f = posix_fd_get(p, (int)a1);
-        if (!f) { ret = -EBADF; break; }
-        uint64_t saved = f->offset;
-        f->offset = a4;
-        ret = posix_sys_write(p, (int)a1, a2, a3);
-        f->offset = saved;
-        break;
-    }
+    case NR_pread64:    ret = posix_sys_pread64(p, (int)a1, a2, a3, (int64_t)a4); break;
+    case NR_pwrite64:   ret = posix_sys_pwrite64(p, (int)a1, a2, a3, (int64_t)a4); break;
     case NR_poll:       ret = posix_sys_poll(p, a1, a2, (int)a3); break;
     case NR_ppoll: {
         int tmo = -1;
@@ -333,15 +478,15 @@ void posix_syscall_dispatch(posix_regs_t *regs) {
     case NR_getpid:     ret = p ? p->pid : 1; break;
     case NR_getppid:    ret = p ? p->ppid : 0; break;
     case NR_gettid:     ret = t ? t->tid : 1; break;
-    case NR_getuid:
-    case NR_geteuid:
-    case NR_getgid:
-    case NR_getegid:
+    case NR_getuid:     ret = p ? (int64_t)p->uid  : (int64_t)caps_uid(); break;
+    case NR_geteuid:    ret = p ? (int64_t)p->euid : (int64_t)caps_uid(); break;
+    case NR_getgid:     ret = p ? (int64_t)p->gid  : (int64_t)caps_gid(); break;
+    case NR_getegid:    ret = p ? (int64_t)p->egid : (int64_t)caps_gid(); break;
     case NR_setpgid:
     case NR_getpgrp:
     case NR_setsid:     ret = 0; break;
-    case NR_fork:
-    case NR_vfork:      ret = posix_sys_fork(regs); break;
+    case NR_fork:       ret = posix_sys_fork(regs); break;
+    case NR_vfork:      ret = posix_sys_fork_ex(regs, 0, CLONE_VFORK | CLONE_VM, 0, 0); break;
     case NR_clone:      ret = posix_sys_clone(regs, a1, a2, a3, a4, a5); break;
     case NR_execve:
         ret = posix_sys_execve(regs, a1, a2, a3);
@@ -447,6 +592,7 @@ void posix_syscall_dispatch(posix_regs_t *regs) {
         ret = 0;
         break;
     }
+    case NR_statx:      ret = posix_sys_statx(p, (int)a1, a2, (int)a3, (uint32_t)a4, a5); break;
     case NR_sched_getaffinity: {
         uint32_t ncpu = percpu_online_count();
         if (ncpu == 0) ncpu = 1;

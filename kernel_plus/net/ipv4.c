@@ -267,6 +267,7 @@ static bool ip_parse(const uint8_t *packet, uint16_t length, ip_pkt_t *o) {
     if (total_len < 20 || 14 + total_len > length) return false;
     uint16_t hdr_len = (iph[0] & 0x0F) * 4;
     if (hdr_len < 20) return false;
+    if (hdr_len > total_len) return false;
 
     /* Baslik saglama toplami: gonderenin dogrulugunun tek kaniti.
      * Gecerli baslikta hesap her zaman 0 cikar. */

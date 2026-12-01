@@ -56,7 +56,7 @@
 
 #if LV_USE_STDLIB_MALLOC == LV_STDLIB_BUILTIN
 /** Size of the pool `lv_malloc()` allocates from. Needs to be at least 2kB (2048). */
-#define LV_MEM_SIZE (4 * 1024 * 1024)
+#define LV_MEM_SIZE (8 * 1024 * 1024)
 
 /** Place the pool at a fixed address instead of allocating it as a normal array.
  *  0: unused.
@@ -139,7 +139,7 @@
  *  - LV_COLOR_FORMAT_ARGB8888
  *  - LV_COLOR_FORMAT_ARGB8888_PREMULTIPLIED
  */
-#define LV_COLOR_FORMAT_DEFAULT LV_COLOR_FORMAT_RGB565
+#define LV_COLOR_FORMAT_DEFAULT LV_COLOR_FORMAT_XRGB8888
 
 /** 0: no adjustment, get the integer part of the result (round down)
  *  64: round up from x.75
@@ -150,7 +150,7 @@
 #define LV_COLOR_MIX_ROUND_OFS 0
 
 /** Default display refresh, input device read and animation step period. */
-#define LV_DEF_REFR_PERIOD 33
+#define LV_DEF_REFR_PERIOD 16
 
 /** Used to initialize default sizes such as widget sizes and style paddings. */
 #define LV_DPI_DEF 130
@@ -159,7 +159,7 @@
 #define LV_DRAW_BUF_STRIDE_ALIGN 1
 
 /** Align the start address of draw_buf addresses to this many bytes. */
-#define LV_DRAW_BUF_ALIGN 4
+#define LV_DRAW_BUF_ALIGN 16
 
 /** 3x3 matrix API (lv_matrix_t) for transformations. Requires floating point support.
  *
@@ -177,7 +177,7 @@
  *  buffered into a "simple" layer in chunks of this size.
  *  "Transformed layers" (if `transform_angle/zoom` are set) use larger buffers and can't be chunked.
  */
-#define LV_DRAW_LAYER_SIMPLE_BUF_SIZE 24576
+#define LV_DRAW_LAYER_SIMPLE_BUF_SIZE (128 * 1024)
 
 /** Limit for simple and transformed layers together; 0 means no limit.
  *  Must be at least `LV_DRAW_LAYER_SIMPLE_BUF_SIZE`, and with transformed layers large enough
@@ -293,7 +293,8 @@
 /** Maximum shadow size to buffer, where shadow size is `shadow_width + radius`.
  *  Costs this value squared in RAM; 0 disables caching.
  */
-#define LV_DRAW_SW_SHADOW_CACHE_SIZE 0
+/* Maximum shadow corner dimension to cache (256 * 256 = 64 KB buffer). */
+#define LV_DRAW_SW_SHADOW_CACHE_SIZE 256
 
 /** The circumference of a 1/4 circle is cached for anti-aliasing, costing
  *  radius * 4 bytes per circle. Set to 0 to disable caching.
@@ -889,7 +890,7 @@
 /** Avoids repeatedly opening and decoding the same images, at the cost of RAM.
  *  Of little benefit with only the built-in image formats.
  */
-#define LV_CACHE_DEF_SIZE 0
+#define LV_CACHE_DEF_SIZE (256 * 1024)
 
 /** Avoids repeatedly reading image headers, at the cost of RAM.
  *  Of little benefit with only the built-in image formats.

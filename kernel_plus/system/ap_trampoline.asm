@@ -55,9 +55,22 @@ ap32:
     or eax, (1 << 5) | (1 << 9) | (1 << 10)   ; PAE | OSFXSR | OSXMMEXCPT
     mov cr4, eax
 
+    ; CPUID 0x80000001 EDX[20] destekliyorsa EFER.NXE (bit 11) ac
+    xor edi, edi
+    mov eax, 0x80000000
+    cpuid
+    cmp eax, 0x80000001
+    jb .no_nx
+    mov eax, 0x80000001
+    cpuid
+    test edx, 1 << 20
+    jz .no_nx
+    mov edi, 1 << 11                    ; EFER.NXE
+.no_nx:
     mov ecx, 0xC0000080                 ; EFER
     rdmsr
     or eax, 1 << 8                      ; EFER.LME
+    or eax, edi                         ; + EFER.NXE (varsa)
     wrmsr
 
     mov eax, [PARAM_CR3]                ; cekirdek sayfa tablolari (alt 32 bit)
@@ -66,7 +79,7 @@ ap32:
     lgdt [gdt64_ptr]                    ; kod tanimini L=1/D=0 yap
 
     mov eax, cr0
-    or eax, 1 << 31                     ; CR0.PG
+    or eax, (1 << 31) | (1 << 16)       ; CR0.PG | CR0.WP
     mov cr0, eax
 
     jmp 0x08:ap64                       ; 64-bit uzun mod
@@ -77,6 +90,11 @@ ap64:
     mov ds, ax
     mov es, ax
     mov ss, ax
+
+    ; 64-bit tam CR3 yuklemesi (>4GB veya ust bitler icin guvenli)
+    mov rax, PARAM_CR3
+    mov rax, [rax]
+    mov cr3, rax
 
     mov rax, PARAM_STACK
     mov rsp, [rax]                      ; AP'ye ayrilmis yigin

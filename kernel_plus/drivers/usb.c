@@ -93,6 +93,10 @@ static bool usb_hid_is_extended(uint8_t key) {
     return false;
 }
 
+void __attribute__((weak)) usb_net_probe_device(int dev_idx) {
+    (void)dev_idx;
+}
+
 void keyboard_usb_push_scancode(uint8_t scancode);
 void mouse_usb_move(int dx, int dy, uint8_t buttons, int scroll);
 
@@ -267,6 +271,13 @@ void usb_init(void) {
     }
     /* Always call usb_hid_init() so scancode selftest + hotplug/polling task start */
     usb_hid_init();
+
+    for (int i = 0; i < usb_device_count; i++) {
+        if (usb_devices[i].state == USB_DEVSTATE_CONFIGURED &&
+            usb_devices[i].xhci_slot_id <= 0) {
+            usb_net_probe_device(i);
+        }
+    }
 }
 
 void usb_poll_all(void) {

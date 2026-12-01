@@ -81,9 +81,8 @@ void icon_build(int i) {
     lv_obj_align(ic, LV_ALIGN_TOP_MID, 0, ic_s(14));
 
     lv_obj_t *lab = label(c, d->name, ADL_TEXT);
-    if (!s_f_dlabel) s_f_dlabel = lv_tiny_ttf_create_data(font_ttf, font_ttf_len, ic_s(22));
-    if (s_f_dlabel) lv_tiny_ttf_set_size(s_f_dlabel, ic_s(22));
-    lv_obj_set_style_text_font(lab, s_f_dlabel ? s_f_dlabel : adl_font(), 0);
+    lv_font_t *df = adl_font_get(ic_s(22));
+    lv_obj_set_style_text_font(lab, df ? df : adl_font(), 0);
     lv_obj_set_width(lab, ICON_W - ic_s(4));
     lv_obj_set_style_text_align(lab, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(lab, LV_LABEL_LONG_DOT);
@@ -663,24 +662,6 @@ void poll_icons(void) {
                 ic_rub_on = 1;
             if (ic_rub_on) rubber_show(ic_rx, ic_ry, mx, my);
         }
-        if (!left && ic_pl) {
-            if (ic_drag >= 0 && g_dicons[ic_drag].cell) {
-                dicon_t *d = &g_dicons[ic_drag];
-                /* surukle-birak: dosya pencereye birakildiysa kopyala
-                 * (pencere kabul ederse dosya oraya kopyalanir; masaustu
-                 * ikonu yerinde kalir) */
-                if (d->is_file && !arctian_shell_over_desktop(mx, my)) {
-                    winrec_t *r = win_at(mx, my);
-                    if (r && r->drop) r->drop(d->name);
-                }
-                int gx = (lv_obj_get_x(d->cell) - GRID_X + ICON_W / 2) / ICON_W; if (gx < 0) gx = 0;
-                int gy = (lv_obj_get_y(d->cell) - GRID_Y + ICON_H / 2) / ICON_H; if (gy < 0) gy = 0;
-                d->gx = gx; d->gy = gy;
-                icon_apply_pos(ic_drag);
-            }
-            if (ic_rub) { rubber_hide(); ic_rub = 0; ic_rub_on = 0; }
-            ic_drag = -1;
-        }
         if (right && !ic_pr) {
             int idx;
             if (icon_hit(mx, my, &idx)) {
@@ -697,6 +678,24 @@ void poll_icons(void) {
     } else {
         if (left && !ic_pl) ic_last_i = -1;
         if (g_context_menu && left && !ic_pl && !rect_at(g_context_menu, mx, my)) menu_close();
+    }
+    if (!left && ic_pl) {
+        if (ic_drag >= 0 && g_dicons[ic_drag].cell) {
+            dicon_t *d = &g_dicons[ic_drag];
+            /* surukle-birak: dosya pencereye birakildiysa kopyala
+             * (pencere kabul ederse dosya oraya kopyalanir; masaustu
+             * ikonu yerinde kalir) */
+            if (d->is_file && !arctian_shell_over_desktop(mx, my)) {
+                winrec_t *r = win_at(mx, my);
+                if (r && r->drop) r->drop(d->name);
+            }
+            int gx = (lv_obj_get_x(d->cell) - GRID_X + ICON_W / 2) / ICON_W; if (gx < 0) gx = 0;
+            int gy = (lv_obj_get_y(d->cell) - GRID_Y + ICON_H / 2) / ICON_H; if (gy < 0) gy = 0;
+            d->gx = gx; d->gy = gy;
+            icon_apply_pos(ic_drag);
+        }
+        if (ic_rub) { rubber_hide(); ic_rub = 0; ic_rub_on = 0; }
+        ic_drag = -1;
     }
     ic_pl = left;
     ic_pr = right;

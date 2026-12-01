@@ -77,10 +77,14 @@ setup_vesa:
     push ds
     push es
 
-    ; Boot-info alanini sifirla.
-    xor ax, ax
+    ; Boot-info alanini (0x7000..0x7050, 80 bayt) tamamen sifirla.
+    xor eax, eax
     mov ds, ax
-    mov dword [0x7000], 0
+    mov es, ax
+    mov di, 0x7000
+    mov cx, 20
+    cld
+    rep stosd
 
     ; ---- 1) QEMU/Bochs hizli yol: mod 0x144 ----
     mov es, ax

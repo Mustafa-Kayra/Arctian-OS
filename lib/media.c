@@ -10,11 +10,55 @@
 #include "amod.h"
 #include "kernel.h"
 #include "slot.h"
+#include "../boot/uefi/uefi_info.h"
 
-#define BOOT_MEDIA_ADDR 0x7100
+#define BOOT_MEDIA_ADDR      0x7100
+#define UEFI_RAM_LBA_BASE    0xF0000000u
+#define UEFI_RAM_LBA_STRIDE  0x01000000u
 
 static int is_cd = 0;
 static int s_slot_b = 0;
+static int s_atapi_ok = 0;
+
+static int is_uefi_livecd(void) {
+    const volatile arctian_uefiinfo_t *ui =
+        (const volatile arctian_uefiinfo_t *)(uintptr_t)BOOT_MEDIA_ADDR;
+    return (ui->magic == ARCTIAN_UEFIINFO_MAGIC &&
+            ui->struct_size >= 0x60u &&
+            (ui->flags & ARCTIAN_UEFI_FLAG_LIVECD) != 0);
+}
+
+static int uefi_live_slot_for(const char *name, uint32_t *out_idx) {
+    if (strcmp(name, "install") == 0) {
+        *out_idx = ARCTIAN_UEFI_MOD_INSTALL;
+        return 1;
+    }
+    if (strcmp(name, "kernel_plus") == 0) {
+        *out_idx = ARCTIAN_UEFI_MOD_KPLUS;
+        return 1;
+    }
+    if (strcmp(name, "desktop") == 0) {
+        *out_idx = ARCTIAN_UEFI_MOD_DESKTOP;
+        return 1;
+    }
+    return 0;
+}
+
+static int uefi_has_live_mod(uint32_t idx) {
+    if (!is_uefi_livecd() || idx >= ARCTIAN_UEFI_LIVE_MOD_MAX) return 0;
+    const volatile arctian_uefiinfo_t *ui =
+        (const volatile arctian_uefiinfo_t *)(uintptr_t)BOOT_MEDIA_ADDR;
+    if (ui->struct_size < sizeof(arctian_uefiinfo_t)) return 0;
+    return ui->live_mods[idx].phys_addr != 0 &&
+           ui->live_mods[idx].size >= sizeof(amod_header_t);
+}
+
+static int uefi_has_any_live_mod(void) {
+    for (uint32_t i = 0; i < ARCTIAN_UEFI_LIVE_MOD_MAX; i++) {
+        if (uefi_has_live_mod(i)) return 1;
+    }
+    return 0;
+}
 
 /* ---- A/B yuva durumu (boot tarafi) ----
  * slot.c masaustu ASI'siyle calisir; boot yolu ASI'siz oldugu icin ayni
@@ -81,11 +125,11 @@ int media_init(void) {
 #ifdef ARCTIAN_BLK_SELFTEST
     { char m[40]; int n=0; const char *p="[mk] boot_media="; while(*p) m[n++]=*p++; m[n++]=(char)('0'+(src%10)); m[n++]='\n'; m[n]=0; extern void serial_puts(const char*); serial_puts(m); }
 #endif
-    is_cd = (src == 2);
+    is_cd = (src == 2) || is_uefi_livecd();
     if (is_cd) {
         s_slot_b = 0;
-        if (atapi_init() != 0) return -1;
-        if (iso9660_init() != 0) return -1;
+        s_atapi_ok = (atapi_init() == 0 && iso9660_init() == 0) ? 1 : 0;
+        if (!s_atapi_ok && !uefi_has_any_live_mod()) return -1;
         return 0;
     }
     if (storage_init() != 0) return -1;
@@ -100,6 +144,29 @@ int media_is_cd(void) { return is_cd; }
 
 int media_read(uint32_t lba, uint32_t count, void *buf) {
     if (!is_cd) return storage_read(lba, count, buf);
+
+    if (lba >= UEFI_RAM_LBA_BASE && is_uefi_livecd()) {
+        uint32_t rel = lba - UEFI_RAM_LBA_BASE;
+        uint32_t uidx = rel / UEFI_RAM_LBA_STRIDE;
+        uint32_t sec_off = rel % UEFI_RAM_LBA_STRIDE;
+        if (!uefi_has_live_mod(uidx)) return -1;
+        const volatile arctian_uefiinfo_t *ui =
+            (const volatile arctian_uefiinfo_t *)(uintptr_t)BOOT_MEDIA_ADDR;
+        uint64_t base = ui->live_mods[uidx].phys_addr;
+        uint64_t total_sz = ui->live_mods[uidx].size;
+        uint64_t byte_off = (uint64_t)sec_off * 512ull;
+        uint64_t req_bytes = (uint64_t)count * 512ull;
+        if (byte_off >= total_sz) return -1;
+        const uint8_t *src = (const uint8_t *)(uintptr_t)(base + byte_off);
+        uint8_t *dst = (uint8_t *)buf;
+        uint64_t avail = total_sz - byte_off;
+        uint64_t n = (req_bytes < avail) ? req_bytes : avail;
+        for (uint64_t i = 0; i < n; i++) dst[i] = src[i];
+        for (uint64_t i = n; i < req_bytes; i++) dst[i] = 0;
+        return 0;
+    }
+
+    if (!s_atapi_ok) return -1;
 
     uint8_t *out = (uint8_t *)buf;
     uint32_t off = lba * 512u;
@@ -148,6 +215,31 @@ static const char *iso_name_for(const char *name) {
 
 int media_find_module(const char *name, module_entry_t *out) {
     if (is_cd) {
+        uint32_t uidx = 0;
+        if (uefi_live_slot_for(name, &uidx) && uefi_has_live_mod(uidx)) {
+            const volatile arctian_uefiinfo_t *ui =
+                (const volatile arctian_uefiinfo_t *)(uintptr_t)BOOT_MEDIA_ADDR;
+            const amod_header_t *h =
+                (const amod_header_t *)(uintptr_t)ui->live_mods[uidx].phys_addr;
+            if (h->magic == AMOD_MAGIC) {
+                for (int i = 0; i < 31; i++) {
+                    out->name[i] = name[i];
+                    if (!name[i]) break;
+                }
+                out->name[31] = '\0';
+                out->type = h->type;
+                out->abi_version = h->abi_version;
+                out->flags = h->flags;
+                out->load_addr = h->load_addr;
+                out->image_lba = UEFI_RAM_LBA_BASE + uidx * UEFI_RAM_LBA_STRIDE;
+                out->image_sectors = 0;
+                out->image_size = h->image_size;
+                out->entry_off = h->entry_off;
+                out->checksum = h->checksum;
+                return 0;
+            }
+        }
+        if (!s_atapi_ok) return -1;
         uint32_t lba2048 = 0, size = 0;
         if (iso9660_find(iso_name_for(name), &lba2048, &size) != 0) return -1;
         uint32_t lba512 = lba2048 * 4u;

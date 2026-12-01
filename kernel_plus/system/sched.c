@@ -7,6 +7,7 @@
 #include "percpu.h"
 #include "percpu_gdt.h"
 #include "lapic.h"
+#include "clock.h"
 #include "alloc.h"        /* C4: gorev yiginlari heap'ten */
 
 #define MSR_FS_BASE 0xC0000100u
@@ -85,6 +86,7 @@ static volatile uint32_t s_tick;
 static volatile uint64_t s_total_ticks;
 static volatile int s_ready;
 static uint32_t s_spawn_rr;         /* spawn round-robin sayaci (C3) */
+static uint32_t s_bsp_rr;           /* CPU 0 arkaplan gorevleri icin adil RR imleci */
 
 static runq_t s_runq[CPU_MAX_APICS];
 
@@ -330,32 +332,59 @@ static void schedule(void) {
     if (!cur) return;
 
     sched_task_t *next = 0;
+    /* 1.2 Onplan Onceligi: CPU 0 uzerinde arkaplan gorevi kosuyorsa ve
+     * masaustu kompozitoru (tid 0) hazirsa once masaustunu calistir (fare/UI donmasin). */
+    if (cur->id != 0) {
+        sched_task_t *t0 = task_at(0);
+        if (t0 && !__atomic_load_n(&t0->on_cpu, __ATOMIC_ACQUIRE)) {
+            int exp = TASK_READY;
+            if (__atomic_compare_exchange_n(&t0->state, &exp, TASK_RUNNING, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                next = t0;
+            }
+        }
+    }
     uint32_t cap = __atomic_load_n(&s_alloc_cap, __ATOMIC_ACQUIRE);
-    for (uint32_t k = 1; k < cap; k++) {
-        int idx = (int)((cur->id + k) % cap);
+    uint32_t start = (cur->id == 0) ? s_bsp_rr : (uint32_t)cur->id;
+    for (uint32_t k = 1; !next && k <= cap; k++) {
+        int idx = (int)((start + k) % cap);
+        if (idx == 0 || idx == cur->id) continue;
         sched_task_t *t = task_at(idx);
         if (!t) continue;
-        if (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) != TASK_READY) continue;
         if (t->bound_cpu != 0) continue;
         if (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE)) continue;
+        int exp = TASK_READY;
+        if (!__atomic_compare_exchange_n(&t->state, &exp, TASK_RUNNING, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            continue;
         next = t;
+        s_bsp_rr = (uint32_t)idx;
         break;
     }
 
     if (!next) {
+        int cst = __atomic_load_n(&cur->state, __ATOMIC_ACQUIRE);
         sched_task_t *t0 = task_at(0);
-        if (cur->state != TASK_RUNNING && t0 &&
-            __atomic_load_n(&t0->state, __ATOMIC_ACQUIRE) == TASK_READY &&
+        if (cst != TASK_RUNNING && t0 && t0 != cur &&
             !__atomic_load_n(&t0->on_cpu, __ATOMIC_ACQUIRE)) {
-            next = t0;
-        } else if (cur->state != TASK_RUNNING) {
+            int exp = TASK_READY;
+            if (__atomic_compare_exchange_n(&t0->state, &exp, TASK_RUNNING, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                next = t0;
+            }
+        }
+        if (!next && cst != TASK_RUNNING) {
             /* BSP bosta: AP kuyruklarindan bir is calmaya calis */
             int stolen = steal_runq_locked(0);
             if (stolen > 0) {
                 sched_task_t *st = task_at(stolen);
-                if (st && __atomic_load_n(&st->state, __ATOMIC_ACQUIRE) == TASK_CARRY) {
-                    __atomic_store_n(&st->state, TASK_READY, __ATOMIC_RELEASE);
-                    next = st;
+                if (st) {
+                    int exp = TASK_CARRY;
+                    if (__atomic_compare_exchange_n(&st->state, &exp, TASK_RUNNING, false,
+                                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                        next = st;
+                        s_bsp_rr = (uint32_t)stolen;
+                    }
                 }
             }
         }
@@ -363,8 +392,9 @@ static void schedule(void) {
     }
     if (next == cur) return;
 
-    if (cur->state == TASK_RUNNING) cur->state = TASK_READY;
-    next->state = TASK_RUNNING;
+    int cur_exp = TASK_RUNNING;
+    (void)__atomic_compare_exchange_n(&cur->state, &cur_exp, TASK_READY, false,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
     s_current = next;
     cur->switches++;
     sched_switch_to(cur, next);
@@ -389,7 +419,11 @@ void sched_tick(void) {
         }
     }
 
-    if ((s_tick % SCHED_SLICE_TICKS) != 0) return;
+    /* 1.2 Onplan UI onceligi:
+     * - Masaustu kompozitoru (tid 0): 8 ms dilim (kare ortasinda kesilmesin)
+     * - CPU 0'a tasan arkaplan gorevleri: 2 ms kisa dilim (fare/UI asla donmasin) */
+    uint32_t slice = (s_current && s_current->id == 0) ? 8u : 2u;
+    if ((s_tick % slice) != 0) return;
     schedule();
 }
 
@@ -544,24 +578,27 @@ static sched_tid_t sched_alloc_task(const char *name, void (*fn)(void *), void *
     t->on_cpu = 0;
     vmm_state_t *vst = VMM_STATE;
     t->user_app = (vst && vst->kernel_space && t->cr3 && t->cr3 != vst->kernel_space) ? 1u : 0u;
-    t->freeze_exempt = (name && name[0] == 'n' && name[1] == 'e' &&
-                        name[2] == 't' && name[3] == 'b' && name[4] == 'g') ? 1u : 0u;
+    t->freeze_exempt = (name &&
+                        ((name[0] == 'n' && name[1] == 'e' && name[2] == 't' && name[3] == 'b' && name[4] == 'g') ||
+                         (name[0] == 'b' && name[1] == 'g' && name[2] == '_'))) ? 1u : 0u;
     t->frozen_prev_state = TASK_READY;
-    __atomic_store_n(&t->state, TASK_READY, __ATOMIC_RELEASE);
 
-    /* E1 SMP yuk dengeleme: en az yuklu cevrimici CPU'yu sec */
+    /* 1.2 SMP Cekirdek Izolasyonu:
+     * Cok cekirdekli sistemde CPU 0 masaustu kompozitoru ve fare icin ayrilir
+     * (+16 yuk cezasi); tum arkaplan servisleri, ELF yukleyici ve Ring-3
+     * uygulamalar (WebKit vb.) otomatik olarak AP cekirdeklerine (CPU 1..N-1) dagitilir. */
     uint32_t bound = 0;
     {
         uint32_t ncpu = percpu_online_count();
         if (ncpu > 1) {
-            uint32_t rr = ++s_spawn_rr;
+            uint32_t rr = __atomic_fetch_add(&s_spawn_rr, 1u, __ATOMIC_RELAXED) + 1u;
             uint32_t best_c = 0;
             uint32_t best_load = 0xFFFFFFFFu;
             for (uint32_t k = 0; k < CPU_MAX_APICS; k++) {
                 uint32_t c = (rr + k) % CPU_MAX_APICS;
                 percpu_t *p = percpu_by_index(c);
                 if (!p || !p->online) continue;
-                uint32_t ld = s_runq[c].count + ((c == 0) ? 1u : 0u);
+                uint32_t ld = s_runq[c].count + ((c == 0) ? 16u : 0u);
                 if (ld < best_load) {
                     best_load = ld;
                     best_c = c;
@@ -570,8 +607,10 @@ static sched_tid_t sched_alloc_task(const char *name, void (*fn)(void *), void *
             bound = best_c;
         }
     }
-    t->bound_cpu = bound;
+    /* bound_cpu, TASK_READY gorunur olmadan ONCE yazilmali (BSP yarisi onlenir). */
     spin_lock(&s_runq[bound].lock);
+    t->bound_cpu = bound;
+    __atomic_store_n(&t->state, TASK_READY, __ATOMIC_RELEASE);
     rq_push_locked(&s_runq[bound], idx);
     spin_unlock(&s_runq[bound].lock);
 
@@ -932,12 +971,21 @@ sched_tid_t sched_pick_local(void) {
     spin_lock(&rq->lock);
     int cand;
     sched_task_t *to = 0;
-    while ((cand = rq_pop_locked(rq)) >= 0) {
+    uint32_t scan = rq->count;
+    while (scan-- > 0 && (cand = rq_pop_locked(rq)) >= 0) {
         sched_task_t *ct = task_at(cand);
-        if (ct && __atomic_load_n(&ct->state, __ATOMIC_ACQUIRE) == TASK_READY) {
-            to = ct;
-            break;
+        if (!ct) continue;
+        if (__atomic_load_n(&ct->on_cpu, __ATOMIC_ACQUIRE)) {
+            if (__atomic_load_n(&ct->state, __ATOMIC_ACQUIRE) == TASK_READY)
+                rq_push_locked(rq, cand);
+            continue;
         }
+        int exp = TASK_READY;
+        if (!__atomic_compare_exchange_n(&ct->state, &exp, TASK_RUNNING, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            continue;
+        to = ct;
+        break;
     }
     if (!to) {
         spin_unlock(&rq->lock);
@@ -945,17 +993,29 @@ sched_tid_t sched_pick_local(void) {
         spin_lock(&rq->lock);
         if (stolen >= 0) {
             sched_task_t *st = task_at(stolen);
-            if (st && __atomic_load_n(&st->state, __ATOMIC_ACQUIRE) == TASK_CARRY) {
-                __atomic_store_n(&st->state, TASK_READY, __ATOMIC_RELEASE);
-                rq_push_locked(rq, stolen);
+            if (st) {
+                int exp = TASK_CARRY;
+                if (__atomic_compare_exchange_n(&st->state, &exp, TASK_READY, false,
+                                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    rq_push_locked(rq, stolen);
+                }
             }
         }
-        while ((cand = rq_pop_locked(rq)) >= 0) {
+        scan = rq->count;
+        while (scan-- > 0 && (cand = rq_pop_locked(rq)) >= 0) {
             sched_task_t *ct = task_at(cand);
-            if (ct && __atomic_load_n(&ct->state, __ATOMIC_ACQUIRE) == TASK_READY) {
-                to = ct;
-                break;
+            if (!ct) continue;
+            if (__atomic_load_n(&ct->on_cpu, __ATOMIC_ACQUIRE)) {
+                if (__atomic_load_n(&ct->state, __ATOMIC_ACQUIRE) == TASK_READY)
+                    rq_push_locked(rq, cand);
+                continue;
             }
+            int exp = TASK_READY;
+            if (!__atomic_compare_exchange_n(&ct->state, &exp, TASK_RUNNING, false,
+                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                continue;
+            to = ct;
+            break;
         }
     }
     if (!to) {
@@ -979,24 +1039,28 @@ sched_tid_t sched_pick_local(void) {
     }
     sched_task_t *cur = sched_self_current();
     if (cur == to) {
-        __atomic_store_n(&to->state, TASK_RUNNING, __ATOMIC_RELEASE);
         spin_unlock(&rq->lock);
         irq_restore(f);
         return to->id;
     }
-    if (cur && cur != to && __atomic_load_n(&cur->state, __ATOMIC_ACQUIRE) == TASK_RUNNING) {
-        __atomic_store_n(&cur->state, TASK_READY, __ATOMIC_RELEASE);
-        rq_push_locked(rq, cur->id);
+    if (cur && cur != to) {
+        int cur_exp = TASK_RUNNING;
+        if (__atomic_compare_exchange_n(&cur->state, &cur_exp, TASK_READY, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            cur->bound_cpu = ci;
+            rq_push_locked(rq, cur->id);
+        }
     }
-    __atomic_store_n(&to->state, TASK_RUNNING, __ATOMIC_RELEASE);
     sched_set_self_current(to);
     to->switches++;
     spin_unlock(&rq->lock);
 
     if (!cur) {
         cur = &s_ap_idle[ci];
+#ifdef ARCTIAN_SCHED_DEBUG
         serial_printf("[sched] cpu%u gorev devraldi: %s\n",
                       ci, to->name ? to->name : "?");
+#endif
     }
     sched_switch_to(cur, to);                 /* donus: gorev buraya resumes */
     irq_restore(f);
@@ -1054,22 +1118,81 @@ void smp_resched_irq(void) {
     sched_pick_local();
 }
 
+static spinlock_t s_tlb_lock = SPINLOCK_INIT;
+static volatile uint64_t s_tlb_ack_mask;
+
+static inline uint64_t sched_rdtsc(void) {
+    uint32_t lo, hi;
+    __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
 void smp_tlb_irq(void) {
     uint64_t cr3;
     __asm__ volatile ("mov %%cr3, %0" : "=r"(cr3));
     __asm__ volatile ("mov %0, %%cr3" :: "r"(cr3) : "memory");
+    uint32_t ci = sched_self_cpu();
+    if (ci < 64u) {
+        __atomic_fetch_or(&s_tlb_ack_mask, (1ull << ci), __ATOMIC_RELEASE);
+    }
     lapic_eoi();
 }
 
 /* Tum diger cevrimici CPU'larda TLB'yi bosalt + burada da CR3 yenile.
- * PCID yok; CR3 yeniden yuklemesi cekirdek-eslemeleri dahil tam bosaltir
- * (basit ve dogru; maliyet dusuk - unmap seyrek bir islem). */
+ * PCID yok; CR3 yeniden yuklemesi cekirdek-eslemeleri dahil tam bosaltir.
+ * Cevrimici AP'lerden atomik ACK maskesi ile ~5 ms sinirli senkron bekleme. */
 void smp_tlb_shootdown_all(void) {
     uint64_t f = irq_save();
-    lapic_send_ipi_all_excl_self(LAPIC_TLB_VECTOR);
     uint64_t cr3;
+
+    if (percpu_online_count() <= 1u) {
+        __asm__ volatile ("mov %%cr3, %0" : "=r"(cr3));
+        __asm__ volatile ("mov %0, %%cr3" :: "r"(cr3) : "memory");
+        irq_restore(f);
+        return;
+    }
+
+    while (!spin_trylock(&s_tlb_lock)) {
+        if (f & (1ull << 9)) {
+            __asm__ volatile ("sti; pause; cli" ::: "memory");
+        } else {
+            __asm__ volatile ("pause" ::: "memory");
+        }
+    }
+
+    uint32_t self = sched_self_cpu();
+    uint32_t cnt = percpu_count();
+    if (cnt > 64u) cnt = 64u;
+    uint64_t mask = 0;
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (i == self) continue;
+        percpu_t *p = percpu_by_index(i);
+        if (p && p->online) mask |= (1ull << i);
+    }
+
+    if (mask) {
+        __atomic_store_n(&s_tlb_ack_mask, 0ull, __ATOMIC_RELEASE);
+        lapic_send_ipi_all_excl_self(LAPIC_TLB_VECTOR);
+    }
+
     __asm__ volatile ("mov %%cr3, %0" : "=r"(cr3));
     __asm__ volatile ("mov %0, %%cr3" :: "r"(cr3) : "memory");
+
+    if (mask) {
+        uint64_t t0_ms = clock_ms();
+        uint64_t t0_tsc = sched_rdtsc();
+        for (uint32_t spins = 0; spins < 2000000u; spins++) {
+            if ((__atomic_load_n(&s_tlb_ack_mask, __ATOMIC_ACQUIRE) & mask) == mask)
+                break;
+            if ((spins & 255u) == 0) {
+                if ((uint64_t)(clock_ms() - t0_ms) >= 5ull) break;
+                if ((uint64_t)(sched_rdtsc() - t0_tsc) >= 20000000ull) break;
+            }
+            __asm__ volatile ("pause" ::: "memory");
+        }
+    }
+
+    spin_unlock(&s_tlb_lock);
     irq_restore(f);
 }
 

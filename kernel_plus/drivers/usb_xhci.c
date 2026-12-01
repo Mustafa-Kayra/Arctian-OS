@@ -164,7 +164,6 @@ static xhci_trb_t        cmd_ring_storage[XHCI_TRB_RING_SIZE] __attribute__((ali
 static xhci_trb_t        evt_ring_storage[XHCI_TRB_RING_SIZE] __attribute__((aligned(4096)));
 static xhci_erst_entry_t erst_storage[1] __attribute__((aligned(64)));
 static uint8_t           s_xhci_dma[XHCI_DMA_SIZE] __attribute__((aligned(4096)));
-static uint64_t          s_scratchpad_arr[64] __attribute__((aligned(64)));
 
 /* Per-slot transfer rings (allocated on demand via kmalloc, 4KB aligned) */
 static xhci_ring_t       xhci_ep_rings[XHCI_MAX_SLOTS][XHCI_MAX_DCI];
@@ -851,8 +850,35 @@ static uint8_t xhci_to_usb_speed(int xhci_speed) {
     }
 }
 
-static int xhci_enum_port_locked(int port, usb_device_t **new_dev_out) {
-    if (new_dev_out) *new_dev_out = 0;
+#define XHCI_MAX_PORT_IFACES 8
+
+typedef struct {
+    uint8_t interface_num;
+    uint8_t class_code;
+    uint8_t subclass;
+    uint8_t protocol;
+    usb_endpoint_descriptor_t endpoints[USB_MAX_ENDPOINTS];
+    int endpoint_count;
+    int alt0_ep_count;
+} xhci_iface_info_t;
+
+static int xhci_register_device_slot(const usb_device_t *tmpl) {
+    int dev_idx = -1;
+    for (int i = 0; i < usb_device_count; i++) {
+        if (usb_devices[i].state == USB_DEVSTATE_DETACHED) {
+            dev_idx = i;
+            break;
+        }
+    }
+    if (dev_idx < 0 && usb_device_count < USB_MAX_DEVICES)
+        dev_idx = usb_device_count++;
+    if (dev_idx >= 0)
+        usb_devices[dev_idx] = *tmpl;
+    return dev_idx;
+}
+
+static int xhci_enum_port_locked(int port, int *added_idxs, int *added_cnt_out, int added_max) {
+    if (added_cnt_out) *added_cnt_out = 0;
     uint32_t portsc = xhci_port_r32(port, XHCI_PORTSC);
     if (!(portsc & XHCI_PORTSC_CCS)) return -1;
 
@@ -926,20 +952,25 @@ static int xhci_enum_port_locked(int port, usb_device_t **new_dev_out) {
     usb_config_descriptor_t *cfg = (usb_config_descriptor_t *)cfg9;
     uint16_t total_len = cfg->wTotalLength;
     if (total_len < 9) total_len = 9;
-    if (total_len > 512) total_len = 512;
+    if (total_len > 1024) total_len = 1024;
 
-    uint8_t full_cfg[512];
+    uint8_t full_cfg[1024];
     setup.wLength = total_len;
     if (xhci_control_transfer_locked(&tmp, &setup, full_cfg, USB_DIR_IN) != 0) {
         xhci_disable_slot_locked(slot_id);
         return -1;
     }
 
-    /* Parse interfaces (bAlternateSetting == 0): select primary HID or MSD interface */
-    int chosen_iface = -1;
-    int cur_iface = -1;
+    /* Parse all interfaces so composite devices bind every function (HID+Mouse, CDC+Data, etc.). */
+    xhci_iface_info_t ifaces[XHCI_MAX_PORT_IFACES];
+    int iface_cnt = 0;
+    memset(ifaces, 0, sizeof(ifaces));
+
+    usb_device_t all_eps_dev;
+    memset(&all_eps_dev, 0, sizeof(all_eps_dev));
+
+    int cur_idx = -1;
     int cur_alt = 0;
-    int have_priority = 0;
     uint8_t *p = full_cfg + 9;
     uint8_t *end = full_cfg + total_len;
     while (p + 2 <= end) {
@@ -947,33 +978,45 @@ static int xhci_enum_port_locked(int port, usb_device_t **new_dev_out) {
         if (dlen < 2 || p + dlen > end) break;
         if (p[1] == USB_DESC_INTERFACE && dlen >= 9) {
             usb_interface_descriptor_t *ifc = (usb_interface_descriptor_t *)p;
-            cur_iface = ifc->bInterfaceNumber;
             cur_alt = ifc->bAlternateSetting;
-            if (cur_alt == 0) {
-                int prio = 0;
-                if (ifc->bInterfaceClass == 0x08 && ifc->bInterfaceSubClass == 0x06 && ifc->bInterfaceProtocol == 0x50)
-                    prio = 3;
-                else if (ifc->bInterfaceClass == USB_CLASS_HID &&
-                         (ifc->bInterfaceProtocol == USB_PROTOCOL_KEYBOARD || ifc->bInterfaceProtocol == USB_PROTOCOL_MOUSE))
-                    prio = 2;
-                else if (chosen_iface < 0)
-                    prio = 1;
-                if (prio > have_priority) {
-                    have_priority = prio;
-                    chosen_iface = cur_iface;
-                    tmp.interface_num = ifc->bInterfaceNumber;
-                    tmp.class_code = ifc->bInterfaceClass;
-                    tmp.subclass = ifc->bInterfaceSubClass;
-                    tmp.protocol = ifc->bInterfaceProtocol;
-                    tmp.endpoint_count = 0;
+            cur_idx = -1;
+            for (int k = 0; k < iface_cnt; k++) {
+                if (ifaces[k].interface_num == ifc->bInterfaceNumber) {
+                    cur_idx = k;
+                    break;
                 }
             }
-        } else if (p[1] == USB_DESC_ENDPOINT && dlen >= 7 && cur_alt == 0 && cur_iface == chosen_iface) {
-            if (tmp.endpoint_count < USB_MAX_ENDPOINTS) {
-                usb_endpoint_descriptor_t *ep = (usb_endpoint_descriptor_t *)p;
-                memcpy(&tmp.endpoints[tmp.endpoint_count], ep, sizeof(usb_endpoint_descriptor_t));
-                tmp.endpoints[tmp.endpoint_count].wMaxPacketSize &= 0x07FFu;
-                tmp.endpoint_count++;
+            if (cur_idx < 0 && cur_alt == 0 && iface_cnt < XHCI_MAX_PORT_IFACES) {
+                cur_idx = iface_cnt++;
+                ifaces[cur_idx].interface_num = ifc->bInterfaceNumber;
+                ifaces[cur_idx].class_code = ifc->bInterfaceClass;
+                ifaces[cur_idx].subclass = ifc->bInterfaceSubClass;
+                ifaces[cur_idx].protocol = ifc->bInterfaceProtocol;
+            }
+        } else if (p[1] == USB_DESC_ENDPOINT && dlen >= 7 && cur_idx >= 0) {
+            bool take_ep = (cur_alt == 0) ||
+                           (cur_alt == 1 && ifaces[cur_idx].class_code == 0x0Au &&
+                            ifaces[cur_idx].alt0_ep_count == 0);
+            if (take_ep) {
+                usb_endpoint_descriptor_t ep_copy;
+                memcpy(&ep_copy, p, sizeof(usb_endpoint_descriptor_t));
+                ep_copy.wMaxPacketSize &= 0x07FFu;
+
+                if (ifaces[cur_idx].endpoint_count < USB_MAX_ENDPOINTS) {
+                    ifaces[cur_idx].endpoints[ifaces[cur_idx].endpoint_count++] = ep_copy;
+                    if (cur_alt == 0) ifaces[cur_idx].alt0_ep_count++;
+                }
+
+                bool dup = false;
+                for (int e = 0; e < all_eps_dev.endpoint_count; e++) {
+                    if (all_eps_dev.endpoints[e].bEndpointAddress == ep_copy.bEndpointAddress) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup && all_eps_dev.endpoint_count < USB_MAX_ENDPOINTS) {
+                    all_eps_dev.endpoints[all_eps_dev.endpoint_count++] = ep_copy;
+                }
             }
         }
         p += dlen;
@@ -989,43 +1032,62 @@ static int xhci_enum_port_locked(int port, usb_device_t **new_dev_out) {
         return -1;
     }
 
-    if (xhci_configure_endpoints_locked(slot_id, &tmp, xhci_spd) != 0) {
+    if (xhci_configure_endpoints_locked(slot_id, &all_eps_dev, xhci_spd) != 0) {
         serial_printf("[xhci] configure_ep fail slot=%d\n", slot_id);
         xhci_disable_slot_locked(slot_id);
         return -1;
     }
 
-    tmp.state = USB_DEVSTATE_CONFIGURED;
-    if (tmp.class_code == USB_CLASS_HID) {
-        tmp.is_keyboard = (tmp.protocol == USB_PROTOCOL_KEYBOARD);
-        tmp.is_mouse = (tmp.protocol == USB_PROTOCOL_MOUSE);
-    }
+    int registered = 0;
+    int first_dev_idx = -1;
+    if (iface_cnt == 0) {
+        tmp.state = USB_DEVSTATE_CONFIGURED;
+        int dev_idx = xhci_register_device_slot(&tmp);
+        if (dev_idx >= 0) {
+            first_dev_idx = dev_idx;
+            if (added_idxs && added_cnt_out && *added_cnt_out < added_max)
+                added_idxs[(*added_cnt_out)++] = dev_idx;
+            registered++;
+        }
+    } else {
+        for (int k = 0; k < iface_cnt; k++) {
+            usb_device_t iface_dev = tmp;
+            iface_dev.interface_num = ifaces[k].interface_num;
+            iface_dev.class_code = ifaces[k].class_code;
+            iface_dev.subclass = ifaces[k].subclass;
+            iface_dev.protocol = ifaces[k].protocol;
+            iface_dev.endpoint_count = ifaces[k].endpoint_count;
+            for (int e = 0; e < ifaces[k].endpoint_count; e++)
+                iface_dev.endpoints[e] = ifaces[k].endpoints[e];
+            iface_dev.state = USB_DEVSTATE_CONFIGURED;
+            if (iface_dev.class_code == USB_CLASS_HID) {
+                iface_dev.is_keyboard = (iface_dev.protocol == USB_PROTOCOL_KEYBOARD);
+                iface_dev.is_mouse = (iface_dev.protocol == USB_PROTOCOL_MOUSE);
+            }
 
-    /* Register into usb_devices[] (reuse detached slot if any) */
-    int dev_idx = -1;
-    for (int i = 0; i < usb_device_count; i++) {
-        if (usb_devices[i].state == USB_DEVSTATE_DETACHED) {
-            dev_idx = i;
-            break;
+            int dev_idx = xhci_register_device_slot(&iface_dev);
+            if (dev_idx < 0) break;
+            if (first_dev_idx < 0) first_dev_idx = dev_idx;
+            if (added_idxs && added_cnt_out && *added_cnt_out < added_max)
+                added_idxs[(*added_cnt_out)++] = dev_idx;
+            registered++;
+
+            serial_printf("[xhci] port %d slot=%d if=%u spd=%d vid=%04X pid=%04X cls=%02X/%02X/%02X eps=%d\n",
+                          port, slot_id, (unsigned)iface_dev.interface_num, xhci_spd,
+                          iface_dev.vendor_id, iface_dev.product_id,
+                          iface_dev.class_code, iface_dev.subclass, iface_dev.protocol,
+                          iface_dev.endpoint_count);
         }
     }
-    if (dev_idx < 0 && usb_device_count < USB_MAX_DEVICES)
-        dev_idx = usb_device_count++;
 
-    if (dev_idx < 0) {
+    if (registered == 0 || first_dev_idx < 0) {
         xhci_disable_slot_locked(slot_id);
         return -1;
     }
 
-    usb_devices[dev_idx] = tmp;
     xhci_slot_port[slot_id] = port;
     xhci_port_slot[port] = slot_id;
-    xhci_slot_dev[slot_id] = &usb_devices[dev_idx];
-    if (new_dev_out) *new_dev_out = &usb_devices[dev_idx];
-
-    serial_printf("[xhci] port %d slot=%d spd=%d vid=%04X pid=%04X cls=%02X/%02X/%02X eps=%d\n",
-                  port, slot_id, xhci_spd, tmp.vendor_id, tmp.product_id,
-                  tmp.class_code, tmp.subclass, tmp.protocol, tmp.endpoint_count);
+    xhci_slot_dev[slot_id] = &usb_devices[first_dev_idx];
     return 0;
 }
 
@@ -1149,17 +1211,22 @@ int xhci_init(usb_controller_t *ctrl) {
 
     /* Setup DCBAAP + Scratchpad Buffers if required */
     memset(dcbaap_storage, 0, sizeof(dcbaap_storage));
-    uint32_t max_sp = ((hcsp2 >> 21) & 0x1Fu) | (((hcsp2 >> 27) & 0x1Fu) << 5);
+    uint32_t max_sp = ((hcsp2 >> 27) & 0x1Fu) | (((hcsp2 >> 21) & 0x1Fu) << 5);
     if (max_sp > 0) {
-        if (max_sp > 64) max_sp = 64;
+        if (max_sp > 1024u) max_sp = 1024u;
+        size_t arr_sz = (size_t)max_sp * sizeof(uint64_t);
+        void *arr_raw = kmalloc(arr_sz + 4096u);
+        if (!arr_raw) return -1;
+        uint64_t *sp_arr = (uint64_t *)(((uintptr_t)arr_raw + 4095u) & ~(uintptr_t)4095u);
+        memset(sp_arr, 0, arr_sz);
         for (uint32_t i = 0; i < max_sp; i++) {
             void *raw = kmalloc(8192);
             if (!raw) return -1;
             uintptr_t p = ((uintptr_t)raw + 4095u) & ~(uintptr_t)4095u;
             memset((void *)p, 0, 4096);
-            s_scratchpad_arr[i] = xhci_v2p((void *)p);
+            sp_arr[i] = xhci_v2p((void *)p);
         }
-        dcbaap_storage[0] = xhci_v2p(s_scratchpad_arr);
+        dcbaap_storage[0] = xhci_v2p(sp_arr);
     }
     xhci_op_w64(XHCI_DCBAAP, xhci_v2p(dcbaap_storage));
 
@@ -1205,8 +1272,13 @@ int xhci_init(usb_controller_t *ctrl) {
     xhci_ok = true;
     serial_printf("[xhci] started OK, scanning %d ports...\n", xhci.n_ports);
 
+    int added_idxs[USB_MAX_DEVICES];
+    int added_cnt = 0;
     for (int p = 0; p < xhci.n_ports; p++) {
-        xhci_enum_port_locked(p, 0);
+        xhci_enum_port_locked(p, added_idxs, &added_cnt, USB_MAX_DEVICES);
+    }
+    for (int i = 0; i < added_cnt; i++) {
+        usb_net_probe_device(added_idxs[i]);
     }
 
     return 0;
@@ -1216,8 +1288,8 @@ int xhci_poll_hotplug(void) {
     if (!xhci_ok) return 0;
 
     int changed = 0;
-    usb_device_t *new_hid[XHCI_MAX_PORTS];
-    int new_hid_cnt = 0;
+    int added_idxs[USB_MAX_DEVICES];
+    int added_cnt = 0;
 
     uint64_t f = irq_save();
     spin_lock(&xhci_lock);
@@ -1232,29 +1304,27 @@ int xhci_poll_hotplug(void) {
         if (sc & XHCI_PORTSC_CSC) {
             xhci_clear_port_changes(p, XHCI_PORTSC_CSC);
             if ((sc & XHCI_PORTSC_CCS) && cur_slot < 0) {
-                usb_device_t *nd = 0;
-                if (xhci_enum_port_locked(p, &nd) == 0) {
+                if (xhci_enum_port_locked(p, added_idxs, &added_cnt, USB_MAX_DEVICES) == 0) {
                     changed = 1;
-                    if (nd && nd->class_code == USB_CLASS_HID && new_hid_cnt < XHCI_MAX_PORTS)
-                        new_hid[new_hid_cnt++] = nd;
                 }
             } else if (!(sc & XHCI_PORTSC_CCS) && cur_slot > 0) {
-                usb_device_t *od = xhci_slot_dev[cur_slot];
-                if (od) od->state = USB_DEVSTATE_DETACHED;
+                for (int i = 0; i < usb_device_count; i++) {
+                    if (usb_devices[i].xhci_slot_id == cur_slot)
+                        usb_devices[i].state = USB_DEVSTATE_DETACHED;
+                }
                 xhci_disable_slot_locked(cur_slot);
                 xhci_port_slot[p] = -1;
                 changed = 1;
             }
         } else if ((sc & XHCI_PORTSC_CCS) && cur_slot < 0) {
-            usb_device_t *nd = 0;
-            if (xhci_enum_port_locked(p, &nd) == 0) {
+            if (xhci_enum_port_locked(p, added_idxs, &added_cnt, USB_MAX_DEVICES) == 0) {
                 changed = 1;
-                if (nd && nd->class_code == USB_CLASS_HID && new_hid_cnt < XHCI_MAX_PORTS)
-                    new_hid[new_hid_cnt++] = nd;
             }
         } else if (!(sc & XHCI_PORTSC_CCS) && cur_slot > 0) {
-            usb_device_t *od = xhci_slot_dev[cur_slot];
-            if (od) od->state = USB_DEVSTATE_DETACHED;
+            for (int i = 0; i < usb_device_count; i++) {
+                if (usb_devices[i].xhci_slot_id == cur_slot)
+                    usb_devices[i].state = USB_DEVSTATE_DETACHED;
+            }
             xhci_disable_slot_locked(cur_slot);
             xhci_port_slot[p] = -1;
             changed = 1;
@@ -1264,8 +1334,13 @@ int xhci_poll_hotplug(void) {
     spin_unlock(&xhci_lock);
     irq_restore(f);
 
-    for (int i = 0; i < new_hid_cnt; i++) {
-        usb_hid_init_device(new_hid[i]);
+    for (int i = 0; i < added_cnt; i++) {
+        int idx = added_idxs[i];
+        if (idx >= 0 && idx < usb_device_count) {
+            if (usb_devices[idx].class_code == USB_CLASS_HID)
+                usb_hid_init_device(&usb_devices[idx]);
+            usb_net_probe_device(idx);
+        }
     }
     return changed;
 }

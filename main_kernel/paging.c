@@ -9,8 +9,9 @@
  * donemde unmap yollari kilit altindan gelmiyor; B hattinda yeniden dogrula). */
 extern void smp_tlb_shootdown_all(void) __attribute__((weak));
 extern uint32_t percpu_self_index(void) __attribute__((weak));
+extern void posix_elf_cache_reclaim(void) __attribute__((weak));
 
-#define VMM_PCPU_MAX_CPUS 16u
+#define VMM_PCPU_MAX_CPUS 64u
 #define VMM_PCPU_MAG_CAP  32u
 #define VMM_PCPU_REFILL   16u
 #define VMM_MAG_FREED_BIT 1ull
@@ -45,6 +46,7 @@ static void zero_frame(uint64_t phys) {
 }
 
 static volatile uint32_t s_vmm_lock;
+static volatile uint32_t s_pte_lock;
 
 static inline uint64_t vmm_lock_acq(void) {
     uint64_t f;
@@ -56,6 +58,19 @@ static inline uint64_t vmm_lock_acq(void) {
 
 static inline void vmm_lock_rel(uint64_t f) {
     __atomic_store_n(&s_vmm_lock, 0u, __ATOMIC_RELEASE);
+    if (f & 0x200ull) __asm__ volatile("sti" ::: "memory");
+}
+
+static inline uint64_t pte_lock_acq(void) {
+    uint64_t f;
+    __asm__ volatile("pushfq; popq %0; cli" : "=r"(f) :: "memory");
+    while (__atomic_exchange_n(&s_pte_lock, 1u, __ATOMIC_ACQUIRE))
+        __asm__ volatile("pause" ::: "memory");
+    return f;
+}
+
+static inline void pte_lock_rel(uint64_t f) {
+    __atomic_store_n(&s_pte_lock, 0u, __ATOMIC_RELEASE);
     if (f & 0x200ull) __asm__ volatile("sti" ::: "memory");
 }
 
@@ -175,6 +190,10 @@ static uint64_t vmm_alloc_frame_impl(int allow_emergency) {
         if (used + st->emergency_reserve_frames >= total) {
             vmm_pcpu_flush_all();
             used = __atomic_load_n(&st->frames_used, __ATOMIC_RELAXED);
+            if (used + st->emergency_reserve_frames >= total && posix_elf_cache_reclaim) {
+                posix_elf_cache_reclaim();
+                used = __atomic_load_n(&st->frames_used, __ATOMIC_RELAXED);
+            }
             if (used + st->emergency_reserve_frames >= total) {
                 __atomic_store_n(&st->oom_latched, 1u, __ATOMIC_RELEASE);
                 return 0;
@@ -251,6 +270,8 @@ static uint64_t vmm_alloc_frame_impl(int allow_emergency) {
     if (!p) {
         /* Diger CPU magazinlerindeki cerceveleri global havuza bosalt ve tekrar dene */
         vmm_pcpu_flush_all();
+        if (!allow_emergency && posix_elf_cache_reclaim)
+            posix_elf_cache_reclaim();
         f = vmm_lock_acq();
         if (!allow_emergency && st->emergency_reserve_frames > 0) {
             uint64_t used = __atomic_load_n(&st->frames_used, __ATOMIC_RELAXED);
@@ -334,7 +355,8 @@ void vmm_free_frame(uint64_t phys) {
     uint16_t *rp = &vmm_refs()[idx];
     uint16_t cur = __atomic_load_n(rp, __ATOMIC_ACQUIRE);
     for (;;) {
-        if (cur <= 1u) {
+        if (cur == 0u) return;
+        if (cur == 1u) {
             if (__atomic_compare_exchange_n(rp, &cur, 0u,
                                             1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
                 break;
@@ -572,9 +594,36 @@ static int map_gib_2m(vmm_state_t *st, uint64_t gib_idx) {
     return 0;
 }
 
+static void vmm_enable_cpu_prot(void) {
+    /* CR0.WP (bit 16): kernel yazma korumasi */
+    uint64_t cr0;
+    __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
+    cr0 |= (1ull << 16);
+    __asm__ volatile("mov %0, %%cr0" :: "r"(cr0) : "memory");
+
+    /* IA32_EFER.NXE (bit 11): CPUID 0x80000001 EDX[20] varsa ac */
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ volatile("cpuid"
+                     : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                     : "a"(0x80000000u), "c"(0u));
+    if (eax >= 0x80000001u) {
+        __asm__ volatile("cpuid"
+                         : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                         : "a"(0x80000001u), "c"(0u));
+        if (edx & (1u << 20)) {
+            uint32_t lo, hi;
+            __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000080u));
+            lo |= (1u << 11);
+            __asm__ volatile("wrmsr" :: "c"(0xC0000080u), "a"(lo), "d"(hi) : "memory");
+        }
+    }
+}
+
 void vmm_init(void) {
     vmm_state_t *st = VMM_STATE;
     uint64_t cr3 = rd_cr3() & VMM_ADDR_MASK;
+
+    vmm_enable_cpu_prot();
 
     if (st->magic == VMM_MAGIC && st->ready) {
         st->kernel_space = cr3;
@@ -739,6 +788,7 @@ vmm_space_t vmm_new_space(void) {
 
 int vmm_map(vmm_space_t sp, uint64_t va, uint64_t pa, uint64_t flags) {
     if (!sp || (va & 0xFFFull) || (pa & 0xFFFull)) return -1;
+    uint64_t pf = pte_lock_acq();
     uint64_t *pml4 = tbl(sp);
     int i4 = (int)((va >> 39) & 0x1FF);
     int i3 = (int)((va >> 30) & 0x1FF);
@@ -747,53 +797,70 @@ int vmm_map(vmm_space_t sp, uint64_t va, uint64_t pa, uint64_t flags) {
 
     if (!(pml4[i4] & VMM_PTE_P)) {
         uint64_t t = vmm_alloc_frame();
-        if (!t) return -3;
+        if (!t) { pte_lock_rel(pf); return -3; }
         pml4[i4] = t | VMM_PTE_P | VMM_PTE_W | VMM_PTE_U;
     } else if (pml4[i4] & VMM_PTE_HUGE) {
+        pte_lock_rel(pf);
         return -2;
     }
     uint64_t *pdpt = tbl(pml4[i4] & VMM_ADDR_MASK);
 
     if (!(pdpt[i3] & VMM_PTE_P)) {
         uint64_t t = vmm_alloc_frame();
-        if (!t) return -3;
+        if (!t) { pte_lock_rel(pf); return -3; }
         pdpt[i3] = t | VMM_PTE_P | VMM_PTE_W | VMM_PTE_U;
     } else if (pdpt[i3] & VMM_PTE_HUGE) {
+        pte_lock_rel(pf);
         return -2;
     }
     uint64_t *pd = tbl(pdpt[i3] & VMM_ADDR_MASK);
 
     if (!(pd[i2] & VMM_PTE_P)) {
         uint64_t t = vmm_alloc_frame();
-        if (!t) return -3;
+        if (!t) { pte_lock_rel(pf); return -3; }
         pd[i2] = t | VMM_PTE_P | VMM_PTE_W | VMM_PTE_U;
     } else if (pd[i2] & VMM_PTE_HUGE) {
+        pte_lock_rel(pf);
         return -2;
     }
     uint64_t *pt = tbl(pd[i2] & VMM_ADDR_MASK);
 
     pt[i1] = (pa & VMM_ADDR_MASK) | flags | VMM_PTE_P;
     invlpg(va);
+    pte_lock_rel(pf);
     return 0;
 }
 
-int vmm_unmap(vmm_space_t sp, uint64_t va) {
+int vmm_unmap_noflush(vmm_space_t sp, uint64_t va) {
     if (!sp) return -1;
+    uint64_t pf = pte_lock_acq();
     uint64_t *pml4 = tbl(sp);
     int i4 = (int)((va >> 39) & 0x1FF);
     int i3 = (int)((va >> 30) & 0x1FF);
     int i2 = (int)((va >> 21) & 0x1FF);
     int i1 = (int)((va >> 12) & 0x1FF);
 
-    if (!(pml4[i4] & VMM_PTE_P) || (pml4[i4] & VMM_PTE_HUGE)) return -1;
+    if (!(pml4[i4] & VMM_PTE_P) || (pml4[i4] & VMM_PTE_HUGE)) { pte_lock_rel(pf); return -1; }
     uint64_t *pdpt = tbl(pml4[i4] & VMM_ADDR_MASK);
-    if (!(pdpt[i3] & VMM_PTE_P) || (pdpt[i3] & VMM_PTE_HUGE)) return -1;
+    if (!(pdpt[i3] & VMM_PTE_P) || (pdpt[i3] & VMM_PTE_HUGE)) { pte_lock_rel(pf); return -1; }
     uint64_t *pd = tbl(pdpt[i3] & VMM_ADDR_MASK);
-    if (!(pd[i2] & VMM_PTE_P) || (pd[i2] & VMM_PTE_HUGE)) return -1;
+    if (!(pd[i2] & VMM_PTE_P) || (pd[i2] & VMM_PTE_HUGE)) { pte_lock_rel(pf); return -1; }
     uint64_t *pt = tbl(pd[i2] & VMM_ADDR_MASK);
-    if (!(pt[i1] & VMM_PTE_P)) return -1;
+    if (!(pt[i1] & VMM_PTE_P)) { pte_lock_rel(pf); return -1; }
     pt[i1] = 0;
     invlpg(va);
+    pte_lock_rel(pf);
+    return 0;
+}
+
+void vmm_tlb_flush_all(void) {
+    if (smp_tlb_shootdown_all) smp_tlb_shootdown_all();
+    else wr_cr3(rd_cr3());
+}
+
+int vmm_unmap(vmm_space_t sp, uint64_t va) {
+    int rc = vmm_unmap_noflush(sp, va);
+    if (rc != 0) return rc;
     /* SMP (C3): invlpg yalniz bu islemcinin TLB'sini temizler; diger
      * cevrimici CPU'lara IPI ile CR3 yenileme attirilir. main_kernel-tek
      * (boot) imajda sembol NULL, tek CPU'da gerek yok. */
@@ -801,24 +868,89 @@ int vmm_unmap(vmm_space_t sp, uint64_t va) {
     return 0;
 }
 
-int vmm_protect(vmm_space_t sp, uint64_t va, uint64_t flags) {
+int vmm_unmap_range(vmm_space_t sp, uint64_t start, uint64_t end, int free_frames) {
+    if (!sp || (sp & 0xFFFull)) return -1;
+    start &= ~0xFFFull;
+    end = (end + 0xFFFull) & ~0xFFFull;
+    if (start >= end) return 0;
+
+    uint64_t unmapped = 0;
+    uint64_t pf = pte_lock_acq();
+    uint64_t *pml4 = tbl(sp);
+    uint64_t a = start;
+    while (a < end) {
+        int i4 = (int)((a >> 39) & 0x1FF);
+        uint64_t e4 = pml4[i4];
+        if (!(e4 & VMM_PTE_P) || (e4 & VMM_PTE_HUGE)) {
+            uint64_t nxt = (a & ~0x7FFFFFFFFFull) + 0x8000000000ull;
+            if (nxt <= a || nxt >= end) break;
+            a = nxt;
+            continue;
+        }
+        uint64_t *pdpt = tbl(e4 & VMM_ADDR_MASK);
+        int i3 = (int)((a >> 30) & 0x1FF);
+        uint64_t e3 = pdpt[i3];
+        if (!(e3 & VMM_PTE_P) || (e3 & VMM_PTE_HUGE)) {
+            uint64_t nxt = (a & ~0x3FFFFFFFull) + 0x40000000ull;
+            if (nxt <= a || nxt >= end) break;
+            a = nxt;
+            continue;
+        }
+        uint64_t *pd = tbl(e3 & VMM_ADDR_MASK);
+        int i2 = (int)((a >> 21) & 0x1FF);
+        uint64_t e2 = pd[i2];
+        if (!(e2 & VMM_PTE_P) || (e2 & VMM_PTE_HUGE)) {
+            uint64_t nxt = (a & ~0x1FFFFFull) + 0x200000ull;
+            if (nxt <= a || nxt >= end) break;
+            a = nxt;
+            continue;
+        }
+        uint64_t *pt = tbl(e2 & VMM_ADDR_MASK);
+        int i1 = (int)((a >> 12) & 0x1FF);
+        uint64_t e1 = pt[i1];
+        if (e1 & VMM_PTE_P) {
+            uint64_t pa = e1 & VMM_ADDR_MASK;
+            pt[i1] = 0;
+            invlpg(a);
+            if (free_frames && pa) vmm_free_frame(pa);
+            unmapped++;
+        }
+        a += 0x1000ull;
+    }
+    pte_lock_rel(pf);
+
+    if (unmapped > 0) {
+        vmm_tlb_flush_all();
+    }
+    return 0;
+}
+
+int vmm_protect_noflush(vmm_space_t sp, uint64_t va, uint64_t flags) {
     if (!sp || (va & 0xFFFull)) return -1;
+    uint64_t pf = pte_lock_acq();
     uint64_t *pml4 = tbl(sp);
     int i4 = (int)((va >> 39) & 0x1FF);
     int i3 = (int)((va >> 30) & 0x1FF);
     int i2 = (int)((va >> 21) & 0x1FF);
     int i1 = (int)((va >> 12) & 0x1FF);
 
-    if (!(pml4[i4] & VMM_PTE_P) || (pml4[i4] & VMM_PTE_HUGE)) return -1;
+    if (!(pml4[i4] & VMM_PTE_P) || (pml4[i4] & VMM_PTE_HUGE)) { pte_lock_rel(pf); return -1; }
     uint64_t *pdpt = tbl(pml4[i4] & VMM_ADDR_MASK);
-    if (!(pdpt[i3] & VMM_PTE_P) || (pdpt[i3] & VMM_PTE_HUGE)) return -1;
+    if (!(pdpt[i3] & VMM_PTE_P) || (pdpt[i3] & VMM_PTE_HUGE)) { pte_lock_rel(pf); return -1; }
     uint64_t *pd = tbl(pdpt[i3] & VMM_ADDR_MASK);
-    if (!(pd[i2] & VMM_PTE_P) || (pd[i2] & VMM_PTE_HUGE)) return -1;
+    if (!(pd[i2] & VMM_PTE_P) || (pd[i2] & VMM_PTE_HUGE)) { pte_lock_rel(pf); return -1; }
     uint64_t *pt = tbl(pd[i2] & VMM_ADDR_MASK);
-    if (!(pt[i1] & VMM_PTE_P)) return -1;
+    if (!(pt[i1] & VMM_PTE_P)) { pte_lock_rel(pf); return -1; }
     uint64_t pa = pt[i1] & VMM_ADDR_MASK;
     pt[i1] = pa | flags | VMM_PTE_P;
     invlpg(va);
+    pte_lock_rel(pf);
+    return 0;
+}
+
+int vmm_protect(vmm_space_t sp, uint64_t va, uint64_t flags) {
+    int rc = vmm_protect_noflush(sp, va, flags);
+    if (rc != 0) return rc;
     if (smp_tlb_shootdown_all) smp_tlb_shootdown_all();
     return 0;
 }
@@ -911,6 +1043,7 @@ int vmm_probe_user(vmm_space_t sp, uint64_t va, int write) {
 int vmm_map_kernel_page(uint64_t va, uint64_t pa, uint64_t flags) {
     vmm_state_t *st = VMM_STATE;
     if (!st || !st->ready || (va & 0xFFFull) || (pa & 0xFFFull)) return -1;
+    uint64_t pf = pte_lock_acq();
     uint64_t *pml4 = tbl(st->kernel_space);
     int i4 = (int)((va >> 39) & 0x1FF);
     int i3 = (int)((va >> 30) & 0x1FF);
@@ -919,33 +1052,37 @@ int vmm_map_kernel_page(uint64_t va, uint64_t pa, uint64_t flags) {
 
     if (!(pml4[i4] & VMM_PTE_P)) {
         uint64_t t = vmm_alloc_frame();
-        if (!t) return -3;
+        if (!t) { pte_lock_rel(pf); return -3; }
         pml4[i4] = t | VMM_PTE_P | VMM_PTE_W;
     } else if (pml4[i4] & VMM_PTE_HUGE) {
+        pte_lock_rel(pf);
         return -2;
     }
     uint64_t *pdpt = tbl(pml4[i4] & VMM_ADDR_MASK);
 
     if (!(pdpt[i3] & VMM_PTE_P)) {
         uint64_t t = vmm_alloc_frame();
-        if (!t) return -3;
+        if (!t) { pte_lock_rel(pf); return -3; }
         pdpt[i3] = t | VMM_PTE_P | VMM_PTE_W;
     } else if (pdpt[i3] & VMM_PTE_HUGE) {
+        pte_lock_rel(pf);
         return -2;
     }
     uint64_t *pd = tbl(pdpt[i3] & VMM_ADDR_MASK);
 
     if (!(pd[i2] & VMM_PTE_P)) {
         uint64_t t = vmm_alloc_frame();
-        if (!t) return -3;
+        if (!t) { pte_lock_rel(pf); return -3; }
         pd[i2] = t | VMM_PTE_P | VMM_PTE_W;
     } else if (pd[i2] & VMM_PTE_HUGE) {
+        pte_lock_rel(pf);
         return -2;
     }
     uint64_t *pt = tbl(pd[i2] & VMM_ADDR_MASK);
 
     pt[i1] = (pa & VMM_ADDR_MASK) | (flags & ~VMM_PTE_U) | VMM_PTE_P;
     invlpg(va);
+    pte_lock_rel(pf);
     return 0;
 }
 
@@ -996,6 +1133,7 @@ static int vmm_map_identity_2m(uint64_t phys, uint64_t size,
     uint64_t end   = (phys + size + 0x1FFFFFull) & ~0x1FFFFFull;
     if (end <= start) return -1;
 
+    uint64_t pf = pte_lock_acq();
     uint64_t *pml4 = tbl(st->kernel_space);
     uint64_t cur_sp = vmm_current();
     uint64_t *cur_pml4 = (cur_sp && cur_sp != st->kernel_space) ? tbl(cur_sp) : 0;
@@ -1007,7 +1145,7 @@ static int vmm_map_identity_2m(uint64_t phys, uint64_t size,
 
         if (!(pml4[i4] & VMM_PTE_P)) {
             uint64_t t = vmm_alloc_frame();
-            if (!t) return -2;
+            if (!t) { pte_lock_rel(pf); return -2; }
             pml4[i4] = t | VMM_PTE_P | VMM_PTE_W;
             if (cur_pml4 && !(cur_pml4[i4] & VMM_PTE_P))
                 cur_pml4[i4] = pml4[i4];
@@ -1018,7 +1156,7 @@ static int vmm_map_identity_2m(uint64_t phys, uint64_t size,
 
         if (!(pdpt[i3] & VMM_PTE_P)) {
             uint64_t t = vmm_alloc_frame();
-            if (!t) return -2;
+            if (!t) { pte_lock_rel(pf); return -2; }
             pdpt[i3] = t | VMM_PTE_P | VMM_PTE_W;
         } else if (pdpt[i3] & VMM_PTE_HUGE) {
             continue;
@@ -1050,6 +1188,7 @@ static int vmm_map_identity_2m(uint64_t phys, uint64_t size,
         }
     }
 
+    pte_lock_rel(pf);
     wr_cr3(rd_cr3());
     if (smp_tlb_shootdown_all) smp_tlb_shootdown_all();
     return 0;
@@ -1074,6 +1213,7 @@ int vmm_set_region_wc(uint64_t virt, uint64_t size) {
     uint64_t end   = (virt + size + 0xFFFull) & ~0xFFFull;
     if (end <= start) return -1;
 
+    uint64_t pf = pte_lock_acq();
     uint64_t *pml4 = tbl(st->kernel_space);
     uint64_t a = start;
     while (a < end) {
@@ -1108,6 +1248,7 @@ int vmm_set_region_wc(uint64_t virt, uint64_t size) {
         a += 0x1000ull;
     }
 
+    pte_lock_rel(pf);
     wr_cr3(rd_cr3());
     if (smp_tlb_shootdown_all) smp_tlb_shootdown_all();
     return 0;

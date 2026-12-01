@@ -50,6 +50,37 @@ static void str_cat(char *dst, size_t cap, const char *src) {
 
 /* ---------------- Shared WC + SIMD LFB Operations ---------------- */
 
+static inline uint32_t gpu_swap_rb(uint32_t p) {
+    return (p & 0xFF00FF00u) |
+           ((p & 0x00FF0000u) >> 16) |
+           ((p & 0x000000FFu) << 16);
+}
+
+static void gpu_copy_wc_rgbx8(uint32_t *dst_vram, const uint32_t *src, size_t count) {
+    uint32_t tmp[256] __attribute__((aligned(32)));
+    while (count > 0) {
+        size_t n = (count > 256u) ? 256u : count;
+        for (size_t i = 0; i < n; i++) {
+            tmp[i] = gpu_swap_rb(src[i]);
+        }
+        gpu_simd_copy_wc(dst_vram, tmp, n * 4u);
+        dst_vram += n;
+        src += n;
+        count -= n;
+    }
+}
+
+static bool gpu_bootinfo_is_rgbx8(const arctian_bootinfo_t *bi) {
+    if (!bi || bi->magic != ARCTIAN_BOOTINFO_MAGIC) return false;
+    if (bi->struct_size < 0x1Cu) return false;
+    if (bi->format == ARCTIAN_PIXFMT_RGBX8 || bi->format == ARCTIAN_PIXFMT_RGBA8)
+        return true;
+    if (bi->format == ARCTIAN_PIXFMT_UNKNOWN &&
+        bi->red_mask == 0x000000FFu && bi->blue_mask == 0x00FF0000u)
+        return true;
+    return false;
+}
+
 void gpu_lfb_blit_rect(gpu_drv_t *drv, const uint32_t *src, int src_pitch_px,
                        int sx, int sy, int dx, int dy, int w, int h) {
     if (!drv || !drv->fb_virt || !src || w <= 0 || h <= 0) return;
@@ -65,6 +96,21 @@ void gpu_lfb_blit_rect(gpu_drv_t *drv, const uint32_t *src, int src_pitch_px,
     int fb_pitch_px = drv->pitch / 4;
     uint32_t page_off_px = (uint32_t)drv->front_page * drv->page_stride_y * (uint32_t)fb_pitch_px;
     uint32_t *fb_base = drv->fb_virt + page_off_px;
+
+    if (drv->rgbx8) {
+        if (dx == 0 && sx == 0 && w == fb_pitch_px && w == src_pitch_px) {
+            const uint32_t *sptr = src + (size_t)sy * (size_t)src_pitch_px;
+            uint32_t *dptr = fb_base + (size_t)dy * (size_t)fb_pitch_px;
+            gpu_copy_wc_rgbx8(dptr, sptr, (size_t)w * (size_t)h);
+            return;
+        }
+        for (int row = 0; row < h; row++) {
+            const uint32_t *srow = src + (size_t)(sy + row) * (size_t)src_pitch_px + (size_t)sx;
+            uint32_t *drow = fb_base + (size_t)(dy + row) * (size_t)fb_pitch_px + (size_t)dx;
+            gpu_copy_wc_rgbx8(drow, srow, (size_t)w);
+        }
+        return;
+    }
 
     /* Contiguous full-width fast path: single streaming transfer + single sfence */
     if (dx == 0 && sx == 0 && w == fb_pitch_px && w == src_pitch_px) {
@@ -90,6 +136,8 @@ void gpu_lfb_fill_rect(gpu_drv_t *drv, int x, int y, int w, int h, uint32_t colo
     if (w > drv->width - x)  w = drv->width - x;
     if (h > drv->height - y) h = drv->height - y;
     if (w <= 0 || h <= 0) return;
+
+    if (drv->rgbx8) color = gpu_swap_rb(color);
 
     int fb_pitch_px = drv->pitch / 4;
     uint32_t page_off_px = (uint32_t)drv->front_page * drv->page_stride_y * (uint32_t)fb_pitch_px;
@@ -276,6 +324,7 @@ static int gpu_probe_bootinfo_lfb(gpu_drv_t *out, const gpu_pci_info_t *pci_hint
     out->pitch      = pitch;
     out->bpp        = bpp;
     out->wc_active  = vmm_pat_enabled() != 0;
+    out->rgbx8      = gpu_bootinfo_is_rgbx8(bi);
     out->page_count = 1;
     out->front_page = 0;
     out->page_stride_y = (uint32_t)height;
@@ -521,6 +570,22 @@ void gpu_present_backbuffer(const uint32_t *bb, int bb_w, int bb_h,
     }
 }
 
+void gpu_present_rects(const int *rects, int count) {
+    if (!s_gpu_ready || !rects || count <= 0) return;
+    uint32_t *bb = backbuffer_ptr();
+    int bw = backbuffer_width();
+    int bh = backbuffer_height();
+    if (!bb || bw <= 0 || bh <= 0) return;
+
+    for (int i = 0; i < count; i++) {
+        int x = rects[i * 4 + 0];
+        int y = rects[i * 4 + 1];
+        int w = rects[i * 4 + 2];
+        int h = rects[i * 4 + 3];
+        gpu_present_backbuffer(bb, bw, bh, x, y, w, h);
+    }
+}
+
 void gpu_flush_rect(int x, int y, int w, int h) {
     if (!s_gpu_ready || !s_active_gpu.ops.flush_rect) return;
     s_active_gpu.ops.flush_rect(&s_active_gpu, x, y, w, h);
@@ -580,7 +645,16 @@ void gpu_vsync_flip(void) {
         int ch = (bh < drv->height) ? bh : drv->height;
         uint32_t *dst_base = drv->fb_virt +
                              (uint32_t)next_page * drv->page_stride_y * (uint32_t)fb_pitch_px;
-        if (cw == bw && cw == fb_pitch_px) {
+        if (drv->rgbx8) {
+            if (cw == bw && cw == fb_pitch_px) {
+                gpu_copy_wc_rgbx8(dst_base, bb, (size_t)cw * (size_t)ch);
+            } else {
+                for (int row = 0; row < ch; row++) {
+                    gpu_copy_wc_rgbx8(dst_base + (size_t)row * (size_t)fb_pitch_px,
+                                      bb + (size_t)row * (size_t)bw, (size_t)cw);
+                }
+            }
+        } else if (cw == bw && cw == fb_pitch_px) {
             gpu_simd_copy_wc(dst_base, bb, (size_t)cw * (size_t)ch * 4u);
         } else {
             size_t row_bytes = (size_t)cw * 4u;

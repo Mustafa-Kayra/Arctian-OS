@@ -13,7 +13,7 @@ extern uint64_t vmm_translate(vmm_space_t sp, uint64_t va) __attribute__((weak))
 extern int      vmm_unmap(vmm_space_t sp, uint64_t va) __attribute__((weak));
 extern uint64_t vmm_avail_above_reserve_bytes(void) __attribute__((weak));
 
-#define ALLOC_DYN_CHUNK_MIN  (256ull * 1024ull)
+#define ALLOC_DYN_CHUNK_MIN  (1024ull * 1024ull)
 #define ALLOC_MAX_SINGLE     (1024ull * 1024ull * 1024ull)
 
 typedef struct block {

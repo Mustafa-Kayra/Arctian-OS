@@ -17,5 +17,8 @@ SECTIONS
         bss_end = .;
     }
 
+    ASSERT(bss_end <= 0x04000000,
+           "desktop: veri+bss APP_BASE (0x04000000) bolgesine tasiyor")
+
     /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame) }
 }

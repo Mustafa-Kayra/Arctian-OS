@@ -12,6 +12,7 @@
 #include "clock.h"
 #include "alloc.h"
 #include "inflate_gzip.h"
+#include "afs.h"
 
 #include "mbedtls/ssl.h"
 #include "mbedtls/ssl_ciphersuites.h"
@@ -61,8 +62,39 @@ static mbedtls_x509_crt         s_ca;
 static mbedtls_ssl_config       s_conf;
 
 static bool s_inited = false;
+static bool s_disk_ca_loaded = false;
 static int  s_last_err = 0;
 static char s_last_url[512];
+
+/* AFS baglandiginda tam CA deposunu (/etc/ssl/certs/ca-certificates.crt)
+ * calisma aninda yukler; yoksa roots.c'deki 4 yedek kok CA ile devam eder. */
+static void https_try_load_disk_ca(void) {
+    if (s_disk_ca_loaded) return;
+    if (afs_version() == 0 || afs_is_locked()) return;
+
+    void *h = afs_find_handle("C:/etc/ssl/certs/ca-certificates.crt");
+    if (!h) h = afs_find_handle("/etc/ssl/certs/ca-certificates.crt");
+    if (!h) return;
+
+    asi_stat_t st;
+    if (afs_stat_handle(h, &st) != 0 || st.size == 0 || st.size > (1024u * 1024u))
+        return;
+
+    uint8_t *pem = (uint8_t *)kmalloc((size_t)st.size + 1u);
+    if (!pem) return;
+
+    uint32_t got = afs_read_at(h, pem, (uint32_t)st.size, 0);
+    if (got > 0) {
+        pem[got] = '\0';
+        int ret = mbedtls_x509_crt_parse(&s_ca, pem, (size_t)got + 1u);
+        if (ret >= 0) {
+            s_disk_ca_loaded = true;
+            serial_printf("[tls] disk CA yuklendi (%u bayt, skip=%d)\n",
+                          (unsigned)got, ret);
+        }
+    }
+    kfree(pem);
+}
 
 static void cdbg(const char *tag, const char *s, int n) {
     char buf[4200];
@@ -92,17 +124,18 @@ void https_init(void) {
     if (ret != 0) { s_last_err = ret; return; }
 
     mbedtls_x509_crt_init(&s_ca);
-    /* Mozilla kok CA bundle'i (PEM) tek cagrida yukle. Donus > 0 ise bazi
-     * sertifikalar ayristirilamadi ama zincir yine de kullanilabilir. */
+    /* Kucuk yedek kok CA demetini (roots.c) yukle, ardindan AFS hazirsa
+     * C:/etc/ssl/certs/ca-certificates.crt dosyasini calisma aninda ekle. */
     int ca_ret = mbedtls_x509_crt_parse(&s_ca, ca_bundle_pem, ca_bundle_pem_len);
 #ifdef ARCTIAN_NET_SELFTEST
-    serial_printf("[tls] CA parse ret=%d\n", ca_ret);
+    serial_printf("[tls] fallback CA parse ret=%d\n", ca_ret);
 #endif
     if (ca_ret < 0) {
         /* Kok CA yuklenemezse dogrulama yapilamaz. */
         s_last_err = ca_ret;
         return;
     }
+    https_try_load_disk_ca();
 
     mbedtls_ssl_config_init(&s_conf);
     mbedtls_ssl_config_defaults(&s_conf, MBEDTLS_SSL_IS_CLIENT,
@@ -346,6 +379,7 @@ static void ck_absorb(const char *hdr, uint32_t hlen, const char *host, int tls)
         ck_copy(dom, CK_HOSTMAX, host, ck_len(host));
         int secure = tls;              /* TLS uzerinde kuruldu: Secure gibi */
         int dom_done = 0;
+        int dom_override = 0;
         uint32_t q = ve;
         while (q + 6 <= le) {
             if (!dom_done && q + 7 <= le && ck_eqn(hdr + q, "domain=", 7)) {
@@ -353,7 +387,10 @@ static void ck_absorb(const char *hdr, uint32_t hlen, const char *host, int tls)
                 uint32_t de = ds;
                 while (de < le && hdr[de] != ';' && hdr[de] != ' ' && hdr[de] != '\t') de++;
                 if (ds < de && hdr[ds] == '.') ds++;
-                if (de > ds) ck_copy(dom, CK_HOSTMAX, hdr + ds, (int)(de - ds));
+                if (de > ds) {
+                    ck_copy(dom, CK_HOSTMAX, hdr + ds, (int)(de - ds));
+                    dom_override = 1;
+                }
                 dom_done = 1;
             }
             if ((q == ve || hdr[q - 1] == ';') && le - q >= 6 &&
@@ -363,6 +400,13 @@ static void ck_absorb(const char *hdr, uint32_t hlen, const char *host, int tls)
                     secure = 1;
             }
             q++;
+        }
+        if (dom_override) {
+            int has_dot = 0;
+            for (int k = 0; dom[k]; k++) {
+                if (dom[k] == '.') { has_dot = 1; break; }
+            }
+            if (!has_dot || !ck_host_match(host, dom)) continue;
         }
         ck_set(dom, hdr + ns, (int)(ne - ns), hdr + vs, (int)(ve - vs), secure);
         cdbg("[ck] absorb ", hdr + ns, (int)(ne - ns));
@@ -423,6 +467,7 @@ static const char *https_send_raw(const char *method, const char *host, uint16_t
                                   uint32_t body_len, uint32_t *len_out) {
     if (!s_inited) https_init();
     if (!s_inited) return 0;
+    if (!s_disk_ca_loaded) https_try_load_disk_ca();
     if (!host || !host[0]) return 0;
     if (!method || !method[0]) method = "GET";
     if (!path || !path[0]) path = "/";
@@ -979,6 +1024,7 @@ void https_last_error(char *buf, int cap) {
 int https_stream(const char *url, https_sink_fn sink, void *ctx) {
     if (!s_inited) https_init();
     if (!s_inited || !url || !url[0] || !sink) return -1;
+    if (!s_disk_ca_loaded) https_try_load_disk_ca();
 
     char cur[1024];
     str_copy_n(cur, url, sizeof(cur));
@@ -1286,6 +1332,7 @@ int https_ws_open(const char *url) {
 
     if (tls && !s_inited) https_init();
     if (tls && !s_inited) return -1;
+    if (tls && !s_disk_ca_loaded) https_try_load_disk_ca();
 
     int id = -1;
     for (int i = 0; i < WS_MAX_SLOTS; i++) if (!s_ws[i].used) { id = i; break; }

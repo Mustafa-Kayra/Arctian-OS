@@ -25,6 +25,7 @@ static uint32_t *s_iosq = 0;
 static uint32_t *s_iocq = 0;
 static uint64_t *s_prp_list = 0;        /* 512 x uint64_t = 4096 byte */
 static uint8_t  *s_bounce = 0;          /* NVME_BOUNCE_SZ */
+static uint8_t  *s_rmw_blk = 0;         /* 4096 byte 4Kn RMW tamponu */
 static uint8_t  *s_ident = 0;           /* 4096 byte */
 
 static volatile uint32_t *g_mmio;
@@ -63,8 +64,9 @@ static int nvme_ensure_mem(void) {
     if (!s_iocq) s_iocq = (uint32_t *)nvme_alloc_page(NVME_IO_ENTRIES * 16u);
     if (!s_prp_list) s_prp_list = (uint64_t *)nvme_alloc_page(NVME_PAGE);
     if (!s_bounce) s_bounce = (uint8_t *)nvme_alloc_page(NVME_BOUNCE_SZ);
+    if (!s_rmw_blk) s_rmw_blk = (uint8_t *)nvme_alloc_page(NVME_PAGE);
     if (!s_ident) s_ident = (uint8_t *)nvme_alloc_page(NVME_PAGE);
-    return (s_asq && s_acq && s_iosq && s_iocq && s_prp_list && s_bounce && s_ident) ? 0 : -1;
+    return (s_asq && s_acq && s_iosq && s_iocq && s_prp_list && s_bounce && s_rmw_blk && s_ident) ? 0 : -1;
 }
 
 static uint32_t nvme_rd(uint32_t off) { return g_mmio[off / 4]; }
@@ -196,6 +198,38 @@ static int nvme_fill_prp(uint32_t *sqe, const void *buf, uint32_t bytes) {
     return 0;
 }
 
+static int nvme_io_blocks(uint64_t lba, uint32_t *blocks_io, void *buf, int write,
+                          uint32_t sec_bytes) {
+    uint32_t blocks = *blocks_io;
+    uint32_t chunk_bytes = blocks * sec_bytes;
+
+    uint32_t s[16];
+    g_io_cid = (uint16_t)((g_io_cid + 1u) & 0xFFFFu);
+    nvme_mk_sqe(s, write ? 0x01 : 0x02, g_io_cid);
+    s[1] = g_nsid;
+    s[10] = (uint32_t)(lba & 0xFFFFFFFFu);
+    s[11] = (uint32_t)(lba >> 32);
+    s[12] = (blocks - 1u) & 0xFFFFu;
+
+    if (nvme_fill_prp(s, buf, chunk_bytes) == 0)
+        return nvme_io(s);
+
+    /* Hizasiz veya haritasiz tampon: 64 KiB bounce yedegi */
+    uint32_t b_max = NVME_BOUNCE_SZ / sec_bytes;
+    if (b_max == 0) b_max = 1;
+    if (blocks > b_max) {
+        blocks = b_max;
+        chunk_bytes = blocks * sec_bytes;
+        s[12] = (blocks - 1u) & 0xFFFFu;
+    }
+    if (nvme_fill_prp(s, s_bounce, chunk_bytes) != 0) return -1;
+    if (write) memcpy(s_bounce, buf, chunk_bytes);
+    if (nvme_io(s) != 0) return -1;
+    if (!write) memcpy(buf, s_bounce, chunk_bytes);
+    *blocks_io = blocks;
+    return 0;
+}
+
 static int nvme_transfer(uint64_t lba512, uint32_t count512, void *buf, int write) {
     if (count512 == 0) return 0;
     uint32_t sec_bytes = 1u << g_lba_shift;
@@ -204,44 +238,41 @@ static int nvme_transfer(uint64_t lba512, uint32_t count512, void *buf, int writ
     uint8_t *p = (uint8_t *)buf;
 
     while (count512) {
-        if (lba512 % per) return -1;   /* NVMe bloguna hizasiz */
+        if ((lba512 % per) != 0 || count512 < per) {
+            /* 4Kn (per > 1) hizasiz/kismi sektor: Read-Modify-Write / alt-blok dilimleme */
+            if (!s_rmw_blk || sec_bytes > NVME_PAGE) return -1;
+            uint64_t nlba = lba512 / per;
+            uint32_t sub_off = (uint32_t)(lba512 % per);
+            uint32_t take = per - sub_off;
+            if (take > count512) take = count512;
+
+            uint32_t one = 1u;
+            if (nvme_io_blocks(nlba, &one, s_rmw_blk, 0, sec_bytes) != 0) return -1;
+            if (!write) {
+                memcpy(p, s_rmw_blk + (size_t)sub_off * 512u, (size_t)take * 512u);
+            } else {
+                memcpy(s_rmw_blk + (size_t)sub_off * 512u, p, (size_t)take * 512u);
+                one = 1u;
+                if (nvme_io_blocks(nlba, &one, s_rmw_blk, 1, sec_bytes) != 0) return -1;
+            }
+            p += (size_t)take * 512u;
+            lba512 += take;
+            count512 -= take;
+            continue;
+        }
+
         uint64_t lba = lba512 / per;
         uint32_t avail = count512 / per;
-        if (avail == 0) return -1;
-
         uint32_t max_blocks = g_max_xfer / sec_bytes;
         if (max_blocks == 0) max_blocks = 1;
         uint32_t blocks = (avail < max_blocks) ? avail : max_blocks;
-        uint32_t chunk_bytes = blocks * sec_bytes;
 
-        uint32_t s[16];
-        g_io_cid = (uint16_t)((g_io_cid + 1u) & 0xFFFFu);
-        nvme_mk_sqe(s, write ? 0x01 : 0x02, g_io_cid);
-        s[1] = g_nsid;
-        s[10] = (uint32_t)(lba & 0xFFFFFFFFu);
-        s[11] = (uint32_t)(lba >> 32);
-        s[12] = (blocks - 1u) & 0xFFFFu;
+        if (nvme_io_blocks(lba, &blocks, p, write, sec_bytes) != 0) return -1;
 
-        if (nvme_fill_prp(s, p, chunk_bytes) == 0) {
-            if (nvme_io(s) != 0) return -1;
-        } else {
-            /* Hizasiz veya haritasiz tampon: 64 KiB bounce yedegi */
-            uint32_t b_max = NVME_BOUNCE_SZ / sec_bytes;
-            if (b_max == 0) b_max = 1;
-            if (blocks > b_max) {
-                blocks = b_max;
-                chunk_bytes = blocks * sec_bytes;
-                s[12] = (blocks - 1u) & 0xFFFFu;
-            }
-            if (nvme_fill_prp(s, s_bounce, chunk_bytes) != 0) return -1;
-            if (write) memcpy(s_bounce, p, chunk_bytes);
-            if (nvme_io(s) != 0) return -1;
-            if (!write) memcpy(p, s_bounce, chunk_bytes);
-        }
-
-        p += chunk_bytes;
-        lba512 += chunk_bytes / 512u;
-        count512 -= chunk_bytes / 512u;
+        uint32_t done512 = blocks * per;
+        p += (size_t)done512 * 512u;
+        lba512 += done512;
+        count512 -= done512;
     }
     return 0;
 }

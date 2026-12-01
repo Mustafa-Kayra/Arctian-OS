@@ -54,7 +54,10 @@ static uint64_t  s_pcspk_start_ms;
 static uint32_t  s_pcspk_dur_ms;
 
 /* Non-blocking S16_LE stereo ring buffer for /dev/dsp streaming */
+static spinlock_t s_audio_lock;
 static spinlock_t s_stream_lock;
+static void audio_stop_locked(void);
+static void audio_service_locked(void);
 static uint8_t   *s_stream_ring;
 static uint32_t   s_stream_head;
 static uint32_t   s_stream_tail;
@@ -105,10 +108,15 @@ static void pcspk_tone(uint32_t hz) {
 
 static uint32_t audio_stream_pull_s16(void *dst, uint32_t max_bytes, void *ctx) {
     (void)ctx;
-    if (!dst || max_bytes < 4u || !s_stream_ring) return 0u;
+    if (!dst || max_bytes < 4u) return 0u;
     uint8_t *out = (uint8_t *)dst;
     uint64_t fl = sched_irq_save();
     spin_lock(&s_stream_lock);
+    if (!s_stream_open || !s_stream_ring) {
+        spin_unlock(&s_stream_lock);
+        sched_irq_restore(fl);
+        return 0u;
+    }
     uint32_t avail = s_stream_count & ~3u;
     uint32_t cap = max_bytes & ~3u;
     uint32_t take = (avail < cap) ? avail : cap;
@@ -148,7 +156,7 @@ static void pcspk_service(void) {
     }
     uint64_t elapsed = clock_ms() - s_pcspk_start_ms;
     if (elapsed >= s_pcspk_dur_ms) {
-        audio_stop();
+        audio_stop_locked();
         return;
     }
     uint32_t frame_bytes = (uint32_t)((s_bits / 8) * s_channels);
@@ -288,6 +296,8 @@ int audio_present(void) { return s_ready; }
 
 int audio_is_playing(void) {
     if (!s_ready) return 0;
+    uint64_t fl = sched_irq_save();
+    spin_lock(&s_audio_lock);
     if (s_backend == AUDIO_BACKEND_HDA) {
         hda_poll();
         s_playing = hda_playing() ? 1 : 0;
@@ -295,7 +305,10 @@ int audio_is_playing(void) {
         virtio_snd_poll();
         s_playing = virtio_snd_playing() ? 1 : 0;
     }
-    return s_playing;
+    int r = s_playing;
+    spin_unlock(&s_audio_lock);
+    sched_irq_restore(fl);
+    return r;
 }
 
 int audio_volume(void) { return s_volume; }
@@ -311,7 +324,7 @@ uint32_t audio_sample_rate(void) {
     }
 }
 
-void audio_service(void) {
+static void audio_service_locked(void) {
     if (!s_ready) return;
     if (!s_playing) {
         if (s_backend == AUDIO_BACKEND_HDA) hda_poll();
@@ -320,11 +333,11 @@ void audio_service(void) {
     switch (s_backend) {
         case AUDIO_BACKEND_HDA:
             hda_poll();
-            if (!hda_playing()) audio_stop();
+            if (!hda_playing()) audio_stop_locked();
             break;
         case AUDIO_BACKEND_VIRTIO_SND:
             virtio_snd_poll();
-            if (!virtio_snd_playing()) audio_stop();
+            if (!virtio_snd_playing()) audio_stop_locked();
             break;
         case AUDIO_BACKEND_AC97:
             ac97_service();
@@ -337,7 +350,16 @@ void audio_service(void) {
     }
 }
 
-void audio_stop(void) {
+void audio_service(void) {
+    if (!s_ready) return;
+    uint64_t fl = sched_irq_save();
+    spin_lock(&s_audio_lock);
+    audio_service_locked();
+    spin_unlock(&s_audio_lock);
+    sched_irq_restore(fl);
+}
+
+static void audio_stop_locked(void) {
     s_playing = 0;
     s_started = 0;
     s_count = 0;
@@ -362,7 +384,6 @@ void audio_stop(void) {
         s_conv_buf = 0;
     }
 
-    uint64_t fl = sched_irq_save();
     spin_lock(&s_stream_lock);
     s_stream_open = 0;
     s_stream_started = 0;
@@ -372,13 +393,22 @@ void audio_stop(void) {
     uint8_t *ring_free = s_stream_ring;
     s_stream_ring = 0;
     spin_unlock(&s_stream_lock);
-    sched_irq_restore(fl);
     if (ring_free) kfree(ring_free);
+}
+
+void audio_stop(void) {
+    uint64_t fl = sched_irq_save();
+    spin_lock(&s_audio_lock);
+    audio_stop_locked();
+    spin_unlock(&s_audio_lock);
+    sched_irq_restore(fl);
 }
 
 int audio_set_volume(int percent) {
     if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
+    uint64_t fl = sched_irq_save();
+    spin_lock(&s_audio_lock);
     s_volume = percent;
     if (s_ready) {
         switch (s_backend) {
@@ -391,6 +421,8 @@ int audio_set_volume(int percent) {
             default: break;
         }
     }
+    spin_unlock(&s_audio_lock);
+    sched_irq_restore(fl);
     return percent;
 }
 
@@ -443,7 +475,9 @@ int audio_play_wav(const void *data, uint32_t len) {
     if (rate == 0u) rate = 44100u;
     if (pcmlen == 0u) { s_err = "bos ses verisi"; return -1; }
 
-    audio_stop();
+    uint64_t fl = sched_irq_save();
+    spin_lock(&s_audio_lock);
+    audio_stop_locked();
 
     s_src = pcm;
     s_src_len = pcmlen;
@@ -460,9 +494,19 @@ int audio_play_wav(const void *data, uint32_t len) {
             uint32_t frame_bytes = (uint32_t)((bits / 8u) * ch);
             uint32_t frames = pcmlen / frame_bytes;
             uint32_t out_bytes = frames * 4u;
-            if (out_bytes == 0u) { s_err = "bos ses verisi"; return -1; }
+            if (out_bytes == 0u) {
+                spin_unlock(&s_audio_lock);
+                sched_irq_restore(fl);
+                s_err = "bos ses verisi";
+                return -1;
+            }
             s_conv_buf = (uint8_t *)kmalloc(out_bytes);
-            if (!s_conv_buf) { s_err = "ses tamponu bellek yetersiz"; return -1; }
+            if (!s_conv_buf) {
+                spin_unlock(&s_audio_lock);
+                sched_irq_restore(fl);
+                s_err = "ses tamponu bellek yetersiz";
+                return -1;
+            }
             uint32_t n = convert_into(s_conv_buf, out_bytes);
             play_ptr = s_conv_buf;
             play_bytes = n;
@@ -472,11 +516,15 @@ int audio_play_wav(const void *data, uint32_t len) {
                  ? hda_play_pcm(play_ptr, play_bytes, rate)
                  : virtio_snd_play_pcm(play_ptr, play_bytes, rate);
         if (rc != 0) {
-            audio_stop();
+            audio_stop_locked();
+            spin_unlock(&s_audio_lock);
+            sched_irq_restore(fl);
             s_err = "ses akisi baslatilamadi";
             return -1;
         }
         s_playing = 1;
+        spin_unlock(&s_audio_lock);
+        sched_irq_restore(fl);
         return 0;
     }
 
@@ -493,7 +541,9 @@ int audio_play_wav(const void *data, uint32_t len) {
         s_started = 0;
         s_playing = 1;
 
-        audio_service();
+        audio_service_locked();
+        spin_unlock(&s_audio_lock);
+        sched_irq_restore(fl);
         return 0;
     }
 
@@ -503,9 +553,13 @@ int audio_play_wav(const void *data, uint32_t len) {
         s_pcspk_start_ms = clock_ms();
         s_playing = 1;
         pcspk_service();
+        spin_unlock(&s_audio_lock);
+        sched_irq_restore(fl);
         return 0;
     }
 
+    spin_unlock(&s_audio_lock);
+    sched_irq_restore(fl);
     return -1;
 }
 
@@ -517,15 +571,19 @@ int audio_stream_open(uint32_t rate, int channels, int bits) {
     if (channels != 1 && channels != 2) channels = 2;
     if (bits != 8 && bits != 16) bits = 16;
 
-    if (s_stream_open && !s_stream_started && s_stream_ring) {
+    {
         uint64_t fl = sched_irq_save();
         spin_lock(&s_stream_lock);
-        s_stream_rate = rate;
-        s_stream_ch = channels;
-        s_stream_bits = bits;
+        if (s_stream_open && !s_stream_started && s_stream_ring) {
+            s_stream_rate = rate;
+            s_stream_ch = channels;
+            s_stream_bits = bits;
+            spin_unlock(&s_stream_lock);
+            sched_irq_restore(fl);
+            return 0;
+        }
         spin_unlock(&s_stream_lock);
         sched_irq_restore(fl);
-        return 0;
     }
 
     audio_stop();
@@ -536,6 +594,7 @@ int audio_stream_open(uint32_t rate, int channels, int bits) {
 
     uint64_t fl = sched_irq_save();
     spin_lock(&s_stream_lock);
+    uint8_t *old_ring = s_stream_ring;
     s_stream_ring = ring;
     s_stream_head = 0;
     s_stream_tail = 0;
@@ -547,6 +606,7 @@ int audio_stream_open(uint32_t rate, int channels, int bits) {
     s_stream_started = 0;
     spin_unlock(&s_stream_lock);
     sched_irq_restore(fl);
+    if (old_ring) kfree(old_ring);
     return 0;
 }
 
@@ -578,15 +638,24 @@ static int audio_stream_start_backend(void) {
 }
 
 int audio_stream_write(const void *data, uint32_t bytes) {
-    if (!s_ready || !s_stream_open || !data || !s_stream_ring) return -1;
+    if (!s_ready || !data) return -1;
     if (bytes == 0u) return 0;
 
     const uint8_t *in = (const uint8_t *)data;
-    uint32_t frame_in = (uint32_t)((s_stream_bits / 8) * s_stream_ch);
-    if (frame_in == 0u) return -1;
 
     uint64_t fl = sched_irq_save();
     spin_lock(&s_stream_lock);
+    if (!s_stream_open || !s_stream_ring) {
+        spin_unlock(&s_stream_lock);
+        sched_irq_restore(fl);
+        return -1;
+    }
+    uint32_t frame_in = (uint32_t)((s_stream_bits / 8) * s_stream_ch);
+    if (frame_in == 0u) {
+        spin_unlock(&s_stream_lock);
+        sched_irq_restore(fl);
+        return -1;
+    }
     uint32_t free_bytes = AUDIO_STREAM_RING_BYTES - s_stream_count;
     uint32_t max_frames = free_bytes / 4u;
     uint32_t in_frames = bytes / frame_in;
@@ -632,9 +701,19 @@ int audio_stream_write(const void *data, uint32_t bytes) {
     sched_irq_restore(fl);
 
     if (!started && cur_cnt > 0u) {
-        if (audio_stream_start_backend() != 0) return -1;
-    }
-    if (s_stream_started) {
+        uint64_t afl = sched_irq_save();
+        spin_lock(&s_audio_lock);
+        int rc = 0;
+        if (s_stream_open && !s_stream_started) {
+            rc = audio_stream_start_backend();
+        }
+        if (rc == 0 && s_stream_started) {
+            audio_service_locked();
+        }
+        spin_unlock(&s_audio_lock);
+        sched_irq_restore(afl);
+        if (rc != 0) return -1;
+    } else if (started) {
         audio_service();
     }
     return (int)(take_frames * frame_in);
@@ -734,6 +813,7 @@ int audio_power_v11_selftest(void) {
 int audio_init(void) {
     s_ready = 0;
     s_backend = AUDIO_BACKEND_NONE;
+    spin_init(&s_audio_lock);
     spin_init(&s_stream_lock);
 
     if (hda_init() == 0) {

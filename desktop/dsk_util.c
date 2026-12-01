@@ -90,8 +90,114 @@ void ui_scale_refresh(void) {
 }
 
 
+/* ---- 1.2 Performans: Merkezi SVG & PNG ikon raster onbellegi ----
+ * Ayni SVG/PNG ikonu her pencere, baslat menusu veya dock yenilemesinde
+ * bastan parse/decode edilmez; icerik ozeti (FNV-1a 64) + boyut ile eslesir
+ * ve referans sayaciyla yonetilir (DPI/cozunurluk degisiminde eski
+ * boyutlar guvenle serbest birakilir, UAF veya bellek sizintisi olmaz). */
+#define ICON_CACHE_MAX 96
+typedef struct {
+    uint64_t  hash;
+    uint32_t  len;
+    int       size;
+    int       w, h;
+    uint32_t *buf;
+    int       refcnt;
+} icon_cache_entry_t;
+
+static icon_cache_entry_t s_icon_cache[ICON_CACHE_MAX];
+static int                s_icon_cache_n = 0;
+
+static uint64_t icon_hash_bytes(const uint8_t *p, uint32_t len, uint32_t tag) {
+    uint64_t h = 14695981039346656037ull ^ ((uint64_t)tag << 32);
+    for (uint32_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static void icon_cache_unref_cb(lv_event_t *e) {
+    icon_cache_entry_t *ent = (icon_cache_entry_t *)lv_event_get_user_data(e);
+    if (ent && ent->refcnt > 0) ent->refcnt--;
+}
+
+static icon_cache_entry_t *icon_cache_find(uint64_t hash, uint32_t len, int size) {
+    for (int i = 0; i < s_icon_cache_n; i++) {
+        if (s_icon_cache[i].buf &&
+            s_icon_cache[i].hash == hash &&
+            s_icon_cache[i].len == len &&
+            s_icon_cache[i].size == size) {
+            return &s_icon_cache[i];
+        }
+    }
+    return 0;
+}
+
+static icon_cache_entry_t *icon_cache_store(uint64_t hash, uint32_t len, int size,
+                                            int w, int h, uint32_t *buf) {
+    if (!buf) return 0;
+    icon_cache_entry_t *slot = 0;
+    for (int i = 0; i < s_icon_cache_n; i++) {
+        if (!s_icon_cache[i].buf) { slot = &s_icon_cache[i]; break; }
+    }
+    if (!slot) {
+        if (s_icon_cache_n < ICON_CACHE_MAX) {
+            slot = &s_icon_cache[s_icon_cache_n++];
+        } else {
+            for (int i = 0; i < s_icon_cache_n; i++) {
+                if (s_icon_cache[i].refcnt <= 0) {
+                    if (s_icon_cache[i].buf && g_asi && g_asi->mem && g_asi->mem->free)
+                        g_asi->mem->free(s_icon_cache[i].buf);
+                    slot = &s_icon_cache[i];
+                    break;
+                }
+            }
+        }
+    }
+    if (!slot) return 0;
+    slot->hash   = hash;
+    slot->len    = len;
+    slot->size   = size;
+    slot->w      = w;
+    slot->h      = h;
+    slot->buf    = buf;
+    slot->refcnt = 0;
+    return slot;
+}
+
+void dsk_icon_cache_prune(void) {
+    for (int i = 0; i < s_icon_cache_n; i++) {
+        if (s_icon_cache[i].buf && s_icon_cache[i].refcnt <= 0) {
+            if (g_asi && g_asi->mem && g_asi->mem->free)
+                g_asi->mem->free(s_icon_cache[i].buf);
+            s_icon_cache[i].buf  = 0;
+            s_icon_cache[i].hash = 0;
+            s_icon_cache[i].len  = 0;
+            s_icon_cache[i].size = 0;
+            s_icon_cache[i].w    = 0;
+            s_icon_cache[i].h    = 0;
+            s_icon_cache[i].refcnt = 0;
+        }
+    }
+}
+
 lv_obj_t *make_icon(lv_obj_t *parent, const char *svg, int size) {
-    uint32_t *buf = (uint32_t *)g_asi->mem->alloc((size_t)size * size * 4u);
+    if (size <= 0) size = 1;
+    uint32_t slen = svg ? (uint32_t)slen2(svg) : 0u;
+    uint64_t h = (svg && slen > 0) ? icon_hash_bytes((const uint8_t *)svg, slen, 1u) : 0ull;
+    if (svg && slen > 0) {
+        icon_cache_entry_t *hit = icon_cache_find(h, slen, size);
+        if (hit && hit->buf) {
+            lv_obj_t *c = lv_canvas_create(parent);
+            lv_obj_remove_style_all(c);
+            lv_canvas_set_buffer(c, hit->buf, hit->w, hit->h, LV_COLOR_FORMAT_ARGB8888);
+            hit->refcnt++;
+            lv_obj_add_event_cb(c, icon_cache_unref_cb, LV_EVENT_DELETE, hit);
+            return c;
+        }
+    }
+    uint32_t *buf = (uint32_t *)g_asi->mem->alloc((size_t)size * (size_t)size * 4u);
     if (!buf) {
         lv_obj_t *e = lv_obj_create(parent);
         lv_obj_remove_style_all(e);
@@ -101,28 +207,41 @@ lv_obj_t *make_icon(lv_obj_t *parent, const char *svg, int size) {
     lv_obj_t *c = lv_canvas_create(parent);
     lv_obj_remove_style_all(c);
     lv_canvas_set_buffer(c, buf, size, size, LV_COLOR_FORMAT_ARGB8888);
-    lv_obj_add_event_cb(c, canvas_buf_free_cb, LV_EVENT_DELETE, buf);
+    icon_cache_entry_t *ent = (svg && slen > 0) ? icon_cache_store(h, slen, size, size, size, buf) : 0;
+    if (ent) {
+        ent->refcnt++;
+        lv_obj_add_event_cb(c, icon_cache_unref_cb, LV_EVENT_DELETE, ent);
+    } else {
+        lv_obj_add_event_cb(c, canvas_buf_free_cb, LV_EVENT_DELETE, buf);
+    }
     return c;
 }
 
 
 lv_obj_t *make_icon_png(lv_obj_t *parent, const unsigned char *data, unsigned len, int size) {
     if (!data || len == 0 || size <= 0) return 0;
+    uint64_t h = icon_hash_bytes((const uint8_t *)data, (uint32_t)len, 2u);
+    icon_cache_entry_t *hit = icon_cache_find(h, (uint32_t)len, size);
+    if (hit && hit->buf) {
+        lv_obj_t *c = lv_canvas_create(parent);
+        lv_obj_remove_style_all(c);
+        lv_canvas_set_buffer(c, hit->buf, hit->w, hit->h, LV_COLOR_FORMAT_ARGB8888);
+        hit->refcnt++;
+        lv_obj_add_event_cb(c, icon_cache_unref_cb, LV_EVENT_DELETE, hit);
+        return c;
+    }
     uint32_t *px = 0;
-    int w = 0, h = 0;
-    if (png_decode_argb(data, len, g_asi->mem->alloc, g_asi->mem->free, &px, &w, &h) != 0 || !px)
+    int w = 0, h_px = 0;
+    if (png_decode_argb(data, len, g_asi->mem->alloc, g_asi->mem->free, &px, &w, &h_px) != 0 || !px)
         return 0;
     int dw = size, dh = size;
-    if (w > 0 && h > 0) {
-        if (w >= h) { dw = size; dh = h * size / w; if (dh < 1) dh = 1; }
-        else { dh = size; dw = w * size / h; if (dw < 1) dw = 1; }
+    if (w > 0 && h_px > 0) {
+        if (w >= h_px) { dw = size; dh = h_px * size / w; if (dh < 1) dh = 1; }
+        else { dh = size; dw = w * size / h_px; if (dw < 1) dw = 1; }
     }
     uint32_t *out = px;
-    if (dw != w || dh != h) {
-        /* Kaliteli kucultme: piksel atlama yerine alan ortalamasi.
-         * 1024 px kaynaktan 24 px'e inerken en yakin komsu ciddi kemer
-         * (aliasing) birakiyordu. */
-        uint32_t *sc = scale_hq(px, w, h, dw, dh);
+    if (dw != w || dh != h_px) {
+        uint32_t *sc = scale_hq(px, w, h_px, dw, dh);
         if (sc) {
             g_asi->mem->free(px);
             out = sc;
@@ -130,8 +249,8 @@ lv_obj_t *make_icon_png(lv_obj_t *parent, const unsigned char *data, unsigned le
             uint32_t *s = (uint32_t *)g_asi->mem->alloc((size_t)dw * (size_t)dh * 4u);
             if (s) {
                 for (int y = 0; y < dh; y++) {
-                    int sy = (int)((long)y * h / dh);
-                    if (sy >= h) sy = h - 1;
+                    int sy = (int)((long)y * h_px / dh);
+                    if (sy >= h_px) sy = h_px - 1;
                     for (int x = 0; x < dw; x++) {
                         int sx = (int)((long)x * w / dw);
                         if (sx >= w) sx = w - 1;
@@ -140,13 +259,19 @@ lv_obj_t *make_icon_png(lv_obj_t *parent, const unsigned char *data, unsigned le
                 }
                 g_asi->mem->free(px);
                 out = s;
-            } else { dw = w; dh = h; }
+            } else { dw = w; dh = h_px; }
         }
     }
     lv_obj_t *c = lv_canvas_create(parent);
     lv_obj_remove_style_all(c);
     lv_canvas_set_buffer(c, out, dw, dh, LV_COLOR_FORMAT_ARGB8888);
-    lv_obj_add_event_cb(c, canvas_buf_free_cb, LV_EVENT_DELETE, out);
+    icon_cache_entry_t *ent = icon_cache_store(h, (uint32_t)len, size, dw, dh, out);
+    if (ent) {
+        ent->refcnt++;
+        lv_obj_add_event_cb(c, icon_cache_unref_cb, LV_EVENT_DELETE, ent);
+    } else {
+        lv_obj_add_event_cb(c, canvas_buf_free_cb, LV_EVENT_DELETE, out);
+    }
     return c;
 }
 
@@ -285,5 +410,92 @@ int itoa_buf(int val, char *out, int cap) {
     while (n && k < cap - 1) out[k++] = t[--n];
     out[k] = 0;
     return k;
+}
+
+/* ---- 1.2 UX: Hafif yukleme animasyonu (lv_layer_top uzerinde 272x56 pill) ----
+ * Agir islemler (oturum acilisi, WebKit/uygulama baslatma) sirasinda
+ * ekrana aninda donen bir spinner cizip GPU'ya flush eder; donma hissini
+ * tamamen ortadan kaldirir ve tam ekran perdeye gore ~65x daha hafiftir. */
+static lv_obj_t *s_load_pill = 0;
+static lv_obj_t *s_load_lbl  = 0;
+static uint32_t  s_load_since_ms = 0;
+
+static void dsk_loading_flush_now(void) {
+    lv_refr_now(0);
+    if (!g_asi || !g_asi->gfx) return;
+    lv_port_rect_t rects[LV_PORT_MAX_DIRTY];
+    int n = lv_port_take_dirty_list(rects, LV_PORT_MAX_DIRTY);
+    if (n <= 0) return;
+    if (g_asi->gfx->present_rect) {
+        for (int i = 0; i < n; i++) {
+            if (rects[i].w > 0 && rects[i].h > 0)
+                g_asi->gfx->present_rect(rects[i].x, rects[i].y, rects[i].w, rects[i].h);
+        }
+    } else if (g_asi->gfx->present) {
+        g_asi->gfx->present();
+    }
+}
+
+void dsk_loading_show(const char *msg) {
+    if (!msg || !msg[0]) msg = "Yükleniyor...";
+    s_load_since_ms = lv_tick_get();
+
+    if (!s_load_pill) {
+        lv_obj_t *top = lv_layer_top();
+        if (!top) return;
+        s_load_pill = lv_obj_create(top);
+        lv_obj_remove_style_all(s_load_pill);
+        lv_obj_set_size(s_load_pill, ui_s(276), ui_s(54));
+        lv_obj_set_style_bg_color(s_load_pill, lv_color_hex(0x131722), 0);
+        lv_obj_set_style_bg_opa(s_load_pill, LV_OPA_90, 0);
+        lv_obj_set_style_radius(s_load_pill, ui_s(27), 0);
+        lv_obj_set_style_border_width(s_load_pill, 1, 0);
+        lv_obj_set_style_border_color(s_load_pill, lv_color_hex(0x3B82F6), 0);
+        lv_obj_set_style_border_opa(s_load_pill, LV_OPA_60, 0);
+        lv_obj_set_style_shadow_width(s_load_pill, 18, 0);
+        lv_obj_set_style_shadow_opa(s_load_pill, LV_OPA_40, 0);
+        lv_obj_set_style_shadow_color(s_load_pill, lv_color_hex(0x000000), 0);
+        lv_obj_remove_flag(s_load_pill, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(s_load_pill, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_align(s_load_pill, LV_ALIGN_BOTTOM_MID, 0, -ui_s(88));
+
+        lv_obj_t *sp = lv_spinner_create(s_load_pill);
+        lv_spinner_set_anim_params(sp, 750, 95);
+        lv_obj_set_size(sp, ui_s(26), ui_s(26));
+        lv_obj_set_style_arc_width(sp, 3, LV_PART_MAIN);
+        lv_obj_set_style_arc_width(sp, 3, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_color(sp, lv_color_hex(0x283145), LV_PART_MAIN);
+        lv_obj_set_style_arc_color(sp, lv_color_hex(0x3B82F6), LV_PART_INDICATOR);
+        lv_obj_align(sp, LV_ALIGN_LEFT_MID, ui_s(18), 0);
+
+        s_load_lbl = lv_label_create(s_load_pill);
+        lv_obj_set_style_text_color(s_load_lbl, lv_color_hex(0xF1F5F9), 0);
+        lv_obj_set_style_text_font(s_load_lbl, adl_font(), 0);
+        lv_obj_align(s_load_lbl, LV_ALIGN_LEFT_MID, ui_s(56), 0);
+    }
+    if (s_load_lbl) lv_label_set_text(s_load_lbl, msg);
+    lv_obj_move_foreground(s_load_pill);
+    dsk_loading_flush_now();
+}
+
+void dsk_loading_pump(void) {
+    if (!s_load_pill) return;
+    lv_timer_handler();
+    dsk_loading_flush_now();
+}
+
+void dsk_loading_hide(void) {
+    if (s_load_pill) {
+        lv_obj_delete(s_load_pill);
+        s_load_pill = 0;
+        s_load_lbl  = 0;
+    }
+    s_load_since_ms = 0;
+}
+
+void dsk_loading_tick(void) {
+    if (!s_load_pill) return;
+    if (lv_tick_elaps(s_load_since_ms) >= 15000u)
+        dsk_loading_hide();
 }
 

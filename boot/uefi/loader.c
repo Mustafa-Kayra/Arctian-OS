@@ -177,6 +177,7 @@ void gop_report(EFI_SYSTEM_TABLE *st) {
 }
 
 int g_uefi_livecd = 0;
+void fs_load_live_mods(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *st);
 
 /* --- firmware girisi ------------------------------------------------------*/
 EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *ST) {
@@ -201,11 +202,14 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *ST) {
     gop_report(ST);
     rsdp_find(ST);
     fs_load_kernel(ImageHandle, ST);
+    if (g_uefi_livecd)
+        fs_load_live_mods(ImageHandle, ST);
 
-    /* Canli ISO'dan acildiysa lib/media.c'nin CD yolunu (0x7100 byte0 == 2)
-     * secebilmesi icin magic=2 yazilir; kurulu diskte tam UEFI magic korunur. */
-    ui->magic = g_uefi_livecd ? 2u : ARCTIAN_UEFIINFO_MAGIC;
+    /* Magic her zaman korunur; canli ISO durumu flags uzerinden bildirilir. */
+    ui->magic = ARCTIAN_UEFIINFO_MAGIC;
     ui->struct_size = (uint32_t)sizeof(*ui);
+    if (g_uefi_livecd)
+        ui->flags |= ARCTIAN_UEFI_FLAG_LIVECD;
 
     serial_puts("ARCTIAN-UEFI-OK\r\n");  /* test isareti: ConOut'tan bagimsiz */
 

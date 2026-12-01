@@ -570,6 +570,29 @@ static bool inst_v7_copy_from_iso(int target, uint64_t part_base, uint64_t cap,
     return true;
 }
 
+static bool inst_v7_write_mem(int target, uint64_t part_base, uint64_t cap,
+                              inst_afs_v7_inode_t *inodes, uint32_t *count,
+                              uint32_t *data_next,
+                              const void *data, uint32_t size, const char *afs_path,
+                              uint32_t uid, uint32_t gid, uint32_t mode) {
+    if (!data || size == 0 || size > sizeof(chunk)) return false;
+    uint64_t total_secs = ((uint64_t)size + 511ULL) / 512ULL;
+    if ((uint64_t)(*data_next) + total_secs > cap) return false;
+
+    uint32_t dst_rel_lba = *data_next;
+    inst_zero(chunk, (size_t)(total_secs * 512ULL));
+    inst_copy(chunk, data, size);
+    if (blockdev_write(target, part_base + (uint64_t)dst_rel_lba, (uint32_t)total_secs, chunk) != 0)
+        return false;
+    if (blockdev_flush(target) != 0) return false;
+
+    if (!inst_v7_add_entry(inodes, count, afs_path, dst_rel_lba, (uint32_t)total_secs,
+                           size, uid, gid, mode, false))
+        return false;
+    *data_next += (uint32_t)total_secs;
+    return true;
+}
+
 static bool inst_populate_afs_v7(int target, uint64_t part_base, uint64_t part_secs,
                                  inst_prog_t *pr, bool *out_webkit_ok,
                                  inst_afs_v7_sb_t *out_sb, const char **err_out) {
@@ -626,28 +649,92 @@ static bool inst_populate_afs_v7(int target, uint64_t part_base, uint64_t part_s
     }
 
     if (iso_size("DEJAVU.TTF", &opt_sz) == 0 && opt_sz > 0) {
-        bool f1 = false, f2 = false;
-        if (!inst_v7_ensure_dir(inodes, &count, "C:/design/", 1000u, 1000u) ||
-            !inst_v7_ensure_dir(inodes, &count, "C:/design/font/", 1000u, 1000u) ||
-            !inst_v7_ensure_dir(inodes, &count, "C:/usr/", 1000u, 1000u) ||
+        bool f_dejavu = false;
+        if (!inst_v7_ensure_dir(inodes, &count, "C:/usr/", 1000u, 1000u) ||
             !inst_v7_ensure_dir(inodes, &count, "C:/usr/share/", 1000u, 1000u) ||
             !inst_v7_ensure_dir(inodes, &count, "C:/usr/share/fonts/", 1000u, 1000u)) {
             *err_out = "AFS yazı tipi dizinleri oluşturulamadı.";
             return false;
         }
         if (!inst_v7_copy_from_iso(target, part_base, cap, inodes, &count, &data_next,
-                                   "DEJAVU.TTF", "C:/design/font/DejaVuSans.ttf",
-                                   1000u, 1000u, 0644u, pr,
-                                   "Ek bileşenler kuruluyor...",
-                                   "Sistem yazı tipi kopyalanıyor (DejaVuSans.ttf)...",
-                                   &f1) ||
-            !inst_v7_copy_from_iso(target, part_base, cap, inodes, &count, &data_next,
                                    "DEJAVU.TTF", "C:/usr/share/fonts/DejaVuSans.ttf",
                                    1000u, 1000u, 0644u, pr,
                                    "Ek bileşenler kuruluyor...",
-                                   "Sistem yazı tipi kopyalanıyor (/usr/share/fonts)...",
-                                   &f2)) {
+                                   "Sistem yazı tipi kopyalanıyor (DejaVuSans.ttf)...",
+                                   &f_dejavu)) {
             *err_out = "DEJAVU.TTF kopyalanamadı.";
+            return false;
+        }
+    }
+
+    if (iso_size("UNIFONT.OTF", &opt_sz) == 0 && opt_sz > 0) {
+        bool f_uni = false;
+        if (!inst_v7_ensure_dir(inodes, &count, "C:/usr/", 1000u, 1000u) ||
+            !inst_v7_ensure_dir(inodes, &count, "C:/usr/share/", 1000u, 1000u) ||
+            !inst_v7_ensure_dir(inodes, &count, "C:/usr/share/fonts/", 1000u, 1000u)) {
+            *err_out = "AFS yedek yazı tipi dizinleri oluşturulamadı.";
+            return false;
+        }
+        if (!inst_v7_copy_from_iso(target, part_base, cap, inodes, &count, &data_next,
+                                   "UNIFONT.OTF", "C:/usr/share/fonts/Unifont.otf",
+                                   1000u, 1000u, 0644u, pr,
+                                   "Ek bileşenler kuruluyor...",
+                                   "CJK/Unicode yedek yazı tipi kopyalanıyor (Unifont.otf)...",
+                                   &f_uni)) {
+            *err_out = "UNIFONT.OTF kopyalanamadı.";
+            return false;
+        }
+    }
+
+    {
+        static const char k_fonts_conf[] =
+            "<?xml version=\"1.0\"?>\n"
+            "<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n"
+            "<fontconfig>\n"
+            "  <dir>/usr/share/fonts</dir>\n"
+            "  <cachedir>/tmp/fontconfig</cachedir>\n"
+            "  <alias><family>sans</family><prefer><family>sans-serif</family></prefer></alias>\n"
+            "  <alias><family>sans serif</family><prefer><family>sans-serif</family></prefer></alias>\n"
+            "  <alias><family>system ui</family><prefer><family>sans-serif</family></prefer></alias>\n"
+            "  <alias><family>system-ui</family><prefer><family>sans-serif</family></prefer></alias>\n"
+            "  <alias><family>mono</family><prefer><family>monospace</family></prefer></alias>\n"
+            "  <alias>\n"
+            "    <family>sans-serif</family>\n"
+            "    <prefer>\n"
+            "      <family>DejaVu Sans</family>\n"
+            "      <family>Unifont</family>\n"
+            "      <family>Noto Color Emoji</family>\n"
+            "    </prefer>\n"
+            "  </alias>\n"
+            "  <alias>\n"
+            "    <family>serif</family>\n"
+            "    <prefer>\n"
+            "      <family>DejaVu Sans</family>\n"
+            "      <family>Unifont</family>\n"
+            "      <family>Noto Color Emoji</family>\n"
+            "    </prefer>\n"
+            "  </alias>\n"
+            "  <alias>\n"
+            "    <family>monospace</family>\n"
+            "    <prefer>\n"
+            "      <family>DejaVu Sans</family>\n"
+            "      <family>Unifont</family>\n"
+            "      <family>Noto Color Emoji</family>\n"
+            "    </prefer>\n"
+            "  </alias>\n"
+            "  <match target=\"pattern\">\n"
+            "    <edit name=\"family\" mode=\"append\" binding=\"weak\">\n"
+            "      <string>DejaVu Sans</string>\n"
+            "      <string>Unifont</string>\n"
+            "    </edit>\n"
+            "  </match>\n"
+            "</fontconfig>\n";
+        if (!inst_v7_ensure_dir(inodes, &count, "C:/etc/", 0u, 0u) ||
+            !inst_v7_ensure_dir(inodes, &count, "C:/etc/fonts/", 0u, 0u) ||
+            !inst_v7_write_mem(target, part_base, cap, inodes, &count, &data_next,
+                               k_fonts_conf, (uint32_t)(sizeof(k_fonts_conf) - 1u),
+                               "C:/etc/fonts/fonts.conf", 0u, 0u, 0644u)) {
+            *err_out = "C:/etc/fonts/fonts.conf oluşturulamadı.";
             return false;
         }
     }
@@ -1263,11 +1350,19 @@ static bool perform_install(const inst_disk_t *disk, inst_scheme_t scheme,
     for (int m = 0; m < 3; m++) {
         uint32_t fsize = 0;
         uint8_t mhdr[512];
+        if (next_rel_lba >= (uint64_t)INST_AFS_BASE_LBA) {
+            *err_out = "Sistem modülleri ayrılan alanı aştı (AFS superblock taşması).";
+            return false;
+        }
         int64_t secs = copy_iso_to_disk(mods[m], target, part_base + next_rel_lba,
                                         &fsize, mhdr, false, 0, &pr,
                                         "Sistem imajı yazılıyor...", labels[m]);
         if (secs < 0 || next_rel_lba > 0xFFFFFFFFULL || (uint64_t)secs > 0xFFFFFFFFULL) {
             *err_out = "Sistem modülü kopyalanamadı (medya/disk hatası).";
+            return false;
+        }
+        if (next_rel_lba + (uint64_t)secs > (uint64_t)INST_AFS_BASE_LBA) {
+            *err_out = "Sistem modülleri ayrılan alanı aştı (AFS superblock taşması).";
             return false;
         }
         const amod_header_t *h = (const amod_header_t *)mhdr;
@@ -1462,7 +1557,9 @@ void install_main(void *arg) {
         if (iso_size("WEBKIT.ELF", &sz) == 0 && sz > 0)
             opt_secs += ((uint64_t)sz + 511ULL) / 512ULL;
         if (iso_size("DEJAVU.TTF", &sz) == 0 && sz > 0)
-            opt_secs += 2ULL * (((uint64_t)sz + 511ULL) / 512ULL);
+            opt_secs += ((uint64_t)sz + 511ULL) / 512ULL;
+        if (iso_size("UNIFONT.OTF", &sz) == 0 && sz > 0)
+            opt_secs += ((uint64_t)sz + 511ULL) / 512ULL;
         if (iso_size("CACERT.PEM", &sz) == 0 && sz > 0)
             opt_secs += ((uint64_t)sz + 511ULL) / 512ULL;
         static const char *wlf_iso[5] = {

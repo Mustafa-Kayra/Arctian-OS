@@ -8,14 +8,15 @@
 # donuyordu -> build.bat "hazir" diyor, ISO/imaj YENILENMIYORDU.
 .DEFAULT_GOAL := all
 
-NASM    = nasm
-CC      = gcc
-LD      = ld
-AR      = ar
-OBJCOPY = objcopy
+NASM    ?= nasm
+CC      ?= gcc
+LD      ?= ld
+AR      ?= ar
+OBJCOPY ?= objcopy
 ZIG     ?= zig
 RUSTC   ?= rustc
-QEMU    = qemu-system-x86_64
+QEMU    ?= qemu-system-x86_64
+OUT_DIR ?= build
 
 EXTRA_CFLAGS ?=
 
@@ -73,8 +74,8 @@ VERSION_CFLAGS := -DARCTIAN_VERSION_STR='"$(VERSION_STR)"'
 # (WSL -> Windows) yuzlerce dosyayi silmek make'i kilitliyordu. Artik her bayrak
 # kumesi kendi dizinini kullanir; gecis aninda silme islemi yoktur.
 FLAGS_HASH := $(shell printf '%s' '$(EXTRA_CFLAGS) $(VERSION_CFLAGS)' | md5sum | cut -c1-8)
-BUILD = build/obj-$(FLAGS_HASH)
-IMG_DIR = build
+BUILD = $(OUT_DIR)/obj-$(FLAGS_HASH)
+IMG_DIR = $(OUT_DIR)
 
 # -MMD -MP: header bagimlilik izleme — .h degisince ilgili .o otomatik yeniden
 # derlenir (yoksa eski nesneler yeni struct tanimiyla ABI uyumsuz kalir).
@@ -207,8 +208,11 @@ install:     $(BUILD)/install/install.bin
 kernel_plus: $(BUILD)/kernel_plus/kernel_plus.bin
 desktop:     $(BUILD)/desktop/desktop.bin
 
-pack: boot main_kernel install kernel_plus desktop
-	ARCTIAN_OBJ=$(BUILD) python3 tools/arctianpack.py
+HAS_PE_LD := $(findstring i386pep,$(shell $(LD) -V 2>/dev/null))
+PACK_EFI  := $(if $(HAS_PE_LD),efi,)
+
+pack: boot main_kernel install kernel_plus desktop $(PACK_EFI)
+	ARCTIAN_OBJ=$(BUILD) ARCTIAN_OUT_IMG=$(OUT_DIR)/arctian.img ARCTIAN_OUT_ISO=$(OUT_DIR)/arctian.iso ARCTIAN_UEFI_EFI=$(UEFI_EFI) python3 tools/arctianpack.py
 
 # 0.7: uygulama bicimi yalnizca .wlf. Eski .dpk hatti kaldirildi: paketler
 # desktop sembol ADRESLERINE mutlak linkleniyordu, bu yuzden desktop her
@@ -221,8 +225,8 @@ store-packs:
 debug:
 	rm -f $(BUILD)/desktop/main.o $(BUILD)/desktop/lock.o $(BUILD)/install/installer.o $(BUILD)/kernel_plus/init.o
 	$(MAKE) pack DEBUG=1
-	cp -f build/arctian.iso build/arctian-debug.iso
-	@echo "DEBUG ISO: build/arctian-debug.iso (kurulum + hesap olusturma atlandi)"
+	cp -f $(OUT_DIR)/arctian.iso $(OUT_DIR)/arctian-debug.iso
+	@echo "DEBUG ISO: $(OUT_DIR)/arctian-debug.iso (kurulum + hesap olusturma atlandi)"
 
 $(BUILD)/boot/stage1.bin: boot/stage1.asm
 	@mkdir -p $(dir $@)
@@ -235,6 +239,22 @@ $(BUILD)/boot/stage1_iso.bin: boot/stage1_iso.asm
 $(BUILD)/boot/stage2.bin: boot/stage2.asm
 	@mkdir -p $(dir $@)
 	$(NASM) -f bin -o $@ $<
+
+$(BUILD)/third_party/lvgl/src/draw/sw/%.o: third_party/lvgl/src/draw/sw/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(COMMON) -O3 $(INCLUDES) -c -o $@ $<
+
+$(BUILD)/lib/png.o: lib/png.c
+	@mkdir -p $(dir $@)
+	$(CC) $(COMMON) -O3 $(INCLUDES) -c -o $@ $<
+
+$(BUILD)/lib/svg.o: lib/svg.c
+	@mkdir -p $(dir $@)
+	$(CC) $(COMMON) -O3 $(INCLUDES) -c -o $@ $<
+
+$(BUILD)/desktop/wallpaper.o: desktop/wallpaper.c
+	@mkdir -p $(dir $@)
+	$(CC) $(COMMON) -O3 $(INCLUDES) -c -o $@ $<
 
 $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -373,7 +393,7 @@ $(LOGO_OBJ): $(BUILD)/desktop/assets/logo_data.c
 	@mkdir -p $(dir $@)
 	$(CC) $(COMMON) $(INCLUDES) -c -o $@ $<
 
-$(APPS_REG_C): FORCE tools/gen_apps.py
+$(APPS_REG_C): $(wildcard desktop/apps/*/app.json) $(wildcard desktop/apps/*/icon.*) tools/gen_apps.py
 	@mkdir -p $(dir $@)
 	ARCTIAN_OBJ=$(BUILD) python3 tools/gen_apps.py
 
@@ -423,10 +443,10 @@ $(BUILD)/desktop/desktop.bin: $(BUILD)/desktop/desktop.elf
 	$(OBJCOPY) -O binary $< $@
 
 qemu: pack
-	$(QEMU) -drive file=build/arctian.img,format=raw -m 512M -vga std -serial stdio -no-reboot
+	$(QEMU) -drive file=$(OUT_DIR)/arctian.img,format=raw -m 512M -vga std -serial stdio -no-reboot
 
 qemu-iso: pack
-	$(QEMU) -cdrom build/arctian.iso -boot d -m 512M -vga std -serial stdio -no-reboot
+	$(QEMU) -cdrom $(OUT_DIR)/arctian.iso -boot d -m 512M -vga std -serial stdio -no-reboot
 
 # --- UEFI onyukleyici (0.9, S1) -------------------------------------------
 # boot/uefi/*.c + *.asm -> PE/COFF. UEFI firmware'i Microsoft x64 ABI'sini
@@ -436,7 +456,7 @@ UEFI_SRCS  = $(wildcard $(UEFI_DIR)/*.c)
 UEFI_ASMS  = $(wildcard $(UEFI_DIR)/*.asm)
 UEFI_OBJS  = $(patsubst $(UEFI_DIR)/%.c,$(BUILD)/uefi/%.o,$(UEFI_SRCS)) \
              $(patsubst $(UEFI_DIR)/%.asm,$(BUILD)/uefi/%.o,$(UEFI_ASMS))
-UEFI_EFI   = build/uefi/BOOTX64.EFI
+UEFI_EFI   = $(OUT_DIR)/uefi/BOOTX64.EFI
 UEFI_CFLAGS = $(COMMON) -mabi=ms -fshort-wchar -I$(UEFI_DIR) -Iinclude/arctian
 
 $(BUILD)/uefi/%.o: $(UEFI_DIR)/%.c
@@ -483,14 +503,14 @@ test-net:
 	sh tests/net/run.sh
 
 test-isolation:
-	@test -f tests/wlf_isolation/run.sh || { echo "HATA: tests/wlf_isolation/run.sh yok (S5)"; exit 1; }
-	sh tests/wlf_isolation/run.sh
+	@test -f tests/isolation/run.sh || { echo "HATA: tests/isolation/run.sh yok (S5)"; exit 1; }
+	bash tests/isolation/run.sh
 
 test-smp:
 	@test -f tests/smp/run.sh || { echo "HATA: tests/smp/run.sh yok (S6)"; exit 1; }
 	sh tests/smp/run.sh
 
 clean:
-	rm -rf build
+	rm -rf $(OUT_DIR)
 
 

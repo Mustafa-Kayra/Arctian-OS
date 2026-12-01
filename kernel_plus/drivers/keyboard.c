@@ -12,22 +12,30 @@
 #include "clock.h"
 #include "mouse.h"
 #include "serial.h"
+#include "spinlock.h"
 
 /* USB HID poll kancasi (usb_hid.c yoksa zayif no-op) */
 __attribute__((weak)) void usb_hid_poll(void) { }
 
 /* USB HID'den gelen scancode'lari PS/2 handler'a iletmek icin */
-#define USB_SCANCODE_QUEUE_SIZE 32
+#define USB_SCANCODE_QUEUE_SIZE 128
 static uint8_t usb_scancode_queue[USB_SCANCODE_QUEUE_SIZE];
 static int usb_scancode_queue_head = 0;
 static int usb_scancode_queue_tail = 0;
 
 /* Klavye durumu */
+static bool lshift_pressed = false;
+static bool rshift_pressed = false;
 static bool shift_pressed = false;
+static bool lctrl_pressed = false;
+static bool rctrl_pressed = false;
 static bool ctrl_pressed = false;
 static bool alt_pressed = false;
 static bool caps_lock = false;
-static bool gui_pressed = false;
+static bool lwin_pressed = false;
+static bool rwin_pressed = false;
+static bool win_pressed = false;
+static bool win_chord_used = false;
 static bool altgr_pressed = false;  /* Right Alt (AltGr) */
 static bool extended_byte = false;  /* 0xE0 prefix handler */
 
@@ -92,10 +100,15 @@ static int s_hotkey_t = 0;
 static int s_hot_guard = 0;
 
 void keyboard_push_hotkey(int code) {
-    static uint64_t last_ms;
+    static uint64_t s_last_hk_ms[32];
+    if (code <= 0) return;
     uint64_t now = clock_ms();
-    if (now - last_ms < 400) return;
-    last_ms = now;
+    uint64_t cooldown = (code == 1 || (code >= 3 && code <= 8)) ? 50ull : 180ull;
+    if (code < 32) {
+        if (s_last_hk_ms[code] != 0 && (now - s_last_hk_ms[code]) < cooldown)
+            return;
+        s_last_hk_ms[code] = now;
+    }
     int next = (s_hotkey_h + 1) % 8;
     if (next == s_hotkey_t) return;
     s_hotkey_q[s_hotkey_h] = code;
@@ -111,6 +124,8 @@ int keyboard_pop_hotkey(void) {
 
 int keyboard_ctrl_down(void)  { return ctrl_pressed ? 1 : 0; }
 int keyboard_shift_down(void) { return shift_pressed ? 1 : 0; }
+int keyboard_alt_down(void)   { return alt_pressed ? 1 : 0; }
+int keyboard_win_down(void)   { return win_pressed ? 1 : 0; }
 
 /* Unicode codepoint -> legacy ASCII fallback (for legacy 8-bit callers) */
 static char kbd_cp_to_ascii(uint32_t cp) {
@@ -233,6 +248,21 @@ int keyboard_pop(void) {
             return (int)ev.codepoint;
         if (ev.ch != 0)
             return (int)(unsigned char)ev.ch;
+    }
+    return -1;
+}
+
+int keyboard_key_peek(void) {
+    keyboard_process_usb_queue();
+    int idx = keyboard_event_tail;
+    while (idx != keyboard_event_head) {
+        const keyboard_event_t *ev = &keyboard_event_queue[idx];
+        idx = (idx + 1) % KEYBOARD_EVENT_QUEUE_SIZE;
+        if (!ev->pressed) continue;
+        if (ev->codepoint != 0 && ev->codepoint < 0x80u)
+            return (int)ev->codepoint;
+        if (ev->ch != 0)
+            return (int)(unsigned char)ev->ch;
     }
     return -1;
 }
@@ -481,109 +511,128 @@ void keyboard_poll(void) {
     keyboard_process_usb_queue();
 }
 
-/* USB kuyrugundan scancode isle */
-void keyboard_process_usb_queue(void) {
-    while (usb_scancode_queue_tail != usb_scancode_queue_head) {
-        uint8_t scancode = usb_scancode_queue[usb_scancode_queue_tail];
-        usb_scancode_queue_tail = (usb_scancode_queue_tail + 1) % USB_SCANCODE_QUEUE_SIZE;
+/* Ortak scancode isleyici (PS/2 IRQ1 ve USB HID kuyrugu tarafindan paylasilir) */
+static void kbd_handle_scancode(uint8_t scancode, bool *ext_state) {
+    if (scancode == 0xE0u) {
+        *ext_state = true;
+        return;
+    }
 
-        if (scancode & KEY_RELEASED) {
-            scancode &= ~KEY_RELEASED;
+    if (scancode & KEY_RELEASED) {
+        scancode &= (uint8_t)~KEY_RELEASED;
+        s_hot_guard = 0;
+
+        if (*ext_state) {
+            *ext_state = false;
             switch (scancode) {
-                case 0x2A: case 0x36: shift_pressed = false; break;
-                case 0x1D: ctrl_pressed = false; break;
-                case 0x38: alt_pressed = false; break;
+                case 0x5B:
+                    lwin_pressed = false;
+                    win_pressed = lwin_pressed || rwin_pressed;
+                    if (!win_pressed) {
+                        if (!win_chord_used) keyboard_push_hotkey(30);
+                        win_chord_used = false;
+                    }
+                    return;
+                case 0x5C:
+                    rwin_pressed = false;
+                    win_pressed = lwin_pressed || rwin_pressed;
+                    if (!win_pressed) {
+                        if (!win_chord_used) keyboard_push_hotkey(30);
+                        win_chord_used = false;
+                    }
+                    return;
+                case 0x38:
+                    altgr_pressed = false;
+                    return;
+                case 0x1D:
+                    rctrl_pressed = false;
+                    ctrl_pressed = lctrl_pressed || rctrl_pressed;
+                    return;
+                case 0x48:
+                    keyboard_push_event_cp(KBD_KEY_UP, scancode, false);
+                    return;
+                case 0x50:
+                    keyboard_push_event_cp(KBD_KEY_DOWN, scancode, false);
+                    return;
+                case 0x4D:
+                    keyboard_push_event_cp(KBD_KEY_RIGHT, scancode, false);
+                    return;
+                case 0x4B:
+                    keyboard_push_event_cp(KBD_KEY_LEFT, scancode, false);
+                    return;
+                case 0x47:
+                    keyboard_push_event_cp(KBD_KEY_HOME, scancode, false);
+                    return;
+                case 0x4F:
+                    keyboard_push_event_cp(KBD_KEY_END, scancode, false);
+                    return;
+                case 0x53:
+                    keyboard_push_event_cp(KBD_KEY_DEL, scancode, false);
+                    return;
+                case 0x1C:
+                    keyboard_push_event_cp('\n', scancode, false);
+                    return;
+                case 0x35:
+                    keyboard_push_event_cp('/', scancode, false);
+                    return;
+                default:
+                    return;
             }
-            continue;
         }
 
         switch (scancode) {
-            case 0x2A: case 0x36: shift_pressed = true;  continue;
-            case 0x1D: ctrl_pressed = true;  continue;
-            case 0x38: alt_pressed = true;   continue;
-            case 0x3A: caps_lock = !caps_lock; continue;
+            case 0x2A:
+                lshift_pressed = false;
+                shift_pressed = lshift_pressed || rshift_pressed;
+                return;
+            case 0x36:
+                rshift_pressed = false;
+                shift_pressed = lshift_pressed || rshift_pressed;
+                return;
+            case 0x1D:
+                lctrl_pressed = false;
+                ctrl_pressed = lctrl_pressed || rctrl_pressed;
+                return;
+            case 0x38:
+                alt_pressed = false;
+                return;
+            case 0x3A:
+                return;
         }
 
         if (scancode < 128) {
             uint32_t cp = kbd_translate(s_layout, scancode,
                                         shift_pressed, altgr_pressed, caps_lock);
-            if (cp) keyboard_push_event_cp(cp, scancode, true);
-        }
-    }
-}
-
-/* Klavye interrupt handler (PS/2 + USB kuyrugu) */
-void keyboard_interrupt_handler(void) {
-    uint8_t status = inb(KEYBOARD_STATUS_PORT);
-
-    /* IRQ1 kuyruk onceligi yuzunden fare byte'i buraya dusmus olabilir */
-    if (status & 0x20) {
-        mouse_irq_handler();
-        return;
-    }
-    if (!(status & 0x01)) return;
-
-    uint8_t scancode = inb(KEYBOARD_DATA_PORT);
-
-    keyboard_process_usb_queue();
-
-    if (scancode == 0xE0) {
-        extended_byte = true;
-        return;
-    }
-
-    if (scancode & KEY_RELEASED) {
-        scancode &= ~KEY_RELEASED;
-
-        if (extended_byte) {
-            extended_byte = false;
-            if (scancode == 0x5B || scancode == 0x5C) {
-                gui_pressed = false;
-            } else if (scancode == 0x38) {
-                altgr_pressed = false;
-            } else if (scancode == 0x1D) {
-                ctrl_pressed = false;
-            } else if (scancode == 0x4B || scancode == 0x4D ||
-                       scancode == 0x48 || scancode == 0x50) {
-                s_hot_guard = 0;
-            }
-            return;
-        }
-
-        if (scancode == 0x0F || scancode == 0x14) s_hot_guard = 0;
-        switch (scancode) {
-            case 0x2A:
-            case 0x36:
-                shift_pressed = false;
-                break;
-            case 0x1D:
-                ctrl_pressed = false;
-                break;
-            case 0x38:
-                alt_pressed = false;
-                break;
+            if (cp) keyboard_push_event_cp(cp, scancode, false);
         }
         return;
     }
 
-    if (extended_byte) {
-        extended_byte = false;
+    if (*ext_state) {
+        *ext_state = false;
         switch (scancode) {
             case 0x5B:
+                if (!win_pressed) win_chord_used = false;
+                lwin_pressed = true;
+                win_pressed = true;
+                return;
             case 0x5C:
-                if (!gui_pressed) {
-                    gui_pressed = true;
-                    keyboard_push_hotkey(30);
-                }
+                if (!win_pressed) win_chord_used = false;
+                rwin_pressed = true;
+                win_pressed = true;
                 return;
             case 0x38:
+                if (win_pressed) win_chord_used = true;
                 altgr_pressed = true;
                 return;
             case 0x1D:
+                if (win_pressed) win_chord_used = true;
+                rctrl_pressed = true;
                 ctrl_pressed = true;
                 return;
             case 0x4B: case 0x4D: case 0x48: case 0x50:
-                if (ctrl_pressed && alt_pressed && !s_hot_guard) {
+                if (win_pressed) win_chord_used = true;
+                if (((ctrl_pressed && alt_pressed) || win_pressed) && !s_hot_guard) {
                     s_hot_guard = 1;
                     int hk = scancode == 0x4B ? 20 : scancode == 0x4D ? 21
                            : scancode == 0x48 ? 22 : 23;
@@ -596,31 +645,44 @@ void keyboard_interrupt_handler(void) {
                 else keyboard_push_event_cp(KBD_KEY_LEFT, scancode, true);
                 return;
             case 0x47:
+                if (win_pressed) win_chord_used = true;
                 keyboard_push_event_cp(KBD_KEY_HOME, scancode, true);
                 return;
             case 0x4F:
+                if (win_pressed) win_chord_used = true;
                 keyboard_push_event_cp(KBD_KEY_END, scancode, true);
                 return;
             case 0x53:
+                if (win_pressed) win_chord_used = true;
                 keyboard_push_event_cp(KBD_KEY_DEL, scancode, true);
                 return;
             case 0x1C:
+                if (win_pressed) win_chord_used = true;
                 keyboard_push_event_cp('\n', scancode, true);
                 return;
             case 0x35:
+                if (win_pressed) win_chord_used = true;
                 keyboard_push_event_cp('/', scancode, true);
                 return;
             default:
+                if (win_pressed) win_chord_used = true;
                 return;
         }
     }
 
+    if (win_pressed) win_chord_used = true;
+
     switch (scancode) {
         case 0x2A:
+            lshift_pressed = true;
+            shift_pressed = true;
+            return;
         case 0x36:
+            rshift_pressed = true;
             shift_pressed = true;
             return;
         case 0x1D:
+            lctrl_pressed = true;
             ctrl_pressed = true;
             return;
         case 0x38:
@@ -646,13 +708,14 @@ void keyboard_interrupt_handler(void) {
         keyboard_push_hotkey(9);
         return;
     }
-    if (ctrl_pressed && !alt_pressed) {
-        if (scancode == 0x2E) { keyboard_push_hotkey(3); return; }  /* Ctrl+C */
-        if (scancode == 0x2D) { keyboard_push_hotkey(4); return; }  /* Ctrl+X */
-        if (scancode == 0x2F) { keyboard_push_hotkey(5); return; }  /* Ctrl+V */
-        if (scancode == 0x1E) { keyboard_push_hotkey(6); return; }  /* Ctrl+A */
-        if (scancode == 0x2C) { keyboard_push_hotkey(7); return; }  /* Ctrl+Z */
-        if (scancode == 0x15) { keyboard_push_hotkey(8); return; }  /* Ctrl+Y */
+    if (ctrl_pressed && !alt_pressed && !altgr_pressed && !shift_pressed && scancode < 128) {
+        uint32_t base_cp = kbd_translate(s_layout, scancode, false, false, false);
+        if (base_cp == 'c') { keyboard_push_hotkey(3); return; }  /* Ctrl+C */
+        if (base_cp == 'x') { keyboard_push_hotkey(4); return; }  /* Ctrl+X */
+        if (base_cp == 'v') { keyboard_push_hotkey(5); return; }  /* Ctrl+V */
+        if (base_cp == 'a') { keyboard_push_hotkey(6); return; }  /* Ctrl+A */
+        if (base_cp == 'z') { keyboard_push_hotkey(7); return; }  /* Ctrl+Z */
+        if (base_cp == 'y') { keyboard_push_hotkey(8); return; }  /* Ctrl+Y */
     }
     if (ctrl_pressed && alt_pressed && !s_hot_guard) {
         if (scancode == 0x33) {
@@ -674,6 +737,35 @@ void keyboard_interrupt_handler(void) {
                                     shift_pressed, altgr_pressed, caps_lock);
         if (cp) keyboard_push_event_cp(cp, scancode, true);
     }
+}
+
+/* USB kuyrugundan scancode isle */
+void keyboard_process_usb_queue(void) {
+    static bool usb_ext = false;
+    uint64_t f = irq_save();
+    while (usb_scancode_queue_tail != usb_scancode_queue_head) {
+        uint8_t scancode = usb_scancode_queue[usb_scancode_queue_tail];
+        usb_scancode_queue_tail = (usb_scancode_queue_tail + 1) % USB_SCANCODE_QUEUE_SIZE;
+        kbd_handle_scancode(scancode, &usb_ext);
+    }
+    irq_restore(f);
+}
+
+/* Klavye interrupt handler (PS/2 + USB kuyrugu) */
+void keyboard_interrupt_handler(void) {
+    uint8_t status = inb(KEYBOARD_STATUS_PORT);
+
+    /* IRQ1 kuyruk onceligi yuzunden fare byte'i buraya dusmus olabilir */
+    if (status & 0x20) {
+        mouse_irq_handler();
+        return;
+    }
+    if (!(status & 0x01)) return;
+
+    uint8_t scancode = inb(KEYBOARD_DATA_PORT);
+
+    keyboard_process_usb_queue();
+    kbd_handle_scancode(scancode, &extended_byte);
 }
 
 void keyboard_push_char(char c) {

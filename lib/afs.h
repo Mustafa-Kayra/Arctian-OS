@@ -36,6 +36,8 @@ int         afs_count(void);
 void       *afs_create_handle(const char *name);
 void       *afs_find_handle(const char *name);
 int         afs_write_handle(void *h, const void *data, uint32_t size);
+int         afs_write_at(void *h, const void *buf, uint32_t len, uint32_t off);
+int         afs_truncate_handle(void *h, uint32_t new_size);
 uint32_t    afs_read_handle(void *h, void *buf, uint32_t size);
 uint32_t    afs_read_at(void *h, void *buf, uint32_t size, uint32_t off);
 int         afs_remove(const char *name);
@@ -62,6 +64,7 @@ int         afs_chown(const char *path, int uid, int gid);
 int         afs_stat(const char *path, asi_stat_t *out);
 int         afs_stat_handle(void *h, asi_stat_t *out);
 int         afs_rename(const char *from, const char *to);   /* 0/-1/-2/-3 */
+int         afs_rename_replace(const char *old_path, const char *new_path);
 int         afs_perm_selftest(void);
 
 /* Butunluk: metadata gunlugu (journal) + denetim (fsck) + geri kazanim. */
