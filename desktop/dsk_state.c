@@ -470,7 +470,8 @@ arctian_store_api_t g_store_api = {
     store_install, store_uninstall, store_launch, store_installed,
     store_installed_version, store_count_installed, store_installed_id,
     store_installed_title, store_installed_version_at, rebuild_shell_ui,
-    store_set_wallpaper, store_wallpaper_active, store_wallpaper_name
+    store_set_wallpaper, store_wallpaper_active, store_wallpaper_name,
+    store_is_system
 };
 
 arctian_store_api_t *arctian_store = &g_store_api;

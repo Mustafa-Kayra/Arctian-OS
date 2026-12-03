@@ -3,6 +3,31 @@
 Sürüm numarasının tek kaynağı [`version.json`](version.json)'dur; Makefile derleme
 anında okuyup `ARCTIAN_VERSION` olarak gömer.
 
+## 1.3 — Ring-3 `.wlf` Uygulama Mimarisi, 18 Bağımsız Araç & Uygulama, Arctian Shield & Masaüstü Performansı
+
+**Ring-3 `.wlf` Yürütülebilir Mimarisi & Geriye Dönük Uyumluluk (`include/arctian/wlf.h`, `main_kernel/wlf_user.c`, `desktop/wlf*.c`, `store/common/wlflib.py`)**
+
+- `WLF_FLAG_RING3_ELF` (`0x0400`) bayrağı ile `.wlf` paketleri doğrudan statik-PIE Ring-3 ELF64 ikilisi taşıyacak biçimde genişletildi; `wlf_user.c` Ring-3 bellek yalıtımı ve `wolf_bridge` köprüsü düzeltildi.
+- Mevcut yerleşik Ofis `.wlf` paketleri (`safak.wlf`, `murekkep.wlf`, `abakus.wlf`, `sahne.wlf`, `mercek.wlf`) için geriye dönük uyumluluk korundu.
+
+**18 Bağımsız Ring-3 `.wlf` Uygulaması & Taşınan Araçlar (`sdk/userland/`, `sdk/sdl/`, `sdk/doom/`, `tools/arctianpack.py`)**
+
+- **Masaüstü & Medya Uygulamaları:** Çok sekmeli Ring-3 POSIX kabuğu `terminal.wlf`, `dosya.wlf`, `metin.wlf`, `sistem.wlf`, `stb_image.h` ile PNG/JPG/GIF/BMP/TGA/PPM destekli `foto.wlf`, `dr_mp3`/`dr_wav` + `/dev/dsp` tabanlı `medya.wlf`, `takvim.wlf` ve `hesap.wlf`.
+- **Geliştirici & CLI Araçları:** `busybox.wlf`, `tcc.wlf`, `python.wlf` (MicroPython), `lua.wlf` (Lua 5.4.7), `sqlite3.wlf` (SQLite 3.54.1), `make.wlf` (GNU Make 4.4.1), `nano.wlf` ve Mbed TLS 3.6.2 ile HTTPS TLS 1.2/1.3 destekli `fetch.wlf`.
+- **Oyunlar & SDL2 Uyumluluk Katmanı:** `sdk/sdl/` içinde yeni `libarctian_sdl2.a` SDL2 uyumluluk katmanı, bunun üzerinde çalışan `raycaster.wlf` ve Pointer Lock + tam ekran destekli `doom.wlf` (`third_party/doomgeneric/`, `doom1.wad`).
+
+**Güvenlik, İzin Kapısı & Arctian Shield (`kernel_plus/system/av.{c,h}`, `lib/afs.c`, `desktop/consent.c`, `desktop/apps/settings/main.c`)**
+
+- **3 Katmanlı Sistem Uygulaması Silme Koruması:** `AFS_INODE_PROTECTED` (`0x02`) + `WLF_FLAG_SYSTEM` (`0x0800`) + masaüstü/Ayarlar/Dosya Yöneticisi arayüz koruması.
+- **Ring-3 POSIX İzin & Onay Kapısı:** `sec_consent_gate_proc()` + `consent_ask()` üzerinden dosya yolu (`SEC_T_PATH`), çalıştırma (`SEC_T_EXEC`) ve ağ (`SEC_T_NET`) erişimleri için thread-safe onay akışı.
+- **Arctian Shield Antivirüs:** EICAR test imzası, yıkıcı komut kalıpları, ELF64 `PT_LOAD` RWX sezgiseli, çalıştırma öncesi on-access denetim kapısı ve `C:/karantina/` karantina desteği.
+- **Ayarlar Koruma Kilidi:** Shield/güvenlik değişiklikleri için hesap parolası doğrulaması ve zorunlu 10 dakikalık (`600000 ms`) bekleme kilidi (`SHIELD_COOLDOWN_MS`).
+
+**Masaüstü UX & Performans (`kernel_plus/drivers/gpu_simd.c`, `desktop/port/lv_port.c`, `desktop/main.c`, `desktop/windows.c`, `desktop/taskbar.c`, `desktop/clock.c`)**
+
+- Kirli dikdörtgen (dirty-rect) SIMD VRAM blit iyileştirmesi (dikdörtgen başına tek `sfence`), uyarlanabilir ana döngü ve `clock_tick()` içinde `1000 ms` RTC okuma kısıtlaması.
+- Ring-3 pencere karelerinde 60 Hz frame coalescing, CPU-0 UI iş parçacığı önceliği, küçültülmüş imleç, üst çubukta Simge Durumuna Küçült/Büyüt/Kapat düğmeleri ve maksimize pencerelerde tek çubuklu görünüm.
+
 ## 1.2 — Gerçek PC Stabilizasyonu, 60 FPS Masaüstü, RO-ELF 3× RAM Diyeti, USB Tethering & Güvenli OTA
 
 **Boot, UEFI Live-USB RAMDisk & OVMF Çok Çekirdek (SMP) (`boot/`, `kernel_plus/system/`, `lib/media.c`)**

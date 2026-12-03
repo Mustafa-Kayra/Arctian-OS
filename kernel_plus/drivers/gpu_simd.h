@@ -19,6 +19,12 @@ void     gpu_simd_init(void);
 uint32_t    gpu_simd_caps(void);
 const char *gpu_simd_level_name(void);
 
+/* Explicit WC streaming store barrier (sfence when SSE2+ is active). */
+void gpu_simd_wc_fence(void);
+
+/* Non-temporal streaming copy to WC VRAM without trailing sfence (batch rows). */
+void gpu_simd_copy_wc_nofence(void *dst_vram, const void *src_bb, size_t bytes);
+
 /* Non-temporal streaming copy to WC VRAM (movntdq / vmovntdq + sfence). */
 void gpu_simd_copy_wc(void *dst_vram, const void *src_bb, size_t bytes);
 
@@ -27,6 +33,9 @@ void gpu_simd_copy_mem(void *dst, const void *src, size_t bytes);
 
 /* Fast 32-bit pixel fill into cached RAM (backbuffer). */
 void gpu_simd_fill32(uint32_t *dst, uint32_t color, size_t count);
+
+/* Fast non-temporal 32-bit pixel fill directly into WC VRAM without sfence. */
+void gpu_simd_fill32_wc_nofence(uint32_t *dst_vram, uint32_t color, size_t count);
 
 /* Fast non-temporal 32-bit pixel fill directly into WC VRAM + sfence. */
 void gpu_simd_fill32_wc(uint32_t *dst_vram, uint32_t color, size_t count);

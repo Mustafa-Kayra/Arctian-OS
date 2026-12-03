@@ -351,6 +351,47 @@ void show_error_window(const char *title, const char *msg) {
 }
 
 
+static int focus_win_by_prefix(const char *prefix) {
+    if (!prefix || !prefix[0]) return 0;
+    for (int j = 0; j < MAX_WINS; j++) {
+        winrec_t *r = g_recs[j];
+        if (!r || !r->win) continue;
+        int match = 1;
+        for (int k = 0; prefix[k]; k++) {
+            if (r->title[k] != prefix[k]) { match = 0; break; }
+        }
+        if (!match) continue;
+        if (r->ws != g_ws) workspace_switch(r->ws - g_ws);
+        if (lv_obj_has_flag(r->win, LV_OBJ_FLAG_HIDDEN))
+            lv_obj_remove_flag(r->win, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(r->win);
+        tb_adaptive_sync();
+        return 1;
+    }
+    return 0;
+}
+
+static int afs_elf_exists(const char *elf_path) {
+    if (!g_asi || !g_asi->fs || !elf_path || elf_path[0] != '/') return 0;
+    char afs_path[64];
+    afs_path[0] = 'C';
+    afs_path[1] = ':';
+    int o = 2;
+    for (int i = 0; elf_path[i] && o < (int)sizeof(afs_path) - 1; i++)
+        afs_path[o++] = elf_path[i];
+    afs_path[o] = 0;
+
+    asi_stat_t st;
+    if (g_asi->fs->stat && g_asi->fs->stat(afs_path, &st) == 0 &&
+        !st.is_dir && st.size >= 64u) {
+        return 1;
+    }
+    if (g_asi->fs->find && g_asi->fs->find(0, afs_path) != 0) {
+        return 1;
+    }
+    return 0;
+}
+
 void open_registry_app(int idx) {
     const arctian_app_t *pre = app_get(idx);
     if (pre && (pre->flags & ARCTIAN_APP_ENGINE)) {
@@ -389,6 +430,40 @@ void open_registry_app(int idx) {
             arctian_term_run(cmd);
             return;
         }
+        if (d->flags & WLF_FLAG_RING3_ELF) {
+            if (g_asi && g_asi->posix && g_asi->posix->spawn_elf_path && d->fname[0]) {
+                for (int j = 0; j < MAX_WINS; j++) {
+                    winrec_t *r = g_recs[j];
+                    if (!r || !r->win) continue;
+                    if ((d->title[0] && title_eq(r->title, d->title)) ||
+                        title_eq(r->title, d->id)) {
+                        if (lv_obj_has_flag(r->win, LV_OBJ_FLAG_HIDDEN))
+                            lv_obj_remove_flag(r->win, LV_OBJ_FLAG_HIDDEN);
+                        lv_obj_move_foreground(r->win);
+                        return;
+                    }
+                }
+                dsk_loading_show("Uygulama başlatılıyor...");
+                char tgt_buf[256];
+                char *r3_argv[3] = { d->fname, 0, 0 };
+                int r3_argc = 1;
+                if (arctian_open_target && arctian_open_target[0]) {
+                    int n = 0;
+                    for (; arctian_open_target[n] && n < (int)sizeof(tgt_buf) - 1; n++)
+                        tgt_buf[n] = arctian_open_target[n];
+                    tgt_buf[n] = 0;
+                    r3_argv[1] = tgt_buf;
+                    r3_argc = 2;
+                }
+                if (g_asi->posix->spawn_elf_path(d->fname, r3_argv, r3_argc) >= 0) {
+                    if (r3_argc > 1) arctian_open_target = "";
+                    return;
+                }
+                dsk_loading_hide();
+                show_error_window("Uygulama acilamadi", "Ring-3 ELF64 baslatilamadi.");
+                return;
+            }
+        }
     }
     /* Tek ornek kurali: ayni baslikli pencere zaten aciksa yenisi olusturmak
      * yerine gizliyi kaldirip on plana al (goreve cubuguyla ayni davranis;
@@ -406,41 +481,59 @@ void open_registry_app(int idx) {
         /* WPE WebKit tarayicisi (C:/webkit.elf) diskte mevcutsa dogrudan onu
          * baslat; yoksa temiz bir uyari penceresi goster. */
         if (title_eq(a0->name, "browser")) {
-            static const char *const kBrPrefix = "Arctian Browser";
-            for (int j = 0; j < MAX_WINS; j++) {
-                winrec_t *r = g_recs[j];
-                if (!r || !r->win) continue;
-                int match = 1;
-                for (int k = 0; kBrPrefix[k]; k++) {
-                    if (r->title[k] != kBrPrefix[k]) { match = 0; break; }
-                }
-                if (!match) continue;
-                if (r->ws != g_ws) workspace_switch(r->ws - g_ws);
-                if (lv_obj_has_flag(r->win, LV_OBJ_FLAG_HIDDEN))
-                    lv_obj_remove_flag(r->win, LV_OBJ_FLAG_HIDDEN);
-                lv_obj_move_foreground(r->win);
-                tb_adaptive_sync();
-                return;
-            }
-            if (g_asi && g_asi->fs && g_asi->posix && g_asi->posix->spawn_elf_path) {
-                asi_stat_t wst;
-                int have_wk = 0;
-                if (g_asi->fs->stat && g_asi->fs->stat("C:/webkit.elf", &wst) == 0 &&
-                    !wst.is_dir && wst.size >= 64u) {
-                    have_wk = 1;
-                } else if (g_asi->fs->find && g_asi->fs->find(0, "C:/webkit.elf") != 0) {
-                    have_wk = 1;
-                }
-                if (have_wk) {
-                    dsk_loading_show("Tarayıcı başlatılıyor...");
-                    char *wk_argv[2] = { "/webkit.elf", 0 };
-                    if (g_asi->posix->spawn_elf_path("/webkit.elf", wk_argv, 1) >= 0)
-                        return;
-                    dsk_loading_hide();
-                }
+            if (focus_win_by_prefix("Arctian Browser")) return;
+            if (g_asi && g_asi->posix && g_asi->posix->spawn_elf_path &&
+                afs_elf_exists("/webkit.elf")) {
+                dsk_loading_show("Tarayıcı başlatılıyor...");
+                char *wk_argv[2] = { "/webkit.elf", 0 };
+                if (g_asi->posix->spawn_elf_path("/webkit.elf", wk_argv, 1) >= 0)
+                    return;
+                dsk_loading_hide();
             }
             show_error_window("Tarayıcı", "Arctian Web Tarayıcısı (C:/webkit.elf) bulunamadı.");
             return;
+        }
+        /* Ring-3 izole .wlf masaustu uygulamalari: C:/apps/ uzerinde mevcutsa
+         * dogrudan spawn_elf_path ile ac; yoksa gomulu LVGL surumune dus. */
+        if (idx < arctian_app_count &&
+            g_asi && g_asi->fs && g_asi->posix && g_asi->posix->spawn_elf_path) {
+            static const struct {
+                const char *name;
+                const char *wlf;
+                const char *title_prefix;
+            } k_r3_apps[7] = {
+                { "terminal",    "/apps/terminal.wlf", "Terminal (Ring-3)" },
+                { "filemanager", "/apps/dosya.wlf",    "Dosya Yöneticisi (Ring-3)" },
+                { "metin",       "/apps/metin.wlf",    "Metin Düzenleyici (Ring-3)" },
+                { "taskmgr",     "/apps/sistem.wlf",   "Sistem İzleyici (Ring-3)" },
+                { "foto",        "/apps/foto.wlf",     "Fotoğraflar (Ring-3)" },
+                { "takvim",      "/apps/takvim.wlf",   "Takvim (Ring-3)" },
+                { "hesap",       "/apps/hesap.wlf",    "Hesap Makinesi (Ring-3)" },
+            };
+            for (int i = 0; i < 7; i++) {
+                if (!title_eq(a0->name, k_r3_apps[i].name)) continue;
+                if (!afs_elf_exists(k_r3_apps[i].wlf)) break;
+                if (focus_win_by_prefix(k_r3_apps[i].title_prefix)) return;
+
+                dsk_loading_show("Uygulama başlatılıyor...");
+                char tgt_buf[256];
+                char *r3_argv[3] = { (char *)k_r3_apps[i].wlf, 0, 0 };
+                int r3_argc = 1;
+                if (arctian_open_target && arctian_open_target[0]) {
+                    int n = 0;
+                    for (; arctian_open_target[n] && n < (int)sizeof(tgt_buf) - 1; n++)
+                        tgt_buf[n] = arctian_open_target[n];
+                    tgt_buf[n] = 0;
+                    r3_argv[1] = tgt_buf;
+                    r3_argc = 2;
+                }
+                if (g_asi->posix->spawn_elf_path(k_r3_apps[i].wlf, r3_argv, r3_argc) >= 0) {
+                    if (r3_argc > 1) arctian_open_target = "";
+                    return;
+                }
+                dsk_loading_hide();
+                break;
+            }
         }
     }
     if (idx >= arctian_app_count) {

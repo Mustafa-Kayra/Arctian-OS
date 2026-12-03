@@ -386,6 +386,12 @@ static void ws_dot_cb(lv_event_t *e) {
 static lv_obj_t *s_topbar = 0;
 static lv_obj_t *s_top_title = 0;
 static lv_obj_t *s_top_clock = 0;
+static lv_obj_t *s_top_rbtns[3];
+static lv_obj_t *s_top_wsep = 0;
+static lv_obj_t *s_top_wmin = 0;
+static lv_obj_t *s_top_wmax = 0;
+static lv_obj_t *s_top_wclose = 0;
+static int       s_top_wctrl_vis = -1;
 static int       s_top_mode = 0;
 static int       s_tb_locked = 0;
 static char      s_top_last_title[48];
@@ -397,6 +403,10 @@ int tb_topbar_height(void) {
     int h = dk_s(28);
     if (h < 24) h = 24;
     return h;
+}
+
+int tb_peek_active(void) {
+    return s_tb_peek ? 1 : 0;
 }
 
 void tb_topbar_set_clock(const char *txt) {
@@ -411,8 +421,67 @@ void tb_topbar_destroy(void) {
     }
     s_top_title = 0;
     s_top_clock = 0;
+    for (int i = 0; i < 3; i++) s_top_rbtns[i] = 0;
+    s_top_wsep = 0;
+    s_top_wmin = 0;
+    s_top_wmax = 0;
+    s_top_wclose = 0;
+    s_top_wctrl_vis = -1;
     s_top_mode = 0;
     s_top_last_title[0] = 0;
+}
+
+static void top_win_min_cb(lv_event_t *e)   { (void)e; win_active_minimize(); }
+static void top_win_max_cb(lv_event_t *e)   { (void)e; win_active_toggle_max(); }
+static void top_win_close_cb(lv_event_t *e) { (void)e; win_active_close(); }
+
+static int top_wctrl_w(void) {
+    int bw = dk_s(22);
+    if (bw < 20) bw = 20;
+    return bw;
+}
+
+static lv_obj_t *top_make_wctrl_btn(lv_obj_t *bar, int bw, int bh,
+                                    const char *svg, int isz,
+                                    uint32_t hov_col, uint32_t hov_opa,
+                                    uint32_t prs_col, uint32_t prs_opa,
+                                    int rx, lv_event_cb_t cb) {
+    lv_obj_t *b = lv_obj_create(bar);
+    lv_obj_remove_style_all(b);
+    lv_obj_set_size(b, bw, bh);
+    lv_obj_set_style_radius(b, dk_s(5), 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(hov_col), 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(hov_col), LV_STATE_HOVERED);
+    lv_obj_set_style_bg_opa(b, (lv_opa_t)hov_opa, LV_STATE_HOVERED);
+    lv_obj_set_style_bg_color(b, lv_color_hex(prs_col), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(b, (lv_opa_t)prs_opa, LV_STATE_PRESSED);
+    lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_align(b, LV_ALIGN_RIGHT_MID, -rx, 0);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, 0);
+    lv_obj_t *ic = make_icon(b, svg, isz);
+    if (ic) lv_obj_center(ic);
+    return b;
+}
+
+static void tb_topbar_sync_wctrl(void) {
+    if (!s_topbar) return;
+    int vis = win_has_visible_active() ? 1 : 0;
+    if (vis == s_top_wctrl_vis) return;
+    s_top_wctrl_vis = vis;
+    lv_obj_t *objs[4] = { s_top_wmin, s_top_wmax, s_top_wclose, s_top_wsep };
+    for (int i = 0; i < 4; i++) {
+        if (!objs[i]) continue;
+        if (vis) lv_obj_remove_flag(objs[i], LV_OBJ_FLAG_HIDDEN);
+        else     lv_obj_add_flag(objs[i], LV_OBJ_FLAG_HIDDEN);
+    }
+    int bw = top_wctrl_w();
+    int base_rx = vis ? (dk_s(6) + 3 * bw + 2 * dk_s(2) + dk_s(12)) : dk_s(8);
+    for (int i = 0; i < 3; i++) {
+        if (s_top_rbtns[i])
+            lv_obj_align(s_top_rbtns[i], LV_ALIGN_RIGHT_MID, -(base_rx + i * dk_s(30)), 0);
+    }
 }
 
 void tb_topbar_set_locked(int locked) {
@@ -439,6 +508,12 @@ void tb_reset_objects(void) {
     s_topbar = 0;
     s_top_title = 0;
     s_top_clock = 0;
+    for (int i = 0; i < 3; i++) s_top_rbtns[i] = 0;
+    s_top_wsep = 0;
+    s_top_wmin = 0;
+    s_top_wmax = 0;
+    s_top_wclose = 0;
+    s_top_wctrl_vis = -1;
     s_top_mode = 0;
     s_tb_locked = 0;
     s_tb_peek = 0;
@@ -991,7 +1066,7 @@ void build_taskbar(lv_obj_t *scr) {
         lv_obj_set_style_text_font(s_top_clock, s_f_date ? s_f_date : adl_font(), 0);
         lv_obj_center(s_top_clock);
 
-        /* Sag: kompakt Hizli Ayarlar, Bildirim, Wi-Fi simgeleri */
+        /* Sag: kompakt Hizli Ayarlar, Bildirim, Wi-Fi simgeleri + pencere kontrolleri */
         static const struct { const char *svg; lv_event_cb_t cb; int rx; } rbtns[3] = {
             { SVG_DK_SLIDERS, tb_qs_cb,   8  },
             { SVG_DK_BELL,    tb_bell_cb, 38 },
@@ -1012,7 +1087,38 @@ void build_taskbar(lv_obj_t *scr) {
             lv_obj_add_event_cb(rb, rbtns[i].cb, LV_EVENT_CLICKED, 0);
             lv_obj_t *ic = make_icon(rb, rbtns[i].svg, dk_s(14));
             if (ic) lv_obj_center(ic);
+            s_top_rbtns[i] = rb;
         }
+        {
+            int bw = top_wctrl_w();
+            int bh = th - 4;
+            int gap = dk_s(2);
+            int pad = dk_s(6);
+            int isz = dk_s(11);
+            if (isz < 10) isz = 10;
+
+            s_top_wsep = lv_obj_create(s_topbar);
+            lv_obj_remove_style_all(s_top_wsep);
+            lv_obj_set_size(s_top_wsep, 1, th > 12 ? th - 10 : th - 6);
+            lv_obj_set_style_bg_color(s_top_wsep, lv_color_hex(DK_TEXT), 0);
+            lv_obj_set_style_bg_opa(s_top_wsep, DK_DIV_OPA, 0);
+            lv_obj_remove_flag(s_top_wsep, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_align(s_top_wsep, LV_ALIGN_RIGHT_MID, -(pad + 3 * bw + 2 * gap + dk_s(6)), 0);
+
+            s_top_wmin = top_make_wctrl_btn(
+                s_topbar, bw, bh, SVG_MIN, isz,
+                DK_TEXT, DK_HOVER_OPA, DK_TEXT, DK_PRESS_OPA,
+                pad + 2 * (bw + gap), top_win_min_cb);
+            s_top_wmax = top_make_wctrl_btn(
+                s_topbar, bw, bh, SVG_MAX, isz,
+                DK_TEXT, DK_HOVER_OPA, DK_TEXT, DK_PRESS_OPA,
+                pad + bw + gap, top_win_max_cb);
+            s_top_wclose = top_make_wctrl_btn(
+                s_topbar, bw, bh, SVG_CLOSE, isz,
+                0xC42B1C, LV_OPA_COVER, 0xA32216, LV_OPA_COVER,
+                pad, top_win_close_cb);
+        }
+        s_top_wctrl_vis = -1;
         s_top_mode = 0;
         s_top_last_title[0] = 0;
     }
@@ -1122,6 +1228,7 @@ static void tb_top_hide_done_cb(lv_anim_t *a) {
 
 void tb_adaptive_sync(void) {
     if (!g_taskbar || !s_topbar || s_tb_locked) return;
+    tb_topbar_sync_wctrl();
     int want_top = (win_max_active() || win_fs_active()) ? 1 : 0;
     int sh = g_asi->gfx->height();
     int th = tb_topbar_height();
@@ -1136,10 +1243,20 @@ void tb_adaptive_sync(void) {
 
     if (want_top == s_top_mode) {
         if (s_top_mode == 1 && !lv_obj_has_flag(s_topbar, LV_OBJ_FLAG_HIDDEN)) {
-            /* Ustbar her zaman maksimize pencerenin ustunde kalsin */
-            lv_obj_move_foreground(s_topbar);
-            if (g_start_menu && !lv_obj_has_flag(g_start_menu, LV_OBJ_FLAG_HIDDEN))
-                lv_obj_move_foreground(g_start_menu);
+            /* Ustbar her zaman maksimize pencerenin ustunde kalsin (zaten ustteyse dokunma) */
+            lv_obj_t *scr = lv_obj_get_parent(s_topbar);
+            uint32_t cnt = scr ? lv_obj_get_child_count(scr) : 0;
+            lv_obj_t *top_ch = (cnt > 0) ? lv_obj_get_child(scr, (int32_t)(cnt - 1u)) : 0;
+            int sm_vis = (g_start_menu && !lv_obj_has_flag(g_start_menu, LV_OBJ_FLAG_HIDDEN));
+            if (!sm_vis) {
+                if (top_ch != s_topbar) lv_obj_move_foreground(s_topbar);
+            } else {
+                lv_obj_t *second_ch = (cnt > 1) ? lv_obj_get_child(scr, (int32_t)(cnt - 2u)) : 0;
+                if (top_ch != g_start_menu || second_ch != s_topbar) {
+                    lv_obj_move_foreground(s_topbar);
+                    lv_obj_move_foreground(g_start_menu);
+                }
+            }
         }
         return;
     }
@@ -1218,8 +1335,19 @@ void tb_adaptive_sync(void) {
 void tb_poll(void) {
     if (g_tb_dirty) { g_tb_dirty = 0; tb_rebuild_icons(); }
     /* 1.2: tam ekran veya maksimize pencere varsa dock asagi inip ince
-     * ustbar gelir; pencere kapaninca/kuculunce ustbar yukari gidip dock doner. */
-    tb_adaptive_sync();
+     * ustbar gelir; surukleme/boyutlandirma sirasinda atlanir. */
+    if (!win_drag_is_active() && !win_resize_is_active()) {
+        static uint64_t s_tb_sync_ms = 0;
+        static winrec_t *s_tb_last_top = 0;
+        uint64_t now_ms = (g_asi && g_asi->time && g_asi->time->ticks_ms)
+                          ? g_asi->time->ticks_ms() : 0;
+        winrec_t *cur_top = winrec_top();
+        if (cur_top != s_tb_last_top || !now_ms || (now_ms - s_tb_sync_ms) >= 250u) {
+            s_tb_last_top = cur_top;
+            s_tb_sync_ms = now_ms;
+            tb_adaptive_sync();
+        }
+    }
     if (!g_taskbar || !g_asi->input || !g_asi->input->mouse_buttons) return;
     int b = g_asi->input->mouse_buttons();
     int right = (b >> 1) & 1;

@@ -859,6 +859,10 @@ static void ds_do_install(int idx) {
     }
 }
 
+static int ds_is_system(const char *id) {
+    return (arctian_store && arctian_store->is_system) ? arctian_store->is_system(id) : 0;
+}
+
 static void ds_do_uninstall(int idx) {
     if (idx < 0 || idx >= g_app_count) return;
     ds_app_t *a = &g_apps[idx];
@@ -866,6 +870,7 @@ static void ds_do_uninstall(int idx) {
     int r = arctian_store->uninstall(a->id);
     if (r == 0) ds_status("Kaldirildi", ADL_OK);
     else if (r == -2) ds_status("Uygulama acik; once kapat", ADL_WARN);
+    else if (r == -3) ds_status("Sistem uygulamasi kaldirilamaz.", ADL_DANGER);
     else ds_status("Kaldirilamadi", ADL_DANGER);
     ds_render_now();
     ds_rebuild();
@@ -999,6 +1004,7 @@ static void ds_uninstall_id_cb(lv_event_t *e) {
     int r = arctian_store->uninstall(id);
     if (r == 0) ds_status("Kaldirildi", ADL_OK);
     else if (r == -2) ds_status("Uygulama acik; once kapat", ADL_WARN);
+    else if (r == -3) ds_status("Sistem uygulamasi kaldirilamaz.", ADL_DANGER);
     else ds_status("Kaldirilamadi", ADL_DANGER);
     ds_render_now();
     ds_rebuild();
@@ -1516,9 +1522,16 @@ static void ds_page_lib(void) {
         if (s_font_small) lv_obj_set_style_text_font(ob, s_font_small, 0);
         lv_obj_add_event_cb(ob, ds_open_id_cb, LV_EVENT_CLICKED, (void *)id);
 
-        lv_obj_t *db = ds_button_ol(row, "Kaldir", 74, 28);
-        if (s_font_small) lv_obj_set_style_text_font(db, s_font_small, 0);
-        lv_obj_add_event_cb(db, ds_uninstall_id_cb, LV_EVENT_CLICKED, (void *)id);
+        if (ds_is_system(id)) {
+            lv_obj_t *sb = ds_button_ol(row, "Sistem", 74, 28);
+            if (s_font_small) lv_obj_set_style_text_font(sb, s_font_small, 0);
+            lv_obj_add_state(sb, LV_STATE_DISABLED);
+            lv_obj_set_style_opa(sb, LV_OPA_50, 0);
+        } else {
+            lv_obj_t *db = ds_button_ol(row, "Kaldir", 74, 28);
+            if (s_font_small) lv_obj_set_style_text_font(db, s_font_small, 0);
+            lv_obj_add_event_cb(db, ds_uninstall_id_cb, LV_EVENT_CLICKED, (void *)id);
+        }
     }
 }
 
@@ -1901,8 +1914,14 @@ static void ds_page_detail(void) {
     else      lv_obj_add_event_cb(ob, ds_install_cb, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
 
     if (inst) {
-        lv_obj_t *db = ds_button_ol(br, "Kaldir", 92, 32);
-        lv_obj_add_event_cb(db, ds_uninstall_cb, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
+        if (ds_is_system(a->id)) {
+            lv_obj_t *sb = ds_button_ol(br, "Sistem", 92, 32);
+            lv_obj_add_state(sb, LV_STATE_DISABLED);
+            lv_obj_set_style_opa(sb, LV_OPA_50, 0);
+        } else {
+            lv_obj_t *db = ds_button_ol(br, "Kaldir", 92, 32);
+            lv_obj_add_event_cb(db, ds_uninstall_cb, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
+        }
     }
 
     ds_section(g_content, "Aciklama");

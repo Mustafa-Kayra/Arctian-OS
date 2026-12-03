@@ -67,14 +67,14 @@ static const wmeta_t META[94] = {
 /*28 list_count   */ {M_BROKER,R_INT,0,Z8,Z8},
 /*29 list_item    */ {M_BROKER,R_INT,1,{0,0,K_BUFOUT},{0,0,4}},
 /*30 list_selected*/ {M_BROKER,R_INT,0,Z8,Z8},
-/*31 fs_read      */ {M_DIRECT,R_INT,0,{K_CSTR,K_BUFOUT},{0,3}},
-/*32 fs_write     */ {M_DIRECT,R_INT,0,{K_CSTR,K_BUFIN},{0,3}},
-/*33 fs_list      */ {M_DIRECT,R_INT,1,{K_CSTR,0,K_BUFOUT,0,K_INTOUT},{0,0,4}},
-/*34 fs_count     */ {M_DIRECT,R_INT,0,{K_CSTR},Z8},
-/*35 fs_exists    */ {M_DIRECT,R_INT,0,{K_CSTR},Z8},
-/*36 fs_remove    */ {M_DIRECT,R_INT,0,{K_CSTR},Z8},
-/*37 fs_mkdir     */ {M_DIRECT,R_INT,0,{K_CSTR},Z8},
-/*38 fs_rename    */ {M_DIRECT,R_INT,0,{K_CSTR,K_CSTR},Z8},
+/*31 fs_read      */ {M_BROKER,R_INT,0,{K_CSTR,K_BUFOUT},{0,3}},
+/*32 fs_write     */ {M_BROKER,R_INT,0,{K_CSTR,K_BUFIN},{0,3}},
+/*33 fs_list      */ {M_BROKER,R_INT,1,{K_CSTR,0,K_BUFOUT,0,K_INTOUT},{0,0,4}},
+/*34 fs_count     */ {M_BROKER,R_INT,0,{K_CSTR},Z8},
+/*35 fs_exists    */ {M_BROKER,R_INT,0,{K_CSTR},Z8},
+/*36 fs_remove    */ {M_BROKER,R_INT,0,{K_CSTR},Z8},
+/*37 fs_mkdir     */ {M_BROKER,R_INT,0,{K_CSTR},Z8},
+/*38 fs_rename    */ {M_BROKER,R_INT,0,{K_CSTR,K_CSTR},Z8},
 /*39 log          */ {M_DIRECT,R_INT,0,{K_CSTR},Z8},
 /*40 notify       */ {M_BROKER,R_INT,0,{K_CSTR,K_CSTR},Z8},
 /*41 dialog       */ {M_BROKER,R_INT,0,{K_CSTR,K_CSTR,K_CSTR},Z8},
@@ -126,7 +126,7 @@ static const wmeta_t META[94] = {
 /*87 win_min      */ {M_BROKER,R_INT,0,Z8,Z8},
 /*88 on_resize    */ {M_BROKER,R_INT,0,{K_CB,K_USER},Z8},
 /*89 open_app_file*/ {M_BROKER,R_INT,0,{K_CSTR,K_CSTR},Z8},
-/*90 fs_size      */ {M_DIRECT,R_INT,0,{K_CSTR},Z8},
+/*90 fs_size      */ {M_BROKER,R_INT,0,{K_CSTR},Z8},
 /*91 on_enter     */ {M_BROKER,R_INT,0,{0,K_CB,K_USER},Z8},
 /*92 input_multi  */ {M_BROKER,R_INT,0,{0,0,0,0,0,K_CSTR},Z8},
 /*93 ta_wrap      */ {M_BROKER,R_INT,0,{0,K_CSTR,K_CSTR},Z8},
@@ -153,6 +153,8 @@ static struct {
     uint64_t     a[8];
     int64_t      ret;
 } s_req;
+
+static void * volatile s_exit_body;
 
 /* olay kuyrugu (SPSC ring) */
 typedef struct { uint64_t cb, user; int64_t wid, kind; } wev_t;
@@ -212,6 +214,14 @@ void wolf_bridge_detach(void) {
     s_ev_h = s_ev_t = 0;
 }
 
+int wolf_bridge_is_active(void) {
+    return s_app.active;
+}
+
+void wolf_bridge_post_exit(void *body) {
+    s_exit_body = body;
+}
+
 int wolf_bridge_event_push(void *body, uint64_t cb, uint64_t user,
                            int64_t wid, int64_t kind) {
     if (!s_app.active || body != s_app.body) return 0;
@@ -226,6 +236,12 @@ int wolf_bridge_event_push(void *body, uint64_t cb, uint64_t user,
 }
 
 void wolf_bridge_drain(void) {
+    void *eb = s_exit_body;
+    if (eb) {
+        s_exit_body = 0;
+        if (g_asi && g_asi->wlf && g_asi->wlf->app_exited)
+            g_asi->wlf->app_exited(eb);
+    }
     if (!s_app.active || !s_req.pending) return;
     /* host API'leri s_cur oturumuna bakar: dogru oturumu sec */
     if (g_asi && g_asi->wlf && g_asi->wlf->api_for_body)
@@ -243,6 +259,7 @@ void wolf_bridge_drain(void) {
 int64_t wolf_bridge_wait(uint64_t buf_va) {
     if (!s_app.active || !probe(buf_va, 32, 1)) return -1;
     for (;;) {
+        if (!s_app.active) return -1;
         if (s_ev_t != s_ev_h) {
             wev_t e = s_ev[s_ev_t];
             s_ev_t = (s_ev_t + 1u) % 32u;
@@ -335,7 +352,7 @@ int64_t wolf_bridge_call(uint32_t idx, uint64_t a1, uint64_t a2, uint64_t a3,
         s_req.ret = -1;
         s_req.pending = 1;
         uint64_t sp = enter_kernel();
-        while (s_req.pending) sched_sleep_ms(2);
+        while (s_req.pending && s_app.active) sched_sleep_ms(2);
         leave_kernel(sp);
         ret = s_req.ret;
         break;

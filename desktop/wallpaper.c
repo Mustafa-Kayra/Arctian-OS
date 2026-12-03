@@ -177,8 +177,8 @@ const char *store_wallpaper_name(void) { return g_wall_active; }
 /*                                                                     */
 /* Kenarlar 8x8 alt ornekleme (supersampling) ile yumusatilir; eski    */
 /* 16x16 piksel haritasi keskin (aliased) oldugu icin "pikselli"       */
-/* gorunuyordu. Olcek dock ile ayni referanstan gelir: dk_s(32)        */
-/* (1600x900 referansi, 1080p'de 38 px tuval ~29 px gorunur ok).       */
+/* gorunuyordu. Olcek dock ile ayni referanstan gelir: dk_s(22)        */
+/* (1600x900 referansi, 1080p'de 26 px tuval ~20 px gorunur ok).       */
 /* ------------------------------------------------------------------ */
 
 #define CUR_SS 8   /* alt ornekleme: 8x8 = piksel basina 64 ornek */
@@ -219,10 +219,10 @@ void build_cursor(void) {
     static int s_size;
     static int s_gen;
 
-    /* Tuval 32 birim; dk_s ile ekran yuksekligine olceklenir. */
-    int S = dk_s(32);
-    if (S < 20) S = 20;
-    if (S > 72) S = 72;
+    /* Tuval 22 birim (~%31 kucultulmus); dk_s ile ekran yuksekligine olceklenir. */
+    int S = dk_s(22);
+    if (S < 18) S = 18;
+    if (S > 50) S = 50;
 
     /* Imlec lv_indev_set_cursor() ile lv_layer_sys() katmanina tasinir;
      * lv_obj_clean(lv_screen_active()) onu SILMEZ. Eskiden g_shell_gen
@@ -263,9 +263,9 @@ void build_cursor(void) {
                     float v = ((float)y + ((float)sy + 0.5f) / CUR_SS) / k;
                     uint32_t c = 0;
                     /* SVG boyama sirasi: siluet, sol yuz, sag yuz (ustte) */
-                    if (poly_cover(u, v, right, 3, 0.4f))      c = c_right;
-                    else if (poly_cover(u, v, left, 3, 0.4f))  c = c_left;
-                    else if (poly_cover(u, v, outer, 4, 1.3f)) c = c_out;
+                    if (poly_cover(u, v, right, 3, 0.3f))      c = c_right;
+                    else if (poly_cover(u, v, left, 3, 0.3f))  c = c_left;
+                    else if (poly_cover(u, v, outer, 4, 1.6f)) c = c_out;
                     if (!c) continue;
                     n++;
                     sr += (c >> 16) & 0xFF;

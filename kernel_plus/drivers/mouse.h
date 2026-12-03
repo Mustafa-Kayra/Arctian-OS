@@ -79,4 +79,7 @@ int mouse_tap_count(void);
 /** I2C-HID touchpad hazirsa true doner. */
 bool mouse_i2c_hid_present(void);
 
+/** Son cagridan bu yana biriken ham (sinirsiz) fare deltasini dondurur ve sifirlar. */
+void mouse_raw_delta(int *dx, int *dy);
+
 #endif /* MOUSE_H */

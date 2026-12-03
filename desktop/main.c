@@ -119,6 +119,10 @@ static lv_obj_t *s_sw_panel;
 static int s_sw_idx = -1;
 static uint64_t s_sw_last;
 
+int switcher_is_open(void) {
+    return s_sw_panel ? 1 : 0;
+}
+
 static uint64_t switcher_now(void) {
     return (g_asi->time && g_asi->time->ticks_ms) ? g_asi->time->ticks_ms() : 0;
 }
@@ -402,12 +406,20 @@ static int dsk_key_pop_utf8(char out[5]) {
 
 static void dsk_keypad_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
     static int s_held = 0;
+    static int s_burst = 0;
     if (s_held) {
         s_held = 0;
         data->state = LV_INDEV_STATE_RELEASED;
+        if (s_burst < 8 && g_asi && g_asi->input &&
+            g_asi->input->key_avail && g_asi->input->key_avail()) {
+            data->continue_reading = true;
+        } else {
+            s_burst = 0;
+        }
         return;
     }
     if (!g_asi || !g_asi->input) {
+        s_burst = 0;
         data->state = LV_INDEV_STATE_RELEASED;
         return;
     }
@@ -421,6 +433,7 @@ static void dsk_keypad_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
     }
 
     if (cp == 0) {
+        s_burst = 0;
         data->state = LV_INDEV_STATE_RELEASED;
         return;
     }
@@ -434,12 +447,17 @@ static void dsk_keypad_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
             if (utf8_buf[0]) lv_textarea_add_text(focused, utf8_buf);
         }
         data->state = LV_INDEV_STATE_RELEASED;
-        if (g_asi->input->key_avail && g_asi->input->key_avail())
+        if (s_burst < 8 && g_asi->input->key_avail && g_asi->input->key_avail()) {
+            s_burst++;
             data->continue_reading = true;
+        } else {
+            s_burst = 0;
+        }
         return;
     }
 
     s_held = 1;
+    s_burst++;
     if (cp == '\n' || cp == '\r')      data->key = LV_KEY_ENTER;
     else if (cp == '\b')               data->key = LV_KEY_BACKSPACE;
     else if (cp == '\t')               data->key = LV_KEY_NEXT;
@@ -484,6 +502,15 @@ static void dsk_ptr_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
     if (s_orig_ptr_read) s_orig_ptr_read(indev, data);
     if (win_resize_is_active()) {
         data->state = LV_INDEV_STATE_RELEASED;
+        data->continue_reading = false;
+    }
+    if (posix_win_is_grabbed()) {
+        int sw = (g_asi && g_asi->gfx && g_asi->gfx->width) ? g_asi->gfx->width() : 1280;
+        int sh = (g_asi && g_asi->gfx && g_asi->gfx->height) ? g_asi->gfx->height() : 720;
+        data->point.x = sw / 2;
+        data->point.y = sh / 2;
+        data->state = LV_INDEV_STATE_RELEASED;
+        data->continue_reading = false;
     }
 }
 
@@ -527,6 +554,7 @@ void desktop_main(void *arg) {
     if (g_asi->time && g_asi->time->set_tz_offset)
         g_asi->time->set_tz_offset(kv_get_int("tz_minutes", 180));
     perm_init();              /* 0.7: karar deposu + dosya kapisi */
+    sec_cfg_load();           /* Arctian Shield: siki izin + AV yapilandirmasi */
     if (g_asi->wlf) {
         g_asi->wlf->api_for_body = (void *(*)(void *))wlf_api_get;
         g_asi->wlf->app_exited = wlf_host_close_body;
@@ -615,6 +643,33 @@ void desktop_main(void *arg) {
     /* Kapatilabilir karsilama penceresi */
 #ifdef ARCTIAN_DEBUG_BOOT
     /* debug build: karsilama + tur atlanir */
+    if (g_asi && g_asi->fs && g_asi->fs->stat && g_asi->fs->read_path &&
+        g_asi->fs->create_in && g_asi->fs->write && g_asi->mem && g_asi->mem->alloc) {
+        asi_stat_t mst;
+        if (g_asi->fs->stat("D:/DOOMAUTO.TXT", &mst) == 0) {
+            static const char *const kCpSrc[2] = { "D:/DOOM.ELF", "D:/DOOM1.WAD" };
+            static const char *const kCpDst[2] = { "doom.elf", "doom1.wad" };
+            for (int ci = 0; ci < 2; ci++) {
+                asi_stat_t fst;
+                if (g_asi->fs->stat(kCpSrc[ci], &fst) == 0 && !fst.is_dir && fst.size > 0) {
+                    uint8_t *buf = (uint8_t *)g_asi->mem->alloc(fst.size);
+                    if (buf) {
+                        uint32_t got = g_asi->fs->read_path(kCpSrc[ci], buf, fst.size);
+                        if (got == fst.size) {
+                            void *fh = g_asi->fs->create_in("C:/", kCpDst[ci], 0);
+                            if (fh) g_asi->fs->write(fh, buf, got);
+                        }
+                        g_asi->mem->free(buf);
+                    }
+                }
+            }
+            char werr[96];
+            if (wlf_install_file("D:/DOOM.WLF", werr, sizeof(werr)) == 0) {
+                rebuild_menu_ui();
+                arctian_shell_launch("doom");
+            }
+        }
+    }
 #else
     build_welcome_window();
     if (kv_get_int("setup_done", 0) && !kv_get_int("tour_done", 0)) tour_show();
@@ -648,10 +703,15 @@ void desktop_main(void *arg) {
                 g_asi->wlf->broker_drain();
             if (g_asi->posix && g_asi->posix->gfx_drain)
                 g_asi->posix->gfx_drain();
+            if (g_asi->system && g_asi->system->sec_consent_drain)
+                g_asi->system->sec_consent_drain();
             posix_win_poll_input();
+        } else {
+            posix_win_ungrab();
         }
         oom_ui_tick();
         if (g_lock_request) {
+            posix_win_ungrab();
             g_lock_request = 0;
             lock_hide_desktop(1);
             lock_screen_run(g_asi);
@@ -727,6 +787,7 @@ void desktop_main(void *arg) {
                 if (r && r->hotkey) r->hotkey(hk);
                 else clip_action(hk);
             } else if (hk == 1) {
+                posix_win_ungrab();
                 switcher_show();   /* Alt+Tab: pano acik degilse ac, degilse ilerlet */
             } else if (hk == 2) {
                 static uint64_t hot_last;
@@ -753,6 +814,7 @@ void desktop_main(void *arg) {
             } else if (hk >= 20 && hk <= 23) {
                 win_snap_hotkey(hk);    /* Ctrl+Alt+ok: snap yerlesimleri */
             } else if (hk == 30) {
+                posix_win_ungrab();
                 tb_peek_toggle();       /* Win tusu: dock peek ac/kapat */
             }
         }
@@ -770,17 +832,21 @@ void desktop_main(void *arg) {
                 tb_poll();
                 dsk_loading_tick();
                 /* 1.2: Disk writeback yalnizca kullanici fare/pencere suruklemiyorken
-                 * bosta calisir; onplan animasyon ve fareyi bloklamaz. */
+                 * bosta calisir; onplan animasyon ve fareyi bloklamaz (en fazla 1/sn). */
                 {
                     static int s_wb_last_mx = -1, s_wb_last_my = -1;
                     static uint64_t s_wb_idle_ms = 0;
+                    static uint64_t s_wb_last_ms = 0;
                     int cmx = (g_asi->input && g_asi->input->mouse_x) ? g_asi->input->mouse_x() : 0;
                     int cmy = (g_asi->input && g_asi->input->mouse_y) ? g_asi->input->mouse_y() : 0;
-                    if (cmx != s_wb_last_mx || cmy != s_wb_last_my || win_resize_is_active()) {
+                    if (cmx != s_wb_last_mx || cmy != s_wb_last_my ||
+                        win_resize_is_active() || win_drag_is_active()) {
                         s_wb_last_mx = cmx;
                         s_wb_last_my = cmy;
                         s_wb_idle_ms = loop_now;
-                    } else if (loop_now - s_wb_idle_ms >= 600u) {
+                    } else if (loop_now - s_wb_idle_ms >= 600u &&
+                               (!s_wb_last_ms || loop_now - s_wb_last_ms >= 1000u)) {
+                        s_wb_last_ms = loop_now;
                         if (g_asi->system && g_asi->system->writeback) g_asi->system->writeback();
                     }
                 }
@@ -804,6 +870,7 @@ void desktop_main(void *arg) {
                 if (g_asi->audio && g_asi->audio->service) g_asi->audio->service();
             }
         }
+        if (!oom_ui_is_open()) posix_win_flush_dirty();
         lv_timer_handler();
         if (g_asi->sandbox) g_asi->sandbox->leave();
         if (s_res_pending >= 0) {
@@ -823,13 +890,14 @@ void desktop_main(void *arg) {
                 rebuild_desktop_ui();
             }
         }
-        /* Kirli bolge sunumu + tam karede VSync atomik sayfa cevirme (flip) */
+        /* Kirli bolge sunumu: yalnizca biriken kirli dikdortgen / sinir kutusu
+         * VRAM/VirtIO'ya aktarilir (VSync mesgul-bekleme takilmasi yok). */
+        int presented = 0;
         {
             lv_port_rect_t rects[LV_PORT_MAX_DIRTY];
             int n = lv_port_take_dirty_list(rects, LV_PORT_MAX_DIRTY);
             if (n > 0) {
-                int sw = (g_asi->gfx->width) ? g_asi->gfx->width() : 0;
-                int sh = (g_asi->gfx->height) ? g_asi->gfx->height() : 0;
+                presented = 1;
                 uint64_t dirty_area = 0;
                 int min_x = rects[0].x, min_y = rects[0].y;
                 int max_x = rects[0].x + rects[0].w, max_y = rects[0].y + rects[0].h;
@@ -842,26 +910,89 @@ void desktop_main(void *arg) {
                         if (rects[i].y + rects[i].h > max_y) max_y = rects[i].y + rects[i].h;
                     }
                 }
-                uint64_t scr_area = (sw > 0 && sh > 0) ? (uint64_t)sw * (uint64_t)sh : 0;
-                int full = (scr_area > 0 && dirty_area * 100ull >= scr_area * 60ull);
-                if (full || !g_asi->gfx->present_rect) {
+                if (!g_asi->gfx->present_rect) {
                     if (g_asi->gfx->flip)
                         g_asi->gfx->flip();
                     else
                         g_asi->gfx->present();
-                } else if (n > 2 && max_x > min_x && max_y > min_y) {
-                    /* Cok sayida kucuk dikdortgeni tek VirtIO 2D flush'ta birlestir */
-                    g_asi->gfx->present_rect(min_x, min_y, max_x - min_x, max_y - min_y);
                 } else {
-                    for (int i = 0; i < n; i++) {
-                        if (rects[i].w > 0 && rects[i].h > 0)
-                            g_asi->gfx->present_rect(rects[i].x, rects[i].y,
-                                                     rects[i].w, rects[i].h);
+                    uint64_t bbox_area = (max_x > min_x && max_y > min_y)
+                                         ? (uint64_t)(max_x - min_x) * (uint64_t)(max_y - min_y)
+                                         : 0ull;
+                    if (n == 1) {
+                        if (rects[0].w > 0 && rects[0].h > 0)
+                            g_asi->gfx->present_rect(rects[0].x, rects[0].y,
+                                                     rects[0].w, rects[0].h);
+                    } else if ((n > 4 || (bbox_area > 0 && bbox_area <= dirty_area + (dirty_area >> 1))) &&
+                               max_x > min_x && max_y > min_y) {
+                        g_asi->gfx->present_rect(min_x, min_y, max_x - min_x, max_y - min_y);
+                    } else {
+                        for (int i = 0; i < n; i++) {
+                            if (rects[i].w > 0 && rects[i].h > 0)
+                                g_asi->gfx->present_rect(rects[i].x, rects[i].y,
+                                                         rects[i].w, rects[i].h);
+                        }
                     }
                 }
             }
         }
-        asm volatile("hlt");
+        /* Uyarlanabilir uyku: aktifken (surukleme/animasyon/girdi/Ring-3) 1 ms
+         * temposu; tamamen bostayken 8 ms uyku (girdi gelince aninda uyanir). */
+        {
+            static uint64_t s_last_act_ms = 0;
+            static int s_act_mx = -1, s_act_my = -1, s_act_mb = -1;
+            uint64_t now_ms = (g_asi->time && g_asi->time->ticks_ms)
+                              ? g_asi->time->ticks_ms() : 0;
+            int busy = presented || win_drag_is_active() || win_resize_is_active() ||
+                       (lv_anim_count_running() > 0) || posix_win_has_pending_dirty() ||
+                       posix_win_has_visible() || g_shell_dirty || g_lock_request ||
+                       (s_res_pending >= 0);
+            if (!busy && g_asi->input) {
+                if (g_asi->input->key_avail && g_asi->input->key_avail()) busy = 1;
+                if (!busy && g_asi->input->mouse_x && g_asi->input->mouse_y &&
+                    g_asi->input->mouse_buttons) {
+                    int mx = g_asi->input->mouse_x();
+                    int my = g_asi->input->mouse_y();
+                    int mb = g_asi->input->mouse_buttons();
+                    if (mx != s_act_mx || my != s_act_my || mb != s_act_mb) {
+                        s_act_mx = mx; s_act_my = my; s_act_mb = mb;
+                        busy = 1;
+                    }
+                }
+            }
+            if (busy || !now_ms || !s_last_act_ms) {
+                s_last_act_ms = now_ms;
+                asm volatile("hlt");
+            } else if ((now_ms - s_last_act_ms) < 200u) {
+                asm volatile("hlt");
+            } else {
+                uint64_t until = now_ms + 8u;
+                while (g_asi->time->ticks_ms() < until) {
+                    asm volatile("hlt");
+                    if (g_shell_dirty || g_lock_request || s_res_pending >= 0) {
+                        s_last_act_ms = g_asi->time->ticks_ms();
+                        break;
+                    }
+                    if (g_asi->input) {
+                        if (g_asi->input->key_avail && g_asi->input->key_avail()) {
+                            s_last_act_ms = g_asi->time->ticks_ms();
+                            break;
+                        }
+                        if (g_asi->input->mouse_x && g_asi->input->mouse_y &&
+                            g_asi->input->mouse_buttons) {
+                            int mx = g_asi->input->mouse_x();
+                            int my = g_asi->input->mouse_y();
+                            int mb = g_asi->input->mouse_buttons();
+                            if (mx != s_act_mx || my != s_act_my || mb != s_act_mb) {
+                                s_act_mx = mx; s_act_my = my; s_act_mb = mb;
+                                s_last_act_ms = g_asi->time->ticks_ms();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

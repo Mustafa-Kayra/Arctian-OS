@@ -117,7 +117,12 @@ static void copy_scalar(uint8_t *d, const uint8_t *s, size_t n) {
     while (n--) *d++ = *s++;
 }
 
-void gpu_simd_copy_wc(void *dst_vram, const void *src_bb, size_t bytes) {
+void gpu_simd_wc_fence(void) {
+    if (s_simd_caps & GPU_SIMD_SSE2)
+        __asm__ volatile("sfence" ::: "memory");
+}
+
+void gpu_simd_copy_wc_nofence(void *dst_vram, const void *src_bb, size_t bytes) {
     if (!dst_vram || !src_bb || bytes == 0) return;
 
     uint8_t *d = (uint8_t *)dst_vram;
@@ -125,12 +130,12 @@ void gpu_simd_copy_wc(void *dst_vram, const void *src_bb, size_t bytes) {
 
     if (bytes < 64u || !(s_simd_caps & GPU_SIMD_SSE2)) {
         copy_scalar(d, s, bytes);
-        if (s_simd_caps & GPU_SIMD_SSE2)
-            __asm__ volatile("sfence" ::: "memory");
         return;
     }
 
-    if (s_simd_caps & GPU_SIMD_AVX2) {
+    /* Use AVX2 only when >= 4KB so per-chunk IRQ-save/vzeroupper amortizes;
+     * narrower dirty-rect scanlines stream via SSE2 movntdq without cli/sti. */
+    if ((s_simd_caps & GPU_SIMD_AVX2) && bytes >= 4096u) {
         /* Align destination to 32 bytes for vmovntdq */
         size_t mis = (uintptr_t)d & 31u;
         if (mis) {
@@ -169,7 +174,6 @@ void gpu_simd_copy_wc(void *dst_vram, const void *src_bb, size_t bytes) {
         }
 
         if (bytes) copy_scalar(d, s, bytes);
-        __asm__ volatile("sfence" ::: "memory");
         return;
     }
 
@@ -221,7 +225,12 @@ void gpu_simd_copy_wc(void *dst_vram, const void *src_bb, size_t bytes) {
     }
 
     if (bytes) copy_scalar(d, s, bytes);
-    __asm__ volatile("sfence" ::: "memory");
+}
+
+void gpu_simd_copy_wc(void *dst_vram, const void *src_bb, size_t bytes) {
+    if (!dst_vram || !src_bb || bytes == 0) return;
+    gpu_simd_copy_wc_nofence(dst_vram, src_bb, bytes);
+    gpu_simd_wc_fence();
 }
 
 /* ---------------- Cached RAM Copy ---------------- */
@@ -357,24 +366,22 @@ void gpu_simd_fill32(uint32_t *dst, uint32_t color, size_t count) {
     if (count) fill32_scalar(dst, color, count);
 }
 
-void gpu_simd_fill32_wc(uint32_t *dst_vram, uint32_t color, size_t count) {
+void gpu_simd_fill32_wc_nofence(uint32_t *dst_vram, uint32_t color, size_t count) {
     if (!dst_vram || count == 0) return;
 
     if (count < 16u || !(s_simd_caps & GPU_SIMD_SSE2)) {
         fill32_scalar(dst_vram, color, count);
-        if (s_simd_caps & GPU_SIMD_SSE2)
-            __asm__ volatile("sfence" ::: "memory");
         return;
     }
 
     /* Align dst_vram to 16 bytes (or 32 bytes for AVX2) */
-    size_t align = (s_simd_caps & GPU_SIMD_AVX2) ? 32u : 16u;
+    size_t align = ((s_simd_caps & GPU_SIMD_AVX2) && count >= 1024u) ? 32u : 16u;
     while (count > 0 && ((uintptr_t)dst_vram & (align - 1u)) != 0) {
         *dst_vram++ = color;
         count--;
     }
 
-    if ((s_simd_caps & GPU_SIMD_AVX2) && count >= 16u) {
+    if ((s_simd_caps & GPU_SIMD_AVX2) && count >= 1024u) {
         while (count >= 16u) {
             size_t chunk_iters = count >> 4;
             if (chunk_iters > 64u) chunk_iters = 64u;
@@ -399,7 +406,6 @@ void gpu_simd_fill32_wc(uint32_t *dst_vram, uint32_t color, size_t count) {
             count -= chunk_iters << 4;
         }
         if (count) fill32_scalar(dst_vram, color, count);
-        __asm__ volatile("sfence" ::: "memory");
         return;
     }
 
@@ -424,7 +430,12 @@ void gpu_simd_fill32_wc(uint32_t *dst_vram, uint32_t color, size_t count) {
     }
 
     if (count) fill32_scalar(dst_vram, color, count);
-    __asm__ volatile("sfence" ::: "memory");
+}
+
+void gpu_simd_fill32_wc(uint32_t *dst_vram, uint32_t color, size_t count) {
+    if (!dst_vram || count == 0) return;
+    gpu_simd_fill32_wc_nofence(dst_vram, color, count);
+    gpu_simd_wc_fence();
 }
 
 /* ---------------- Vectorized ARGB8888 Alpha Blending ---------------- */

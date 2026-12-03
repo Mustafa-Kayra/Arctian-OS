@@ -173,22 +173,22 @@ void syscall_dispatch(registers_t *regs) {
             ret = 0;
             break;
         }
-        case SYS_WOLF_CALL: {
-            /* B3: trampoline stub'i rax = SYS_WOLF_CALL + indeks ile gelir;
-             * C argumanlari rdi,rsi,rdx,r10,r8,r9 (stub rcx->r10 tasir). */
-            uint32_t idx = (uint32_t)(num - SYS_WOLF_CALL);
-            ret = s_wolf_call_fn
-                ? s_wolf_call_fn(idx, regs->rdi, regs->rsi, regs->rdx,
-                                 regs->r10, regs->r8, regs->r9)
-                : -1;
-            break;
-        }
         case SYS_WOLF_WAIT: {
             ret = s_wolf_wait_fn ? s_wolf_wait_fn(regs->rdi) : -1;
             break;
         }
         default:
-            ret = -1;
+            if (num >= SYS_WOLF_CALL && num < SYS_WOLF_CALL + SYS_WOLF_COUNT) {
+                /* B3: trampoline stub'i rax = SYS_WOLF_CALL + indeks ile gelir;
+                 * argumanlar kullanici argbuf'undan okunur. */
+                uint32_t idx = (uint32_t)(num - SYS_WOLF_CALL);
+                ret = s_wolf_call_fn
+                    ? s_wolf_call_fn(idx, regs->rdi, regs->rsi, regs->rdx,
+                                     regs->r10, regs->r8, regs->r9)
+                    : -1;
+            } else {
+                ret = -1;
+            }
             break;
     }
     regs->rax = (uint64_t)ret;

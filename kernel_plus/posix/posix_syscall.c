@@ -298,9 +298,10 @@ static int64_t posix_sys_statx(posix_proc_t *p, int dirfd, uint64_t path_va,
                 asi_stat_t ast;
                 memset(&ast, 0, sizeof(ast));
                 if (afs_stat_handle(f->afs_handle, &ast) == 0) {
+                    uint32_t perm = (ast.mode & 07777u) ? (ast.mode & 07777u) : (ast.is_dir ? 0755u : 0644u);
                     stx.stx_uid = ast.uid;
                     stx.stx_gid = ast.gid;
-                    stx.stx_mode = (uint16_t)(ast.is_dir ? (S_IFDIR | 0755u) : (S_IFREG | 0644u));
+                    stx.stx_mode = (uint16_t)((ast.is_dir ? S_IFDIR : S_IFREG) | perm);
                     stx.stx_size = ast.size;
                 } else {
                     stx.stx_mode = (uint16_t)(f->is_dir ? (S_IFDIR | 0755u) : (S_IFREG | 0644u));
@@ -333,10 +334,12 @@ static int64_t posix_sys_statx(posix_proc_t *p, int dirfd, uint64_t path_va,
         if (!h) return -ENOENT;
         asi_stat_t ast;
         memset(&ast, 0, sizeof(ast));
-        int is_dir = (afs_stat_handle(h, &ast) == 0 && ast.is_dir);
+        int ok = (afs_stat_handle(h, &ast) == 0);
+        int is_dir = (ok && ast.is_dir);
+        uint32_t perm = (ok && (ast.mode & 07777u)) ? (ast.mode & 07777u) : (is_dir ? 0755u : 0644u);
         stx.stx_uid = ast.uid;
         stx.stx_gid = ast.gid;
-        stx.stx_mode = (uint16_t)(is_dir ? (S_IFDIR | 0755u) : (S_IFREG | 0644u));
+        stx.stx_mode = (uint16_t)((is_dir ? S_IFDIR : S_IFREG) | perm);
         stx.stx_size = ast.size;
         stx.stx_ino = (uint64_t)(uintptr_t)h;
     }
@@ -603,12 +606,13 @@ void posix_syscall_dispatch(posix_regs_t *regs) {
         ret = (int64_t)sz;
         break;
     }
-    /* ---- Arctian Grafik, Girdi & Pano Koprusu (500..507) ---- */
-    case NR_arctian_gfx_create:  ret = posix_sys_gfx_create(p, a1, (uint32_t)a2, (uint32_t)a3, (uint32_t)a4); break;
-    case NR_arctian_gfx_present: ret = posix_sys_gfx_present(p, (int)a1, (int32_t)a2, (int32_t)a3, (int32_t)a4, (int32_t)a5); break;
-    case NR_arctian_gfx_poll:    ret = posix_sys_gfx_poll(p, (int)a1, a2, (int)a3); break;
-    case NR_arctian_gfx_resize:  ret = posix_sys_gfx_resize(p, (int)a1, (uint32_t)a2, (uint32_t)a3); break;
-    case NR_arctian_gfx_destroy: ret = posix_sys_gfx_destroy(p, (int)a1); break;
+    /* ---- Arctian Grafik, Girdi & Pano Koprusu (500..508) ---- */
+    case NR_arctian_gfx_create:    ret = posix_sys_gfx_create(p, a1, (uint32_t)a2, (uint32_t)a3, (uint32_t)a4); break;
+    case NR_arctian_gfx_present:   ret = posix_sys_gfx_present(p, (int)a1, (int32_t)a2, (int32_t)a3, (int32_t)a4, (int32_t)a5); break;
+    case NR_arctian_gfx_poll:      ret = posix_sys_gfx_poll(p, (int)a1, a2, (int)a3); break;
+    case NR_arctian_gfx_resize:    ret = posix_sys_gfx_resize(p, (int)a1, (uint32_t)a2, (uint32_t)a3); break;
+    case NR_arctian_gfx_destroy:   ret = posix_sys_gfx_destroy(p, (int)a1); break;
+    case NR_arctian_gfx_set_flags: ret = posix_sys_gfx_set_flags(p, (int)a1, (uint32_t)a2); break;
     case NR_arctian_shm_create: {
         int sid = posix_shm_create(a1);
         if (sid < 0) { ret = sid; break; }

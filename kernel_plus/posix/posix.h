@@ -190,13 +190,14 @@
 #define NR_rseq             334
 #define NR_faccessat2       439
 
-/* Arctian Ring-3 Grafik & Girdi Koprusu syscalls (500..505) */
-#define NR_arctian_gfx_create   500
-#define NR_arctian_gfx_present  501
-#define NR_arctian_gfx_poll     502
-#define NR_arctian_gfx_resize   503
-#define NR_arctian_gfx_destroy  504
-#define NR_arctian_shm_create   505
+/* Arctian Ring-3 Grafik & Girdi Koprusu syscalls (500..508) */
+#define NR_arctian_gfx_create    500
+#define NR_arctian_gfx_present   501
+#define NR_arctian_gfx_poll      502
+#define NR_arctian_gfx_resize    503
+#define NR_arctian_gfx_destroy   504
+#define NR_arctian_shm_create    505
+#define NR_arctian_gfx_set_flags 508
 
 /* ---- Bayraklar ---- */
 #define PROT_NONE   0x0
@@ -473,6 +474,14 @@ typedef struct posix_thr  posix_thr_t;
 #define CAP_AUDIO (1u << 4)
 #endif
 
+#define POSIX_SEC_CACHE_MAX 16
+
+typedef struct {
+    uint8_t type;
+    uint8_t verdict;
+    char    target[96];
+} posix_sec_cache_ent_t;
+
 struct posix_proc {
     int          used;
     int          pid;
@@ -485,6 +494,7 @@ struct posix_proc {
     uint16_t     gid;
     uint16_t     egid;
     uint32_t     cap_mask;
+    uint8_t      is_system;
     int          vfork_active;    /* 1 = vfork cocugu ebeveyn space/vmas odunc aldi */
     volatile int vfork_done;      /* 1 = execve veya exit tamamladi */
     sched_tid_t  exit_sched_tid;  /* zombi kalan ana thread'in bicilmesi icin */
@@ -499,6 +509,9 @@ struct posix_proc {
     char         cwd[192];
     char         exe_path[192];
     char         name[48];
+    char         app_name[48];
+    posix_sec_cache_ent_t sec_cache[POSIX_SEC_CACHE_MAX];
+    int          sec_cache_n;
     waitq_t      wait_wq;    /* wait4 / vfork bekleyen ebeveynler */
 };
 
@@ -566,6 +579,11 @@ int posix_elf_load_afs(posix_proc_t *p, void *afs_handle, uint64_t size,
                        char *const argv[], int argc,
                        char *const envp[], int envc,
                        posix_elf_info_t *out);
+int posix_elf_load_afs_off(posix_proc_t *p, void *afs_handle,
+                           uint64_t base_offset, uint64_t size,
+                           char *const argv[], int argc,
+                           char *const envp[], int envc,
+                           posix_elf_info_t *out);
 void posix_elf_cache_reclaim(void);
 
 /* Proc & Thread (posix_proc.c) */
@@ -680,12 +698,14 @@ int64_t  posix_sys_gfx_create(posix_proc_t *p, uint64_t title_va, uint32_t w, ui
 int64_t  posix_sys_gfx_present(posix_proc_t *p, int fd, int32_t x, int32_t y, int32_t w, int32_t h);
 int64_t  posix_sys_gfx_poll(posix_proc_t *p, int fd, uint64_t ev_va, int timeout_ms);
 int64_t  posix_sys_gfx_resize(posix_proc_t *p, int fd, uint32_t w, uint32_t h);
+int64_t  posix_sys_gfx_set_flags(posix_proc_t *p, int fd, uint32_t flags);
 int64_t  posix_sys_gfx_destroy(posix_proc_t *p, int fd);
 void     posix_gfx_desktop_drain(void);
 void     posix_gfx_register_desktop(
              void *(*on_open)(int win_id, const char *title, uint32_t w, uint32_t h),
              void  (*on_blit)(void *handle, int win_id, int32_t x, int32_t y, int32_t w, int32_t h),
              void  (*on_close)(void *handle));
+void     posix_gfx_register_set_flags(void (*on_set_flags)(void *handle, uint32_t flags));
 int      posix_gfx_copy_rect(int win_id, uint32_t *dst_argb, uint32_t dst_stride_px,
                              int32_t x, int32_t y, int32_t w, int32_t h);
 void     posix_gfx_push_event(int win_id, const arctian_gfx_event_t *ev);

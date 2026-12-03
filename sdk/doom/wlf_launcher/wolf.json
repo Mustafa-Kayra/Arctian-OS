@@ -1,0 +1,12 @@
+{
+  "name": "doom",
+  "title": "DOOM",
+  "version": "1.0",
+  "category": "Oyun",
+  "publisher": "Arctian SDK",
+  "role": "ui",
+  "w": 520,
+  "h": 340,
+  "icon": "icon.svg",
+  "permissions": ["fs", "exec"]
+}

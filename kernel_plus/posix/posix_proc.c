@@ -14,11 +14,13 @@
 #include "posix.h"
 #include "alloc.h"
 #include "afs.h"
+#include "av.h"
 #include "caps.h"
 #include "clock.h"
 #include "percpu.h"
 #include "percpu_gdt.h"
 #include "serial.h"
+#include "wlf.h"
 #include <string.h>
 
 /* E2B: Dinamik kmalloc dilimli POSIX surec/thread/futex tablolari (sabit 32/256 siniri yok) */
@@ -330,6 +332,34 @@ static void posix_thr_trampoline(void *arg) {
     posix_enter_user(&regs);
 }
 
+static int is_webkit_elf_path(const char *path) {
+    if (!path || !path[0]) return 0;
+    const char *s = path;
+    if ((s[0] == 'C' || s[0] == 'c') && s[1] == ':') s += 2;
+    while (*s == '/') s++;
+    const char *w = "webkit.elf";
+    for (int i = 0; ; i++) {
+        char a = s[i];
+        char b = w[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+        if (a != b) return 0;
+        if (b == 0) return 1;
+    }
+}
+
+static void extract_app_basename(const char *path, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (!path) return;
+    const char *last = path;
+    for (const char *p = path; *p; p++) {
+        if (*p == '/' || *p == '\\') last = p + 1;
+    }
+    size_t i = 0;
+    for (; last[i] && i + 1 < cap; i++) out[i] = last[i];
+    out[i] = 0;
+}
+
 static void set_proc_exe_path(posix_proc_t *p, const char *path) {
     if (!p) return;
     if (!path || !path[0]) {
@@ -347,12 +377,23 @@ static void set_proc_exe_path(posix_proc_t *p, const char *path) {
 }
 
 static int spawn_elf_common(const char *name,
-                            const uint8_t *elf_mem, void *afs_handle, uint64_t size,
-                            char *const argv[], int argc) {
+                            const uint8_t *elf_mem, void *afs_handle,
+                            uint64_t base_off, uint64_t size,
+                            char *const argv[], int argc,
+                            uint8_t is_system, const char *app_name) {
     if ((!elf_mem && !afs_handle) || size < 64) return -ENOEXEC;
     posix_proc_t *p = pproc_alloc(1, name ? name : "elf");
     if (!p) return -ENOMEM;
     set_proc_exe_path(p, name ? name : "/elf");
+    p->is_system = is_system ? 1u : 0u;
+    if (app_name && app_name[0]) {
+        size_t al = strlen(app_name);
+        if (al >= sizeof(p->app_name)) al = sizeof(p->app_name) - 1;
+        memcpy(p->app_name, app_name, al);
+        p->app_name[al] = 0;
+    } else {
+        extract_app_basename(name ? name : "elf", p->app_name, sizeof(p->app_name));
+    }
 
     p->space = vmm_space_create();
     if (!p->space) { p->used = 0; return -ENOMEM; }
@@ -369,10 +410,10 @@ static int spawn_elf_common(const char *name,
     posix_elf_info_t info;
     int rc;
     if (afs_handle) {
-        rc = posix_elf_load_afs(p, afs_handle, size,
-                                (argv && argc > 0) ? argv : def_argv,
-                                (argv && argc > 0) ? argc : 1,
-                                def_envp, 3, &info);
+        rc = posix_elf_load_afs_off(p, afs_handle, base_off, size,
+                                    (argv && argc > 0) ? argv : def_argv,
+                                    (argv && argc > 0) ? argc : 1,
+                                    def_envp, 3, &info);
     } else {
         rc = posix_elf_load(p, elf_mem, size,
                             (argv && argc > 0) ? argv : def_argv,
@@ -418,10 +459,10 @@ static int spawn_elf_common(const char *name,
 
 int posix_spawn_elf_mem(const char *name, const uint8_t *elf, uint64_t size,
                         char *const argv[], int argc) {
-    return spawn_elf_common(name, elf, 0, size, argv, argc);
+    return spawn_elf_common(name, elf, 0, 0ull, size, argv, argc, 0u, name);
 }
 
-/* AFS yolundan ELF64 tutamagi bul (boyut siniri yok; akisli yuklenir). */
+/* AFS yolundan ELF64 veya .wlf tutamagi bul (boyut siniri yok; akisli yuklenir). */
 static void *find_afs_elf(const char *path, uint64_t *sz_out) {
     if (!path || !sz_out) return 0;
     char clean[192];
@@ -451,11 +492,73 @@ static void *find_afs_elf(const char *path, uint64_t *sz_out) {
     return h;
 }
 
+static void copy_wlf_label(const char *src, size_t max_src, char *dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    dst[0] = 0;
+    if (!src) return;
+    size_t i = 0;
+    for (; i < max_src && i + 1 < cap && src[i]; i++) dst[i] = src[i];
+    dst[i] = 0;
+}
+
+/* Ilk 64 bayta bak: ham ELF64 (\x7FELF -> base=0) veya WLF_FLAG_RING3_ELF
+ * tasiyan .wlf konteyneri (base=payload_off, size=payload_len). */
+static int resolve_afs_elf_slice(const char *path, void *afs_h, uint64_t file_sz,
+                                 uint64_t *base_off_out, uint64_t *elf_sz_out,
+                                 uint8_t *is_sys_out, char *app_name_out, size_t app_name_cap) {
+    if (!afs_h || !base_off_out || !elf_sz_out || file_sz < 64u) return -ENOEXEC;
+    uint8_t peek[64];
+    if (afs_read_at(afs_h, peek, sizeof(peek), 0) != (uint32_t)sizeof(peek))
+        return -EIO;
+
+    if (peek[0] == 0x7Fu && peek[1] == 'E' && peek[2] == 'L' && peek[3] == 'F') {
+        *base_off_out = 0ull;
+        *elf_sz_out = file_sz;
+        if (is_sys_out) *is_sys_out = is_webkit_elf_path(path) ? 1u : 0u;
+        if (app_name_out && app_name_cap > 0) extract_app_basename(path, app_name_out, app_name_cap);
+        return 0;
+    }
+
+    uint32_t magic = (uint32_t)peek[0] | ((uint32_t)peek[1] << 8) |
+                     ((uint32_t)peek[2] << 16) | ((uint32_t)peek[3] << 24);
+    if (magic == WLF_MAGIC) {
+        if (file_sz < WLF_HEADER_SIZE) return -ENOEXEC;
+        wlf_header_t wh;
+        if (afs_read_at(afs_h, &wh, sizeof(wh), 0) != (uint32_t)sizeof(wh))
+            return -EIO;
+        if (wh.magic != WLF_MAGIC || wh.version != WLF_VERSION) return -ENOEXEC;
+        if (!(wh.flags & WLF_FLAG_RING3_ELF)) return -ENOEXEC;
+        if (wh.payload_off < WLF_HEADER_SIZE || wh.payload_len < 64u) return -ENOEXEC;
+        if ((uint64_t)wh.payload_off + (uint64_t)wh.payload_len > file_sz) return -ENOEXEC;
+
+        uint8_t em[4];
+        if (afs_read_at(afs_h, em, sizeof(em), wh.payload_off) != (uint32_t)sizeof(em))
+            return -EIO;
+        if (em[0] != 0x7Fu || em[1] != 'E' || em[2] != 'L' || em[3] != 'F')
+            return -ENOEXEC;
+
+        *base_off_out = (uint64_t)wh.payload_off;
+        *elf_sz_out = (uint64_t)wh.payload_len;
+        if (is_sys_out) *is_sys_out = ((wh.flags & WLF_FLAG_SYSTEM) != 0) ? 1u : 0u;
+        if (app_name_out && app_name_cap > 0) {
+            if (wh.title[0]) copy_wlf_label(wh.title, sizeof(wh.title), app_name_out, app_name_cap);
+            else if (wh.name[0]) copy_wlf_label(wh.name, sizeof(wh.name), app_name_out, app_name_cap);
+            else extract_app_basename(path, app_name_out, app_name_cap);
+        }
+        return 0;
+    }
+
+    return -ENOEXEC;
+}
+
 typedef struct {
     char     path[192];
     void    *afs_h;
+    uint64_t base_off;
     uint64_t sz;
     int      argc;
+    uint8_t  is_system;
+    char     app_name[48];
     char     args[8][96];
 } async_elf_job_t;
 
@@ -468,7 +571,9 @@ static void async_elf_loader_fn(void *arg) {
         if (ac > 8) ac = 8;
         for (int i = 0; i < ac; i++) argv_ptrs[i] = job->args[i];
         argv_ptrs[ac] = 0;
-        spawn_elf_common(job->path, 0, job->afs_h, job->sz, ac > 0 ? argv_ptrs : 0, ac);
+        spawn_elf_common(job->path, 0, job->afs_h, job->base_off, job->sz,
+                         ac > 0 ? argv_ptrs : 0, ac,
+                         job->is_system, job->app_name);
         kfree(job);
     }
     sched_exit();
@@ -476,9 +581,25 @@ static void async_elf_loader_fn(void *arg) {
 
 int posix_spawn_elf_path(const char *path, char *const argv[], int argc) {
     if (!path) return -EINVAL;
-    uint64_t sz = 0;
-    void *h = find_afs_elf(path, &sz);
+    uint64_t file_sz = 0, base_off = 0, elf_sz = 0;
+    void *h = find_afs_elf(path, &file_sz);
     if (!h) return -ENOENT;
+    uint8_t is_sys = 0;
+    char app_name[48];
+    app_name[0] = 0;
+    int rrc = resolve_afs_elf_slice(path, h, file_sz, &base_off, &elf_sz,
+                                    &is_sys, app_name, sizeof(app_name));
+    if (rrc < 0) return rrc;
+
+    /* Arctian Shield: calistirma oncesi antivirus kapisi (sistem uygulamalari haric) */
+    if (av_is_enabled() && !is_sys) {
+        char threat[64];
+        if (av_scan_file(path, threat, sizeof(threat))) {
+            serial_printf("[av] TEHDIT ENGELLENDI: %s (%s)\n", path, threat);
+            av_record_alert(path, threat);
+            return -EACCES;
+        }
+    }
 
     /* 1.2 Onplan Koruma: Masaustu kompozitorunden (tid 0) gelen ELF baslatmalarini
      * arkaplan cekirdek is parcasina (SMP'de AP cekirdegine) devret; UI ve fare
@@ -507,7 +628,10 @@ int posix_spawn_elf_path(const char *path, char *const argv[], int argc) {
                 memcpy(job->path, path, pn);
                 job->path[pn] = 0;
                 job->afs_h = h;
-                job->sz = sz;
+                job->base_off = base_off;
+                job->sz = elf_sz;
+                job->is_system = is_sys;
+                memcpy(job->app_name, app_name, sizeof(job->app_name));
                 int ac = (argv && argc > 0) ? argc : 0;
                 if (ac > 8) ac = 8;
                 job->argc = ac;
@@ -536,7 +660,7 @@ int posix_spawn_elf_path(const char *path, char *const argv[], int argc) {
             sched_irq_restore(lf);
         }
     }
-    return spawn_elf_common(path, 0, h, sz, argv, argc);
+    return spawn_elf_common(path, 0, h, base_off, elf_sz, argv, argc, is_sys, app_name);
 }
 
 /* Kernel icinden bir POSIX surecinin bitmesini bekle (selftest / elfrun icin). */
@@ -586,6 +710,8 @@ int64_t posix_sys_fork_ex(posix_regs_t *regs, uint64_t child_stack, uint64_t fla
     ch->gid = par->gid;
     ch->egid = par->egid;
     ch->cap_mask = par->cap_mask;
+    ch->is_system = par->is_system;
+    memcpy(ch->app_name, par->app_name, sizeof(ch->app_name));
     strcpy(ch->cwd, par->cwd);
     strcpy(ch->exe_path, par->exe_path);
 
@@ -828,11 +954,37 @@ int64_t posix_sys_execve(posix_regs_t *regs, uint64_t path_va,
         return -EFAULT;
     }
 
-    uint64_t elf_sz = 0;
-    void *afs_h = find_afs_elf(path, &elf_sz);
+    uint64_t file_sz = 0, base_off = 0, elf_sz = 0;
+    void *afs_h = find_afs_elf(path, &file_sz);
     if (!afs_h) {
         serial_printf("[execve] pid=%d ENOENT path='%s'\n", p->pid, path);
         return -ENOENT;
+    }
+    uint8_t new_is_sys = 0;
+    char new_app_name[48];
+    new_app_name[0] = 0;
+    int rrc = resolve_afs_elf_slice(path, afs_h, file_sz, &base_off, &elf_sz,
+                                    &new_is_sys, new_app_name, sizeof(new_app_name));
+    if (rrc < 0) {
+        serial_printf("[execve] pid=%d ENOEXEC path='%s'\n", p->pid, path);
+        return rrc;
+    }
+
+    /* Ring-3 Siki Izin Kapisi: sistem disi surec execve cagiriyorsa onay iste */
+    if (sec_strict_is_enabled() && !p->is_system) {
+        if (sec_consent_gate_proc(p, SEC_T_EXEC, path) != 0) {
+            return -EACCES;
+        }
+    }
+
+    /* Arctian Shield: calistirma oncesi antivirus kapisi (sistem uygulamalari haric) */
+    if (av_is_enabled() && !new_is_sys) {
+        char threat[64];
+        if (av_scan_file(path, threat, sizeof(threat))) {
+            serial_printf("[av] TEHDIT ENGELLENDI: %s (%s)\n", path, threat);
+            av_record_alert(path, threat);
+            return -EACCES;
+        }
     }
 
     /* argv ve envp'yi eski adres alanindan heap tamponlarina kopyala
@@ -900,7 +1052,8 @@ int64_t posix_sys_execve(posix_regs_t *regs, uint64_t path_va,
     int rc = posix_vm_init_proc(p);
     posix_elf_info_t info;
     if (rc == 0)
-        rc = posix_elf_load_afs(p, afs_h, elf_sz, k_argv, argc, k_envp, envc, &info);
+        rc = posix_elf_load_afs_off(p, afs_h, base_off, elf_sz,
+                                    k_argv, argc, k_envp, envc, &info);
 
     kfree(k_args);
     kfree(k_envs);
@@ -947,6 +1100,9 @@ int64_t posix_sys_execve(posix_regs_t *regs, uint64_t path_va,
 
     posix_fd_close_all(p, 1);  /* yalniz FD_CLOEXEC kapat */
     set_proc_exe_path(p, path);
+    p->is_system = new_is_sys;
+    memcpy(p->app_name, new_app_name, sizeof(p->app_name));
+    p->sec_cache_n = 0;
     cur_t->fs_base = 0;
     cur_t->clear_child_tid = 0;
     sched_set_fs_base(0);

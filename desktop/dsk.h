@@ -411,11 +411,17 @@ void dsk_icon_cache_prune(void);
 /* 1.2 Bombasi: Adaptif Dock <-> Ince Ustbar gecisi (tam ekran/maksimize) */
 int  win_max_active(void);
 const char *win_max_active_title(void);
+int  win_has_visible_active(void);
+void win_active_minimize(void);
+void win_active_toggle_max(void);
+void win_active_close(void);
 int  tb_topbar_height(void);
 void tb_topbar_set_clock(const char *txt);
 void tb_topbar_destroy(void);
 void tb_topbar_set_locked(int locked);
 void tb_adaptive_sync(void);
+int  tb_peek_active(void);
+int  switcher_is_open(void);
 
 /* Hareketi azalt (kv 'motion' tersi): 1 ise acilis/kapanma animasyonlari
  * atlanip son deger aninda uygulanir. settings.c tarafindan tanimlanir. */
@@ -427,12 +433,14 @@ void title_drag_cb(lv_event_t *e);
 void title_dbl_cb(lv_event_t *e);
 void win_resize_poll(void);
 int  win_resize_is_active(void);
+int  win_drag_is_active(void);
 /* Global snap kisayolu kancasi: 20=sol, 21=sag, 22=maks/geri, 23=geri */
 void win_snap_hotkey(int hk);
 /* cozunurluk degisince acik pencereleri yeni sinirlara sigdir + relayout */
 void win_relayout_for_resolution(int aw, int ah);
 /* boyut degisince icerigin yeniden yerlesmesi icin uygulama kaydi */
 void win_set_relayout(lv_obj_t *win, void (*cb)(lv_obj_t *));
+void win_set_maximized(lv_obj_t *win, int max);
 /* Pencere kaydini verilen LVGL nesnesinden bulur (wlf_host kullanir). */
 winrec_t *winrec_of(lv_obj_t *o);/* 0.6 oz-testleri (yalnizca ARCTIAN_06_TEST ile derlenir). */
 void t06_selftest(void);
@@ -487,11 +495,15 @@ int  perm_obj_in_app(lv_obj_t *o);
 int  perm_policy(const char *path, int is_write);
 int  perm_exec(const char *cmd);
 int  perm_net(void);
+int  perm_ring3_consent(const char *app_name, int perm_type, const char *target);
+void sec_cfg_load(void);
+void sec_cfg_save(int strict_on, int av_on);
 void consent_grant_user_path(const char *id, const char *path);
 
 /* Onay penceresi    */
 void consent_set_hook(int (*fn)(int type, const char *src));
 int  consent_ask(int type, const char *src);
+int  consent_ask_for(const char *app_title, int type, const char *src);
 int  consent_is_open(void);
 int  consent_answer_now(void);
 void consent_answer(int v);
@@ -812,6 +824,7 @@ void rebuild_menu_ui(void);
 void rebuild_shell_ui(void);
 int store_install(const void *dpk, uint32_t size, char *err, int errcap);
 int store_uninstall(const char *id);
+int store_is_system(const char *id);
 int store_launch(const char *id);
 int store_installed(const char *id);
 const char *store_installed_version(const char *id);
@@ -843,6 +856,11 @@ void update_selftest(void);
 void *arctian_js_arena(unsigned long *out_size);
 void posix_win_init(void);
 void posix_win_poll_input(void);
+void posix_win_flush_dirty(void);
+int  posix_win_has_visible(void);
+int  posix_win_has_pending_dirty(void);
+int  posix_win_is_grabbed(void);
+void posix_win_ungrab(void);
 int  posix_win_ram_kb(lv_obj_t *win);
 int  posix_win_count(void);
 void desktop_main(void *arg);

@@ -1096,6 +1096,13 @@ static void open_cb(lv_event_t *e) {
 static void refresh_cb(lv_event_t *e) { (void)e; refresh(); }
 
 /* ---- Recursive remove / Trash with .meta ---- */
+static int fm_is_protected(const char *path) {
+    if (!A || !A->fs || !A->fs->stat || !path || !path[0]) return 0;
+    asi_stat_t st;
+    if (A->fs->stat(path, &st) == 0 && (st.mode & AFS_MODE_PROTECTED)) return 1;
+    return 0;
+}
+
 static int fm_remove_tree(const char *path, int depth) {
     if (depth > 12 || !A || !A->fs) return -1;
     asi_stat_t st;
@@ -1160,6 +1167,7 @@ static int fm_copy_tree_into(const char *src_dir, const char *dst_dir, int depth
 }
 
 static int fm_trash_item(const char *full_no_slash, int is_dir) {
+    if (fm_is_protected(full_no_slash)) return -2;
     if (!A || !A->fs || !A->fs->mkdir || !A->fs->create_in || !A->fs->write) return -1;
     A->fs->mkdir(FM_TRASH_DIR);
 
@@ -1228,20 +1236,31 @@ static void del_cb(lv_event_t *e) {
     (void)e;
     if (!A || !A->fs || !A->fs->remove || !fm_has_selection()) return;
     int in_trash = starts_with(cwd, FM_TRASH_DIR);
+    int blocked = 0;
     for (int i = 0; i < ent_n; i++) {
         if (!fm_selected(i)) continue;
         char full[FM_PATH];
         path_child(cwd, ents[i].rel, 0, full, sizeof(full));
+        if (fm_is_protected(full)) {
+            blocked = 1;
+            continue;
+        }
         if (in_trash) {
-            fm_remove_tree(full, 0);
+            if (fm_remove_tree(full, 0) != 0) blocked = 1;
         } else {
-            if (fm_trash_item(full, ents[i].is_dir) != 0)
-                fm_remove_tree(full, 0);
+            int tr = fm_trash_item(full, ents[i].is_dir);
+            if (tr == -2) {
+                blocked = 1;
+            } else if (tr != 0) {
+                if (fm_remove_tree(full, 0) != 0) blocked = 1;
+            }
         }
     }
     sel = -1;
     s_selected_n = 0;
     refresh();
+    if (blocked && status_lbl)
+        lv_label_set_text(status_lbl, "Sistem uygulamasi silinemez (korumali).");
 }
 
 static void newdir_ok(const char *name) {
@@ -1868,8 +1887,8 @@ static void fm_relayout(lv_obj_t *win) {
     lv_obj_t *shell = lv_obj_get_parent(win);
     int is_max = shell && lv_obj_has_flag(shell, LV_OBJ_FLAG_USER_1);
     int outer_w = shell ? lv_obj_get_width(shell) : lv_obj_get_width(win) + (is_max ? 0 : 4);
-    int outer_h = shell ? lv_obj_get_height(shell) : lv_obj_get_height(win) + 40;
-    int W = is_max ? outer_w : (outer_w - 4), H = outer_h - 40;
+    int outer_h = shell ? lv_obj_get_height(shell) : lv_obj_get_height(win) + (is_max ? 0 : 40);
+    int W = is_max ? outer_w : (outer_w - 4), H = is_max ? outer_h : (outer_h - 40);
     if (W < 360 || H < 240) return;
 
     const int toolbar_h = 52, status_h = 28, head_h = 30;
@@ -1887,11 +1906,16 @@ static void fm_relayout(lv_obj_t *win) {
 
     if (shell) {
         lv_obj_t *titlebar = lv_obj_get_child(shell, 0);
-        if (titlebar) {
-            lv_obj_set_size(titlebar, is_max ? outer_w : (outer_w - 2), 40);
-            lv_obj_align(titlebar, LV_ALIGN_TOP_MID, 0, is_max ? 0 : 1);
+        if (titlebar && !lv_obj_has_flag(titlebar, LV_OBJ_FLAG_USER_2)) {
+            if (is_max) {
+                lv_obj_add_flag(titlebar, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_remove_flag(titlebar, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_set_size(titlebar, outer_w - 2, 40);
+                lv_obj_align(titlebar, LV_ALIGN_TOP_MID, 0, 1);
+            }
         }
-        lv_obj_set_pos(win, is_max ? 0 : 2, 40);
+        lv_obj_set_pos(win, is_max ? 0 : 2, is_max ? 0 : 40);
         lv_obj_set_size(win, W, H);
     }
     if (crumb_box) { lv_obj_set_pos(crumb_box, 56, 10); lv_obj_set_size(crumb_box, crumb_w, 32); }
@@ -2055,7 +2079,9 @@ static void do_paste(void) {
         scpy(op.src[op.n], FM_PATH, srcs[i]);
         scpy(op.dst[op.n], FM_PATH, dfull);
         op.n++;
-        if (s_cut) fm_remove_tree(srcs[i], 0);
+        if (s_cut) {
+            if (!fm_is_protected(srcs[i])) fm_remove_tree(srcs[i], 0);
+        }
     }
     if (s_cut) s_cut = 0;
     if (op.n > 0) push_op(&op);
@@ -2388,6 +2414,10 @@ static void rename_ok(const char *name) {
     }
 
     int rc = -1;
+    if (fm_is_protected(from)) {
+        if (status_lbl) lv_label_set_text(status_lbl, "Sistem uygulamasi silinemez (korumali).");
+        return;
+    }
     if (A && A->fs && A->fs->rename) rc = A->fs->rename(from, to);
     if (rc != 0) {
         if (status_lbl) lv_label_set_text(status_lbl, "Yeniden adlandırılamadı");
@@ -2441,6 +2471,10 @@ static void do_move_to(int i, const char *dst_dir) {
     if (seq(cwd, dst_dir)) return;
     char full[FM_PATH];
     path_child(cwd, ents[i].rel, 0, full, sizeof(full));
+    if (fm_is_protected(full)) {
+        if (status_lbl) lv_label_set_text(status_lbl, "Sistem uygulamasi silinemez (korumali).");
+        return;
+    }
     char dname[FM_NAME];
     if (!fm_copy_one(full, dst_dir, dname, sizeof(dname))) {
         if (status_lbl) lv_label_set_text(status_lbl, "Taşınamadı");

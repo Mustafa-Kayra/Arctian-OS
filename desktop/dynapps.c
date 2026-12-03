@@ -280,6 +280,22 @@ void dyn_apply_package(dyn_app_t *d, const uint8_t *buf, uint32_t size,
 /* Tarama                                                             */
 /* ------------------------------------------------------------------ */
 
+static int dyn_is_builtin_r3_wlf(const char *name) {
+    if (!name) return 0;
+    const char *base = name;
+    for (const char *p = name; *p; p++) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    static const char *const k_builtin_r3[7] = {
+        "terminal.wlf", "dosya.wlf", "metin.wlf", "sistem.wlf",
+        "foto.wlf", "takvim.wlf", "hesap.wlf"
+    };
+    for (int i = 0; i < 7; i++) {
+        if (title_eq(base, k_builtin_r3[i])) return 1;
+    }
+    return 0;
+}
+
 void dyn_scan_one(const char *full_path) {
     /* 0.7: uygulama = yalnizca .wlf. Baska uzanti taranmaz. */
     if (!wlf_is_package_name(full_path)) return;
@@ -297,6 +313,7 @@ void dyn_scan_afs(void) {
             if (g_asi->fs->list_dir("C:/apps", i, child, sizeof(child), &isdir) != 0) continue;
             if (isdir) continue;
             if (!wlf_is_package_name(child)) continue;
+            if (dyn_is_builtin_r3_wlf(child)) continue;
             char full[96];
             int l = 0;
             const char *root = "C:/apps/";
@@ -316,6 +333,7 @@ void dyn_scan_afs(void) {
         int slash = 0;
         for (int k = 0; nm[k]; k++) if (nm[k] == '/') { slash = 1; break; }
         if (slash) continue;
+        if (dyn_is_builtin_r3_wlf(nm)) continue;
         dyn_scan_one(nm);
     }
 }
@@ -344,6 +362,9 @@ const arctian_app_t *app_get(int i) {
     v.win_h = a->win_h;
     /* 0.8: pencere davranisi bayraklari launch'a buradan gecer. */
     if (a->flags & WLF_FLAG_FULLSCREEN) v.flags |= ARCTIAN_APP_FULLSCREEN;
+    /* Ring-3 CLI araclari (busybox.wlf, tcc.wlf) GUI baslat menusunu kalabaliklastirmaz. */
+    if (a->role == WLF_ROLE_CLI && (a->flags & WLF_FLAG_RING3_ELF))
+        v.flags |= ARCTIAN_APP_NO_DESKTOP;
     return &v;
 }
 
@@ -359,6 +380,13 @@ uint32_t dyn_perms_for(int idx) {
 void dyn_app_entry(lv_obj_t *win, asi_t *asi) {
     if (g_launch_dyn < 0 || g_launch_dyn >= g_dyn_count) return;
     dyn_app_t *d = &g_dyn[g_launch_dyn];
+    if (d->flags & WLF_FLAG_RING3_ELF) {
+        if (g_asi && g_asi->posix && g_asi->posix->spawn_elf_path && d->fname[0]) {
+            char *argv[2] = { d->fname, 0 };
+            g_asi->posix->spawn_elf_path(d->fname, argv, 1);
+        }
+        return;
+    }
     d->open = 1;
     if (d->kind != 0) {
         wlf_run_entry(d, win, asi);

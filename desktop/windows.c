@@ -134,9 +134,9 @@ static void win_close_done_cb(lv_anim_t * a) {
     win_close_rec(r);
 }
 
-void win_close_cb(lv_event_t *e) {
-    winrec_t * r = (winrec_t *)lv_event_get_user_data(e);
+static void win_close_start(winrec_t *r) {
     if (!r || !r->win) return;
+    if (posix_win_is_grabbed()) posix_win_ungrab();
     if (g_reduce_motion) { win_close_rec(r); return; }
     /* cift cagri korumasi: solma suruyor, ikinci cagri no-op */
     if (lv_obj_has_flag(r->win, LV_OBJ_FLAG_USER_2)) return;
@@ -154,14 +154,22 @@ void win_close_cb(lv_event_t *e) {
     lv_anim_start(&a);
 }
 
+void win_close_cb(lv_event_t *e) {
+    win_close_start((winrec_t *)lv_event_get_user_data(e));
+}
 
-void win_min_cb(lv_event_t *e) {
-    winrec_t *r = (winrec_t *)lv_event_get_user_data(e);
+
+static void win_min_rec(winrec_t *r) {
     if (r && r->win) {
+        if (posix_win_is_grabbed()) posix_win_ungrab();
         lv_obj_add_flag(r->win, LV_OBJ_FLAG_HIDDEN);
         update_app_indicators();
         tb_adaptive_sync();
     }
+}
+
+void win_min_cb(lv_event_t *e) {
+    win_min_rec((winrec_t *)lv_event_get_user_data(e));
 }
 
 
@@ -173,6 +181,13 @@ static lv_obj_t *win_body_of(lv_obj_t *win) {
         lv_obj_t *c = lv_obj_get_child(win, i);
         if (c && lv_obj_has_flag(c, LV_OBJ_FLAG_USER_2)) return c;
     }
+    return 0;
+}
+
+static lv_obj_t *win_titlebar_of(lv_obj_t *win) {
+    if (!win || lv_obj_has_flag(win, LV_OBJ_FLAG_USER_3)) return 0;
+    lv_obj_t *tb = lv_obj_get_child(win, 0);
+    if (tb && !lv_obj_has_flag(tb, LV_OBJ_FLAG_USER_2)) return tb;
     return 0;
 }
 
@@ -226,17 +241,22 @@ static void win_layout_children(winrec_t *r) {
         return;
     }
     int is_max = lv_obj_has_flag(r->win, LV_OBJ_FLAG_USER_1);
-    lv_obj_t *tb = lv_obj_get_child(r->win, 0);
+    lv_obj_t *tb = win_titlebar_of(r->win);
     int tbh = dpi_px(36);            /* baslik cubugu tabani 36 px, dpi olcekli */
     if (tb) {
-        lv_obj_set_size(tb, is_max ? W : (W - 2), tbh);
-        lv_obj_align(tb, LV_ALIGN_TOP_MID, 0, is_max ? 0 : 1);
+        if (is_max) {
+            lv_obj_add_flag(tb, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_remove_flag(tb, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_size(tb, W - 2, tbh);
+            lv_obj_align(tb, LV_ALIGN_TOP_MID, 0, 1);
+        }
     }
     lv_obj_t *body = win_body_of(r->win);
     if (body) {
         if (is_max) {
-            lv_obj_set_pos(body, 0, tbh);
-            lv_obj_set_size(body, W, H - tbh);
+            lv_obj_set_pos(body, 0, 0);
+            lv_obj_set_size(body, W, H);
         } else {
             lv_obj_set_pos(body, 2, tbh + 2);
             lv_obj_set_size(body, W - 4, H - (tbh + 6));
@@ -247,7 +267,7 @@ static void win_layout_children(winrec_t *r) {
 static void win_apply_chrome(winrec_t *r, int max) {
     if (!r || !r->win) return;
     lv_obj_t *w = r->win;
-    lv_obj_t *tb = lv_obj_get_child(w, 0);
+    lv_obj_t *tb = win_titlebar_of(w);
     if (max) {
         lv_obj_set_style_radius(w, 0, 0);
         lv_obj_set_style_border_width(w, 0, 0);
@@ -536,7 +556,7 @@ static void win_save_pre_geom(winrec_t *r) {
         r->max_saved_x = lv_obj_get_x(w);
         r->max_saved_y = lv_obj_get_y(w);
         r->max_saved_r = lv_obj_get_style_radius(w, 0);
-        lv_obj_t *tb = lv_obj_get_child(w, 0);
+        lv_obj_t *tb = win_titlebar_of(w);
         r->max_saved_tb_r = tb ? lv_obj_get_style_radius(tb, 0) : r->max_saved_r;
     }
 }
@@ -545,26 +565,33 @@ static void win_save_pre_geom(winrec_t *r) {
  * hemen altindan ekranin en alt kenarina kadar tam doldur (dock asagi iner). */
 static void win_apply_max(winrec_t *r) {
     lv_obj_t *w = r->win;
+    if (!w || lv_obj_has_flag(w, LV_OBJ_FLAG_USER_3)) return;
     win_save_pre_geom(r);
     r->snap_side = 0;
     lv_obj_add_flag(w, LV_OBJ_FLAG_USER_1);
     lv_obj_set_style_align(w, LV_ALIGN_DEFAULT, 0);
     win_apply_chrome(r, 1);
+    lv_obj_t *tb = win_titlebar_of(w);
+    if (tb) lv_obj_add_flag(tb, LV_OBJ_FLAG_HIDDEN);
     win_layout_children(r);
     int top_h = tb_topbar_height();
     int sh = g_asi->gfx->height();
     int mh = sh - top_h;
     if (mh < dpi_px(180)) { top_h = 0; mh = sh; }
     snap_move_to(w, 0, top_h, g_asi->gfx->width(), mh);
+    if (r->relayout) win_rel_defer(r);
     tb_adaptive_sync();
 }
 
 /* Geri al: buyutulmeden/snap'ten onceki geometri ve kose/kenarlik; kayit yoksa 520x340. */
 static void win_restore_max(winrec_t *r) {
     lv_obj_t *w = r->win;
+    if (!w || lv_obj_has_flag(w, LV_OBJ_FLAG_USER_3)) return;
     lv_obj_remove_flag(w, LV_OBJ_FLAG_USER_1);
     r->snap_side = 0;
     win_apply_chrome(r, 0);
+    lv_obj_t *tb = win_titlebar_of(w);
+    if (tb) lv_obj_remove_flag(tb, LV_OBJ_FLAG_HIDDEN);
     win_layout_children(r);
     if (r->max_saved_w > 0 && r->max_saved_h > 0) {
         snap_move_to(w, r->max_saved_x, r->max_saved_y,
@@ -574,6 +601,7 @@ static void win_restore_max(winrec_t *r) {
         snap_move_to(w, (g_asi->gfx->width() - dw) / 2,
                      (g_asi->gfx->height() - dh) / 2, dw, dh);
     }
+    if (r->relayout) win_rel_defer(r);
     tb_adaptive_sync();
 }
 
@@ -623,12 +651,29 @@ void title_dbl_cb(lv_event_t *e) {
 }
 
 
-void win_max_cb(lv_event_t *e) {
-    winrec_t *r = (winrec_t *)lv_event_get_user_data(e);
+static void win_toggle_max_rec(winrec_t *r) {
     if (!r || !r->win) return;
+    if (lv_obj_has_flag(r->win, LV_OBJ_FLAG_USER_3)) return;
     if (lv_obj_has_flag(r->win, LV_OBJ_FLAG_USER_1)) win_restore_max(r);
     else win_apply_max(r);
     lv_obj_move_foreground(r->win);
+}
+
+void win_max_cb(lv_event_t *e) {
+    win_toggle_max_rec((winrec_t *)lv_event_get_user_data(e));
+}
+
+void win_set_maximized(lv_obj_t *win, int max) {
+    winrec_t *r = winrec_own(win);
+    if (!r || !r->win) return;
+    if (lv_obj_has_flag(r->win, LV_OBJ_FLAG_USER_3)) return;
+    int is_max = lv_obj_has_flag(r->win, LV_OBJ_FLAG_USER_1) ? 1 : 0;
+    if (max && !is_max) {
+        win_apply_max(r);
+        lv_obj_move_foreground(r->win);
+    } else if (!max && is_max) {
+        win_restore_max(r);
+    }
 }
 
 
@@ -676,6 +721,9 @@ static int       s_rs_sx = 0, s_rs_sy = 0;
 static int       s_rs_ox = 0, s_rs_oy = 0, s_rs_ow = 0, s_rs_oh = 0;
 static int       s_rs_pl = 0;
 
+static lv_obj_t *s_drag_win = 0;
+static int       s_drag_saved_shw = -1;
+
 static void win_clear_transient_refs(winrec_t *r) {
     if (s_rel_rec == r) {
         if (s_rel_timer) { lv_timer_delete(s_rel_timer); s_rel_timer = 0; }
@@ -687,10 +735,18 @@ static void win_clear_transient_refs(winrec_t *r) {
         s_rs_win = 0;
         s_rs_dir = RESIZE_NONE;
     }
+    if (r && r->win && s_drag_win == r->win) {
+        s_drag_win = 0;
+        s_drag_saved_shw = -1;
+    }
 }
 
 int win_resize_is_active(void) {
     return s_rs_win != 0;
+}
+
+int win_drag_is_active(void) {
+    return s_drag_win != 0;
 }
 
 static int win_resize_hit(lv_obj_t *win, int mx, int my) {
@@ -740,9 +796,7 @@ static winrec_t *win_top_unobscured_at(int mx, int my) {
 
 void win_resize_poll(void) {
     if (!g_asi || !g_asi->input || !g_asi->gfx) return;
-    int mx = g_asi->input->mouse_x();
-    int my = g_asi->input->mouse_y();
-    int left = (g_asi->input->mouse_buttons() & 1) ? 1 : 0;
+    int left = (g_asi->input->mouse_buttons && (g_asi->input->mouse_buttons() & 1)) ? 1 : 0;
 
     static uint64_t s_rs_last_ms = 0;
     static int32_t  s_rs_saved_shw = 0;
@@ -765,6 +819,8 @@ void win_resize_poll(void) {
             return;
         }
         s_rs_last_ms = now_ms;
+        int mx = g_asi->input->mouse_x();
+        int my = g_asi->input->mouse_y();
         int sw = g_asi->gfx->width();
         int sh = g_asi->gfx->height();
         int min_w = 260;
@@ -815,6 +871,8 @@ void win_resize_poll(void) {
     }
 
     if (left && !s_rs_pl && !g_modal) {
+        int mx = g_asi->input->mouse_x();
+        int my = g_asi->input->mouse_y();
         winrec_t *r = win_top_unobscured_at(mx, my);
         if (r && r->win) {
             int dir = win_resize_hit(r->win, mx, my);
@@ -844,8 +902,6 @@ void win_resize_poll(void) {
 void title_drag_cb(lv_event_t *e) {
     if (win_resize_is_active()) return;
     static int s_drag_sy = 0;
-    static int s_drag_saved_shw = -1;
-    static lv_obj_t *s_drag_win = 0;
     static uint64_t s_drag_last_ms = 0;
     lv_event_code_t code = lv_event_get_code(e);
     lv_obj_t *win = (lv_obj_t *)lv_event_get_user_data(e);
@@ -912,13 +968,15 @@ void title_drag_cb(lv_event_t *e) {
         int dy = p.y - g_last_y;
         g_last_x = p.x;
         g_last_y = p.y;
-        if (dx != 0 || dy != 0) {
-            winrec_t *r = winrec_own(win);
-            if (r) r->snap_side = 0;
-        }
+        if (dx == 0 && dy == 0) return;
 
-        int nx = lv_obj_get_x(win) + dx;
-        int ny = lv_obj_get_y(win) + dy;
+        winrec_t *r = winrec_own(win);
+        if (r) r->snap_side = 0;
+
+        int cur_x = lv_obj_get_x(win);
+        int cur_y = lv_obj_get_y(win);
+        int nx = cur_x + dx;
+        int ny = cur_y + dy;
 
         /* pencereyi ekranda tut */
         int sw = g_asi->gfx->width();
@@ -928,7 +986,8 @@ void title_drag_cb(lv_event_t *e) {
         if (ny < 0) ny = 0;
         if (nx + ww > sw) nx = sw - ww;
         if (ny > sh - dpi_px(120)) ny = sh - dpi_px(120);   /* altta gorunur kenar */
-        lv_obj_set_pos(win, nx, ny);
+        if (nx != cur_x || ny != cur_y)
+            lv_obj_set_pos(win, nx, ny);
     } else if (code == LV_EVENT_RELEASED) {
         if (s_drag_win == win && s_drag_saved_shw > 0) {
             lv_obj_set_style_shadow_width(win, s_drag_saved_shw, 0);
@@ -1201,6 +1260,38 @@ winrec_t *winrec_top(void) {
             if (g_recs[j] && g_recs[j]->win == ch) return g_recs[j];
     }
     return 0;
+}
+
+static winrec_t *win_top_visible_ws(void) {
+    lv_obj_t *scr = lv_screen_active();
+    if (!scr) return 0;
+    uint32_t n = lv_obj_get_child_count(scr);
+    for (int i = (int)n - 1; i >= 0; i--) {
+        lv_obj_t *ch = lv_obj_get_child(scr, i);
+        if (!ch || lv_obj_has_flag(ch, LV_OBJ_FLAG_HIDDEN)) continue;
+        if (lv_obj_has_flag(ch, LV_OBJ_FLAG_USER_2)) continue;
+        for (int j = 0; j < MAX_WINS; j++) {
+            winrec_t *r = g_recs[j];
+            if (r && r->win == ch && r->ws == g_ws) return r;
+        }
+    }
+    return 0;
+}
+
+int win_has_visible_active(void) {
+    return win_top_visible_ws() ? 1 : 0;
+}
+
+void win_active_minimize(void) {
+    win_min_rec(win_top_visible_ws());
+}
+
+void win_active_toggle_max(void) {
+    win_toggle_max_rec(win_top_visible_ws());
+}
+
+void win_active_close(void) {
+    win_close_start(win_top_visible_ws());
 }
 
 

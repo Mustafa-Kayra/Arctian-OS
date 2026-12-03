@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+TOOLCHAIN_DIR="$REPO_ROOT/sdk/toolchain"
+CC="$TOOLCHAIN_DIR/arctian-cc"
+
+OUT_ELF="${1:-$REPO_ROOT/build/userland/busybox.elf}"
+BUILD_ROOT="${BUSYBOX_BUILD_DIR:-/tmp/busybox-build}"
+BB_VER="1.36.1"
+BB_TARBALL="busybox-${BB_VER}.tar.bz2"
+BB_URL="https://busybox.net/downloads/${BB_TARBALL}"
+BB_SRC="$BUILD_ROOT/busybox-${BB_VER}"
+
+export PATH="$HOME/arctian-toolchain/host/bin:$PATH"
+
+mkdir -p "$BUILD_ROOT" "$(dirname "$OUT_ELF")"
+
+if [ ! -f "$BUILD_ROOT/$BB_TARBALL" ]; then
+    echo "[BusyBox] Downloading $BB_URL..."
+    curl -fSL --retry 3 "$BB_URL" -o "$BUILD_ROOT/$BB_TARBALL"
+fi
+
+if [ ! -d "$BB_SRC" ]; then
+    echo "[BusyBox] Extracting $BB_TARBALL -> $BUILD_ROOT..."
+    tar -xjf "$BUILD_ROOT/$BB_TARBALL" -C "$BUILD_ROOT"
+fi
+
+CFG_FRAG="$BUILD_ROOT/enable.cfg"
+cat > "$CFG_FRAG" <<'EOF'
+CONFIG_STATIC=y
+CONFIG_LFS=y
+CONFIG_LONG_OPTS=y
+CONFIG_SHOW_USAGE=y
+CONFIG_FEATURE_VERBOSE_USAGE=y
+CONFIG_FEATURE_COMPRESS_USAGE=y
+CONFIG_BUSYBOX=y
+CONFIG_FEATURE_SHOW_SCRIPT=y
+CONFIG_FEATURE_INSTALLER=y
+CONFIG_FEATURE_PREFER_APPLETS=y
+CONFIG_BUSYBOX_EXEC_PATH="/proc/self/exe"
+CONFIG_FEATURE_EDITING=y
+CONFIG_FEATURE_EDITING_MAX_LEN=1024
+CONFIG_FEATURE_EDITING_HISTORY=255
+CONFIG_FEATURE_TAB_COMPLETION=y
+CONFIG_FEATURE_EDITING_FANCY_PROMPT=y
+CONFIG_FEATURE_EDITING_WINCH=y
+CONFIG_UNICODE_SUPPORT=y
+CONFIG_SH_IS_ASH=y
+CONFIG_ASH=y
+CONFIG_ASH_OPTIMIZE_FOR_SIZE=y
+CONFIG_ASH_INTERNAL_GLOB=y
+CONFIG_ASH_BASH_COMPAT=y
+CONFIG_ASH_JOB_CONTROL=y
+CONFIG_ASH_ALIAS=y
+CONFIG_ASH_RANDOM_SUPPORT=y
+CONFIG_ASH_EXPAND_PRMT=y
+CONFIG_ASH_ECHO=y
+CONFIG_ASH_PRINTF=y
+CONFIG_ASH_TEST=y
+CONFIG_ASH_SLEEP=y
+CONFIG_ASH_HELP=y
+CONFIG_ASH_GETOPTS=y
+CONFIG_ASH_CMDCMD=y
+CONFIG_FEATURE_SH_MATH=y
+CONFIG_FEATURE_SH_MATH_64=y
+CONFIG_FEATURE_SH_STANDALONE=y
+CONFIG_FEATURE_SH_NOFORK=y
+CONFIG_LS=y
+CONFIG_FEATURE_LS_FILETYPES=y
+CONFIG_FEATURE_LS_FOLLOWLINKS=y
+CONFIG_FEATURE_LS_RECURSIVE=y
+CONFIG_FEATURE_LS_WIDTH=y
+CONFIG_FEATURE_LS_SORTFILES=y
+CONFIG_FEATURE_LS_TIMESTAMPS=y
+CONFIG_FEATURE_LS_USERNAME=y
+CONFIG_FEATURE_LS_COLOR=y
+CONFIG_FEATURE_HUMAN_READABLE=y
+CONFIG_CAT=y
+CONFIG_FEATURE_CATN=y
+CONFIG_FEATURE_CATV=y
+CONFIG_ECHO=y
+CONFIG_FEATURE_FANCY_ECHO=y
+CONFIG_CP=y
+CONFIG_FEATURE_CP_LONG_OPTIONS=y
+CONFIG_MV=y
+CONFIG_RM=y
+CONFIG_MKDIR=y
+CONFIG_RMDIR=y
+CONFIG_PWD=y
+CONFIG_UNAME=y
+CONFIG_GREP=y
+CONFIG_EGREP=y
+CONFIG_FGREP=y
+CONFIG_FEATURE_GREP_CONTEXT=y
+CONFIG_SED=y
+CONFIG_AWK=y
+CONFIG_FEATURE_AWK_LIBM=y
+CONFIG_FEATURE_AWK_GNU_EXTENSIONS=y
+CONFIG_HEAD=y
+CONFIG_FEATURE_FANCY_HEAD=y
+CONFIG_TAIL=y
+CONFIG_FEATURE_FANCY_TAIL=y
+CONFIG_WC=y
+CONFIG_FEATURE_WC_LARGE=y
+CONFIG_SORT=y
+CONFIG_FEATURE_SORT_BIG=y
+CONFIG_UNIQ=y
+CONFIG_CUT=y
+CONFIG_FEATURE_CUT_REGEX=y
+CONFIG_TR=y
+CONFIG_FEATURE_TR_CLASSES=y
+CONFIG_FEATURE_TR_EQUIV=y
+CONFIG_FIND=y
+CONFIG_FEATURE_FIND_PRINT0=y
+CONFIG_FEATURE_FIND_MTIME=y
+CONFIG_FEATURE_FIND_ATIME=y
+CONFIG_FEATURE_FIND_CTIME=y
+CONFIG_FEATURE_FIND_MMIN=y
+CONFIG_FEATURE_FIND_PERM=y
+CONFIG_FEATURE_FIND_TYPE=y
+CONFIG_FEATURE_FIND_EXECUTABLE=y
+CONFIG_FEATURE_FIND_XDEV=y
+CONFIG_FEATURE_FIND_MAXDEPTH=y
+CONFIG_FEATURE_FIND_NEWER=y
+CONFIG_FEATURE_FIND_EXEC=y
+CONFIG_FEATURE_FIND_EXEC_PLUS=y
+CONFIG_FEATURE_FIND_USER=y
+CONFIG_FEATURE_FIND_GROUP=y
+CONFIG_FEATURE_FIND_NOT=y
+CONFIG_FEATURE_FIND_DEPTH=y
+CONFIG_FEATURE_FIND_PAREN=y
+CONFIG_FEATURE_FIND_SIZE=y
+CONFIG_FEATURE_FIND_PRUNE=y
+CONFIG_FEATURE_FIND_DELETE=y
+CONFIG_FEATURE_FIND_EMPTY=y
+CONFIG_FEATURE_FIND_PATH=y
+CONFIG_FEATURE_FIND_REGEX=y
+CONFIG_HEXDUMP=y
+CONFIG_HD=y
+CONFIG_SHA256SUM=y
+CONFIG_VI=y
+CONFIG_FEATURE_VI_MAX_LEN=4096
+CONFIG_FEATURE_VI_COLON=y
+CONFIG_FEATURE_VI_YANKMARK=y
+CONFIG_FEATURE_VI_SEARCH=y
+CONFIG_FEATURE_VI_USE_SIGNALS=y
+CONFIG_FEATURE_VI_DOT_CMD=y
+CONFIG_FEATURE_VI_READONLY=y
+CONFIG_FEATURE_VI_SETOPTS=y
+CONFIG_FEATURE_VI_SET=y
+CONFIG_FEATURE_VI_WIN_RESIZE=y
+CONFIG_FEATURE_VI_UNDO=y
+CONFIG_FEATURE_VI_UNDO_QUEUE=y
+CONFIG_FEATURE_VI_UNDO_QUEUE_MAX=256
+CONFIG_ENV=y
+CONFIG_SLEEP=y
+CONFIG_FEATURE_FANCY_SLEEP=y
+CONFIG_TRUE=y
+CONFIG_FALSE=y
+CONFIG_TEST=y
+CONFIG_TEST1=y
+CONFIG_TEST2=y
+CONFIG_FEATURE_TEST_64=y
+CONFIG_EXPR=y
+CONFIG_BASENAME=y
+CONFIG_DIRNAME=y
+CONFIG_TOUCH=y
+CONFIG_FEATURE_TOUCH_SUSV3=y
+CONFIG_STAT=y
+CONFIG_FEATURE_STAT_FORMAT=y
+CONFIG_FEATURE_STAT_FILESYSTEM=y
+CONFIG_FREE=y
+CONFIG_PS=y
+CONFIG_FEATURE_PS_WIDE=y
+CONFIG_FEATURE_PS_LONG=y
+CONFIG_FEATURE_PS_TIME=y
+CONFIG_FEATURE_PS_ADDITIONAL_COLUMNS=y
+CONFIG_KILL=y
+CONFIG_CLEAR=y
+CONFIG_DATE=y
+CONFIG_FEATURE_DATE_ISOFMT=y
+CONFIG_FEATURE_DATE_COMPAT=y
+CONFIG_WHOAMI=y
+CONFIG_ID=y
+CONFIG_CHMOD=y
+CONFIG_LN=y
+CONFIG_READLINK=y
+CONFIG_FEATURE_READLINK_FOLLOW=y
+CONFIG_DIFF=y
+CONFIG_FEATURE_DIFF_LONG_OPTIONS=y
+CONFIG_FEATURE_DIFF_DIR=y
+CONFIG_TAR=y
+CONFIG_FEATURE_TAR_LONG_OPTIONS=y
+CONFIG_FEATURE_TAR_CREATE=y
+CONFIG_FEATURE_TAR_AUTODETECT=y
+CONFIG_FEATURE_TAR_FROM=y
+CONFIG_FEATURE_TAR_OLDGNU_COMPATIBILITY=y
+CONFIG_FEATURE_TAR_GNU_EXTENSIONS=y
+CONFIG_FEATURE_TAR_UNAME_GNAME=y
+CONFIG_FEATURE_SEAMLESS_GZ=y
+CONFIG_GZIP=y
+CONFIG_FEATURE_GZIP_LONG_OPTIONS=y
+CONFIG_FEATURE_GZIP_DECOMPRESS=y
+CONFIG_GUNZIP=y
+CONFIG_FEATURE_GUNZIP_LONG_OPTIONS=y
+EOF
+
+cd "$BB_SRC"
+echo "[BusyBox] Configuring (allnoconfig + enable.cfg)..."
+make allnoconfig >/dev/null
+python3 - "$CFG_FRAG" .config <<'PYEOF'
+import sys
+frag_path, cfg_path = sys.argv[1], sys.argv[2]
+cfg = {}
+with open(frag_path) as f:
+    for line in f:
+        s = line.strip()
+        if s and not s.startswith("#") and "=" in s:
+            k, v = s.split("=", 1)
+            cfg[k] = v
+out = []
+seen = set()
+with open(cfg_path) as f:
+    for line in f:
+        s = line.strip()
+        matched = False
+        for k, v in cfg.items():
+            if s == f"# {k} is not set" or s.startswith(f"{k}="):
+                out.append(f"{k}={v}\n")
+                seen.add(k)
+                matched = True
+                break
+        if not matched:
+            out.append(line)
+for k, v in cfg.items():
+    if k not in seen:
+        out.append(f"{k}={v}\n")
+with open(cfg_path, "w") as f:
+    f.writelines(out)
+PYEOF
+set +o pipefail
+yes "" | make oldconfig >/dev/null
+set -o pipefail
+
+echo "[BusyBox] Building with $CC..."
+make -j"$(nproc)" HOSTCC=gcc CC="$CC" LD="gcc -m64"
+
+echo "[BusyBox] Installing & stripping -> $OUT_ELF..."
+cp -f "$BB_SRC/busybox_unstripped" "$OUT_ELF"
+strip --strip-all "$OUT_ELF"
+
+echo "[BusyBox] Binary size:"
+ls -lh "$OUT_ELF"
+stat -c "Exact bytes: %s" "$OUT_ELF"
+
+echo "[BusyBox] ELF verification:"
+readelf -h "$OUT_ELF" | grep -E 'Class:|Type:|Machine:|Entry point'
+echo "PT_INTERP count: $(readelf -l "$OUT_ELF" | grep -c 'INTERP' || true)"
+echo "NEEDED count:    $(readelf -d "$OUT_ELF" | grep -c 'NEEDED' || true)"
+echo "TEXTREL count:   $(readelf -d "$OUT_ELF" | grep -c 'TEXTREL' || true)"
+
+echo "[BusyBox] Applet check:"
+"$OUT_ELF" --list | wc -l
+"$OUT_ELF" --list | tr '\n' ' '; echo ""
+
+echo "[BusyBox] Smoke tests:"
+SMOKE_TMP="$(mktemp -d)"
+trap 'rm -rf "$SMOKE_TMP"' EXIT
+[ "$("$OUT_ELF" sh -c 'echo hello_arctian | tr a-z A-Z')" = "HELLO_ARCTIAN" ]
+[ "$("$OUT_ELF" awk 'BEGIN{print 6*7}')" = "42" ]
+[ "$(echo 'hello world' | "$OUT_ELF" sed 's/world/arctian/')" = "hello arctian" ]
+[ "$("$OUT_ELF" sh -c 'printf arctian | sha256sum | cut -d" " -f1')" = "$(printf arctian | sha256sum | cut -d' ' -f1)" ]
+printf 'b\na\nb\n' > "$SMOKE_TMP/in.txt"
+[ "$("$OUT_ELF" sort "$SMOKE_TMP/in.txt" | "$OUT_ELF" uniq | "$OUT_ELF" wc -l)" = "2" ]
+"$OUT_ELF" grep -q '^a$' "$SMOKE_TMP/in.txt"
+[ "$("$OUT_ELF" expr 10 + 32)" = "42" ]
+"$OUT_ELF" test 5 -gt 3
+"$OUT_ELF" [ -f "$OUT_ELF" ]
+"$OUT_ELF" mkdir -p "$SMOKE_TMP/d1/d2"
+"$OUT_ELF" cp "$SMOKE_TMP/in.txt" "$SMOKE_TMP/d1/f1.txt"
+"$OUT_ELF" mv "$SMOKE_TMP/d1/f1.txt" "$SMOKE_TMP/d1/d2/f2.txt"
+[ "$("$OUT_ELF" find "$SMOKE_TMP/d1" -name f2.txt | "$OUT_ELF" wc -l)" = "1" ]
+"$OUT_ELF" tar -czf "$SMOKE_TMP/a.tar.gz" -C "$SMOKE_TMP/d1" d2
+[ "$("$OUT_ELF" tar -tzf "$SMOKE_TMP/a.tar.gz" | "$OUT_ELF" grep -c f2.txt)" = "1" ]
+[ "$("$OUT_ELF" gzip -c "$SMOKE_TMP/in.txt" | "$OUT_ELF" gunzip -c | "$OUT_ELF" wc -l)" = "3" ]
+"$OUT_ELF" hd -n 16 "$OUT_ELF" >/dev/null
+"$OUT_ELF" stat -c '%s' "$OUT_ELF" >/dev/null
+"$OUT_ELF" true
+! "$OUT_ELF" false
+echo "[BusyBox] All smoke tests PASSED!"

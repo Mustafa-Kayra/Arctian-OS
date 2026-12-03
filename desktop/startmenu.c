@@ -207,7 +207,7 @@ static void sm_rebuild_results(const char *q) {
     int rows = 0;
     for (int i = 0; i < app_total(); i++) {
         const arctian_app_t *a = app_get(i);
-        if (!a) continue;
+        if (!a || (a->flags & ARCTIAN_APP_NO_DESKTOP)) continue;
         if (!sm_ci_has(a->title, q) && !sm_ci_has(a->name, q) &&
             !sm_ci_has(a->category, q)) continue;
         sm_result_row(s_sm_results, i, a);
@@ -243,7 +243,7 @@ static void sm_all_rebuild(void) {
     const char *key = sm_cat_key(s_sm_cat);
     for (int i = 0; i < app_total(); i++) {
         const arctian_app_t *a = app_get(i);
-        if (!a) continue;
+        if (!a || (a->flags & ARCTIAN_APP_NO_DESKTOP)) continue;
         if (key[0]) {
             if (s_sm_cat == 5) {
                 if (!sm_ci_has(a->category, "Mağaza") &&
@@ -602,6 +602,8 @@ void build_start_menu(lv_obj_t *scr) {
             shown_idx[n++] = ai;
         }
         for (int i = 0; i < app_total() && n < 6; i++) {
+            const arctian_app_t *a = app_get(i);
+            if (!a || (a->flags & ARCTIAN_APP_NO_DESKTOP)) continue;
             int dup = 0;
             for (int k = 0; k < n; k++) if (shown_idx[k] == i) { dup = 1; break; }
             if (!dup) shown_idx[n++] = i;

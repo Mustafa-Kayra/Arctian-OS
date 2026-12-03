@@ -14,6 +14,8 @@ int64_t wolf_bridge_wait(uint64_t buf_va);
 /* kp init: izole calistirma baslarken/bitarken. */
 void wolf_bridge_attach(void *body, void *api, uint64_t buf_va);
 void wolf_bridge_detach(void);
+int  wolf_bridge_is_active(void);
+void wolf_bridge_post_exit(void *body);
 
 /* asi_wlf_t kancalari (masaustu cagirir). */
 int  wolf_bridge_event_push(void *body, uint64_t cb, uint64_t user,

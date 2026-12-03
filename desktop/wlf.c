@@ -231,7 +231,12 @@ int wlf_validate(const uint8_t *buf, uint32_t size, const wlf_header_t **out) {
     uint32_t icon_off = wlf_icon_off(buf, size);
     if ((uint64_t)icon_off + h->icon_len > body) return -8;
     if (h->payload_off < icon_off + h->icon_len) return -8;
-    if (h->kind == WLF_KIND_NATIVE) {
+    if (h->flags & WLF_FLAG_RING3_ELF) {
+        if (h->payload_len < 64u) return -5;
+        const uint8_t *pl_hdr = buf + h->payload_off;
+        if (pl_hdr[0] != 0x7Fu || pl_hdr[1] != 'E' ||
+            pl_hdr[2] != 'L'  || pl_hdr[3] != 'F' || pl_hdr[4] != 2u) return -11;
+    } else if (h->kind == WLF_KIND_NATIVE) {
         if (h->load_addr < WLF_BASE) return -9;
         if ((uint64_t)h->load_addr + h->image_size + h->bss_size >
             (uint64_t)WLF_BASE + WLF_MAX) return -10;
@@ -255,7 +260,8 @@ int wlf_validate(const uint8_t *buf, uint32_t size, const wlf_header_t **out) {
 void wlf_apply_package(dyn_app_t *d, const uint8_t *buf, uint32_t size,
                        const wlf_header_t *h) {
     (void)size;
-    d->kind = (h->kind == WLF_KIND_NATIVE) ? 1 : 2;
+    d->kind = (h->flags & WLF_FLAG_RING3_ELF) ? 3
+              : ((h->kind == WLF_KIND_NATIVE) ? 1 : 2);
     d->load_addr = h->load_addr;
     d->image_size = h->image_size;
     d->bss_size = h->bss_size;
@@ -365,6 +371,15 @@ static int wlf_run_native(dyn_app_t *d, const uint8_t *image, uint32_t size,
 
 void wlf_run_entry(dyn_app_t *d, lv_obj_t *body, asi_t *asi) {
     if (!d) return;
+    if (d->flags & WLF_FLAG_RING3_ELF) {
+        if (g_asi && g_asi->posix && g_asi->posix->spawn_elf_path && d->fname[0]) {
+            char *argv[2] = { d->fname, 0 };
+            if (g_asi->posix->spawn_elf_path(d->fname, argv, 1) >= 0) return;
+        }
+        wlf_host_reset(body);
+        wlf_host_error("Ring-3 ELF64 baslatilamadi");
+        return;
+    }
     wlf_host_reset(body);
     /* Madde 36: paket ortak s_wlf_buf'e degil kendi tamponuna okunur;
      * boylece calisma sirasinda baska bir tara/kur o tamponu ezemez.
@@ -401,6 +416,16 @@ void wlf_run_entry(dyn_app_t *d, lv_obj_t *body, asi_t *asi) {
 
 int wlf_run_cli(dyn_app_t *d, const char *arg, void (*puts)(const char *s)) {
     if (!d) return -1;
+    if (d->flags & WLF_FLAG_RING3_ELF) {
+        if (g_asi && g_asi->posix && g_asi->posix->spawn_elf_path && d->fname[0]) {
+            char *argv[3] = { d->fname, (arg && arg[0]) ? (char *)arg : 0, 0 };
+            int argc = (arg && arg[0]) ? 2 : 1;
+            int rc = g_asi->posix->spawn_elf_path(d->fname, argv, argc);
+            return rc >= 0 ? 0 : -1;
+        }
+        if (puts) puts("Ring-3 ELF64 baslatici yok\n");
+        return -1;
+    }
     /* Madde 36: paylasilan s_wlf_buf yerine kendi tamponu (bkz.
      * wlf_run_entry aciklamasi). */
     uint8_t *buf = 0;
@@ -672,8 +697,15 @@ int wlf_remove(const char *id) {
     if (idx < 0) return -1;
     dyn_app_t *d = &g_dyn[idx];
     if (d->open) return -2;
-    if (g_asi && g_asi->fs && g_asi->fs->remove && d->fname[0])
-        g_asi->fs->remove(d->fname);
+    if (d->flags & WLF_FLAG_SYSTEM) return -3;
+    if (g_asi && g_asi->fs && g_asi->fs->stat && d->fname[0]) {
+        asi_stat_t st;
+        if (g_asi->fs->stat(d->fname, &st) == 0 && (st.mode & AFS_MODE_PROTECTED))
+            return -3;
+    }
+    if (g_asi && g_asi->fs && g_asi->fs->remove && d->fname[0]) {
+        if (g_asi->fs->remove(d->fname) != 0) return -3;
+    }
     for (int i = idx; i < g_dyn_count - 1; i++) g_dyn[i] = g_dyn[i + 1];
     if (g_dyn_count > idx) g_dyn_count--;
     return 0;

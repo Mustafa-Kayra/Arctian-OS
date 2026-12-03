@@ -57,6 +57,7 @@ typedef struct {
     int         (*set_wallpaper)(const char *afs_name);
     int         (*wallpaper_active)(void);              /* 1/0 */
     const char *(*wallpaper_name)(void);                /* aktif dosya adi veya "" */
+    int         (*is_system)(const char *id);           /* 1 = korumali sistem uygulamasi */
 } arctian_store_api_t;
 
 extern arctian_store_api_t *arctian_store;

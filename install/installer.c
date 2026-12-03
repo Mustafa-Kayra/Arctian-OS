@@ -779,12 +779,67 @@ static bool inst_populate_afs_v7(int target, uint64_t part_base, uint64_t part_s
                                            "Ofis uygulamaları kuruluyor...",
                                            office_wlfs[i].detail,
                                            &w_ok)) {
-                    *err_out = "Ofis .wlf paketi kopyalanamadı.";
+                    *err_out = "Uygulama .wlf paketi kopyalanamadı.";
                     return false;
                 }
                 if (w_ok) {
                     serial_printf("[inst] AFS v7 preinstall: %s (%u B)\n",
                                   office_wlfs[i].afs, (unsigned)opt_sz);
+                }
+            }
+        }
+    }
+
+    {
+        static const struct {
+            const char *iso;
+            const char *afs;
+            uint32_t    uid;
+            uint32_t    gid;
+            uint32_t    mode;
+            bool        prot;
+            const char *detail;
+        } r3_files[19] = {
+            { "TERMINAL.WLF", "C:/apps/terminal.wlf",  0u,    0u,    0555u, true,  "Ring-3 uygulama kuruluyor (Terminal)..." },
+            { "DOSYA.WLF",    "C:/apps/dosya.wlf",     0u,    0u,    0555u, true,  "Ring-3 uygulama kuruluyor (Dosya Yöneticisi)..." },
+            { "METIN.WLF",    "C:/apps/metin.wlf",     0u,    0u,    0555u, true,  "Ring-3 uygulama kuruluyor (Metin Düzenleyici)..." },
+            { "SISTEM.WLF",   "C:/apps/sistem.wlf",    0u,    0u,    0555u, true,  "Ring-3 uygulama kuruluyor (Sistem İzleyici)..." },
+            { "FOTO.WLF",     "C:/apps/foto.wlf",      0u,    0u,    0555u, true,  "Ring-3 uygulama kuruluyor (Fotoğraflar)..." },
+            { "TAKVIM.WLF",   "C:/apps/takvim.wlf",    0u,    0u,    0555u, true,  "Ring-3 uygulama kuruluyor (Takvim)..." },
+            { "HESAP.WLF",    "C:/apps/hesap.wlf",     0u,    0u,    0555u, true,  "Ring-3 uygulama kuruluyor (Hesap Makinesi)..." },
+            { "DOOM.WLF",     "C:/apps/doom.wlf",      1000u, 1000u, 0755u, false, "DOOM paketi kuruluyor (C:/apps/doom.wlf)..." },
+            { "BUSYBOX.WLF",  "C:/apps/busybox.wlf",   0u,    0u,    0555u, true,  "BusyBox Ring-3 kuruluyor (C:/apps/busybox.wlf)..." },
+            { "TCC.WLF",      "C:/apps/tcc.wlf",       0u,    0u,    0555u, true,  "TCC C derleyicisi kuruluyor (C:/apps/tcc.wlf)..." },
+            { "MEDYA.WLF",    "C:/apps/medya.wlf",     0u,    0u,    0555u, true,  "Ring-3 uygulama kuruluyor (Medya Oynatıcı)..." },
+            { "PYTHON.WLF",   "C:/apps/python.wlf",    0u,    0u,    0555u, true,  "Python (MicroPython) kuruluyor (C:/apps/python.wlf)..." },
+            { "LUA.WLF",      "C:/apps/lua.wlf",       0u,    0u,    0555u, true,  "Lua 5.4.7 kuruluyor (C:/apps/lua.wlf)..." },
+            { "SQLITE3.WLF",  "C:/apps/sqlite3.wlf",   0u,    0u,    0555u, true,  "SQLite 3 kuruluyor (C:/apps/sqlite3.wlf)..." },
+            { "MAKE.WLF",     "C:/apps/make.wlf",      0u,    0u,    0555u, true,  "GNU Make kuruluyor (C:/apps/make.wlf)..." },
+            { "NANO.WLF",     "C:/apps/nano.wlf",      0u,    0u,    0555u, true,  "Nano metin düzenleyici kuruluyor (C:/apps/nano.wlf)..." },
+            { "FETCH.WLF",    "C:/apps/fetch.wlf",     0u,    0u,    0555u, true,  "Fetch HTTPS indirici kuruluyor (C:/apps/fetch.wlf)..." },
+            { "RAYCAST.WLF",  "C:/apps/raycaster.wlf", 1000u, 1000u, 0755u, false, "3D Raycaster paketi kuruluyor (C:/apps/raycaster.wlf)..." },
+            { "DOOM1.WAD",    "C:/doom1.wad",          1000u, 1000u, 0644u, false, "DOOM oyun verisi kuruluyor (C:/doom1.wad)..." },
+        };
+        for (int i = 0; i < 19; i++) {
+            if (iso_size(r3_files[i].iso, &opt_sz) == 0 && opt_sz > 0) {
+                bool r3_ok = false;
+                if (!inst_v7_copy_from_iso(target, part_base, cap, inodes, &count, &data_next,
+                                           r3_files[i].iso, r3_files[i].afs,
+                                           r3_files[i].uid, r3_files[i].gid, r3_files[i].mode, pr,
+                                           "Ring-3 uygulamaları kuruluyor...",
+                                           r3_files[i].detail,
+                                           &r3_ok)) {
+                    *err_out = "Ring-3 .wlf/veri dosyası kopyalanamadı.";
+                    return false;
+                }
+                if (r3_ok) {
+                    if (r3_files[i].prot) {
+                        int sidx = inst_v7_find_slot(inodes, r3_files[i].afs);
+                        if (sidx >= 0) inodes[sidx].flags |= 0x02u; /* AFS_INODE_PROTECTED */
+                    }
+                    serial_printf("[inst] AFS v7 preinstall: %s (%u B%s)\n",
+                                  r3_files[i].afs, (unsigned)opt_sz,
+                                  r3_files[i].prot ? ", protected" : "");
                 }
             }
         }
@@ -1554,19 +1609,17 @@ void install_main(void *arg) {
     uint64_t opt_secs = 0;
     {
         uint32_t sz = 0;
-        if (iso_size("WEBKIT.ELF", &sz) == 0 && sz > 0)
-            opt_secs += ((uint64_t)sz + 511ULL) / 512ULL;
-        if (iso_size("DEJAVU.TTF", &sz) == 0 && sz > 0)
-            opt_secs += ((uint64_t)sz + 511ULL) / 512ULL;
-        if (iso_size("UNIFONT.OTF", &sz) == 0 && sz > 0)
-            opt_secs += ((uint64_t)sz + 511ULL) / 512ULL;
-        if (iso_size("CACERT.PEM", &sz) == 0 && sz > 0)
-            opt_secs += ((uint64_t)sz + 511ULL) / 512ULL;
-        static const char *wlf_iso[5] = {
-            "SAFAK.WLF", "MUREKKEP.WLF", "ABAKUS.WLF", "SAHNE.WLF", "MERCEK.WLF"
+        static const char *opt_iso[28] = {
+            "WEBKIT.ELF", "DEJAVU.TTF", "UNIFONT.OTF", "CACERT.PEM",
+            "SAFAK.WLF", "MUREKKEP.WLF", "ABAKUS.WLF", "SAHNE.WLF", "MERCEK.WLF",
+            "TERMINAL.WLF", "DOSYA.WLF", "METIN.WLF", "SISTEM.WLF",
+            "FOTO.WLF", "TAKVIM.WLF", "HESAP.WLF", "DOOM.WLF",
+            "BUSYBOX.WLF", "TCC.WLF", "MEDYA.WLF", "PYTHON.WLF",
+            "LUA.WLF", "SQLITE3.WLF", "MAKE.WLF", "NANO.WLF",
+            "FETCH.WLF", "RAYCAST.WLF", "DOOM1.WAD"
         };
-        for (int i = 0; i < 5; i++) {
-            if (iso_size(wlf_iso[i], &sz) == 0 && sz > 0)
+        for (int i = 0; i < 28; i++) {
+            if (iso_size(opt_iso[i], &sz) == 0 && sz > 0)
                 opt_secs += ((uint64_t)sz + 511ULL) / 512ULL;
         }
     }

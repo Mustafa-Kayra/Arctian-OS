@@ -105,6 +105,10 @@ typedef struct {
     /* v1.1 UTF-8 Turkce klavye girisi (ABI uyumu icin EN SONA eklendi). */
     uint32_t (*key_pop_cp)(void);
     int      (*key_pop_utf8)(char out[5]);
+    /* v1.2 Pointer Lock (Mouse Grab) & Alt/Win sorgusu (ABI uyumu icin EN SONA). */
+    void (*mouse_delta)(int *dx, int *dy);
+    int  (*alt_down)(void);
+    int  (*win_down)(void);
 } asi_input_t;
 
 typedef struct {
@@ -127,6 +131,21 @@ typedef struct {
      * elf_data == NULL || elf_size == 0 -> ESP varligini yoklar (0=var, 1=yok).
      * elf_data != NULL && elf_size > 0  -> \EFI\ARCTIAN\KERNEL.ELF atomik guncelle. */
     int  (*esp_update_kernel)(const void *elf_data, uint32_t elf_size);
+
+    /* v1.3 Arctian Shield (AV + Ring-3 Siki Izin Kapisi) — ABI uyumu icin EN SONA */
+    int         (*av_is_enabled)(void);
+    void        (*av_set_enabled)(int on);
+    int         (*av_scan_file)(const char *afs_path, char *threat_out, int threat_cap);
+    int         (*av_scan_dir)(const char *dir_path, int *files_scanned, int *threats_found,
+                               char *first_threat_path, int path_cap,
+                               char *first_threat_name, int name_cap);
+    int         (*av_quarantine_file)(const char *afs_path);
+    const char *(*av_get_last_alert)(void);
+
+    int         (*sec_strict_is_enabled)(void);
+    void        (*sec_strict_set_enabled)(int on);
+    void        (*sec_consent_register)(int (*handler)(const char *app_name, int perm_type, const char *target));
+    void        (*sec_consent_drain)(void);
 } asi_system_t;
 
 typedef struct {
@@ -136,6 +155,10 @@ typedef struct {
     uint32_t is_dir;
     uint32_t size;
 } asi_stat_t;
+
+#ifndef AFS_MODE_PROTECTED
+#define AFS_MODE_PROTECTED  0x10000u /* asi_stat_t.mode ust biti: korumali dosya */
+#endif
 
 typedef struct {
     void    *(*root)(void);
@@ -558,6 +581,8 @@ typedef struct {
     uint32_t (*clip_seq)(void);
     int      (*clip_get)(char *out, uint32_t cap);
     void     (*clip_set)(const char *str, uint32_t len, uint32_t *seq_out);
+    /* v1.2 Pencere bayraklari (MAXIMIZED | MOUSE_GRAB) (ABI uyumu icin EN SONA) */
+    void     (*gfx_register_set_flags)(void (*on_set_flags)(void *handle, uint32_t flags));
 } asi_posix_t;
 
 typedef struct {

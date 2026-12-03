@@ -1535,6 +1535,7 @@ static void cmd_pkg(const char *arg) {
         int r = arctian_store->uninstall ? arctian_store->uninstall(id) : -1;
         if (r == 0) { term_puts("Kaldirildi: "); term_puts(id); term_putc('\n'); }
         else if (r == -2) { term_puts("Uygulama acik, once kapat: "); term_puts(id); term_putc('\n'); }
+        else if (r == -3) term_puts("Sistem uygulamasi kaldirilamaz.\n");
         else term_puts("Paket bulunamadi\n");
         return;
     }
@@ -2122,8 +2123,10 @@ static void wf_info(const char *path) {
     term_puts("Surum   : "); term_puts(h->ver); term_putc('\n');
     term_puts("Yazar   : "); term_puts(h->author); term_putc('\n');
     term_puts("Tur     : ");
-    term_puts(h->kind == WLF_KIND_NATIVE ? "native (makine kodu)"
-                                         : "bytecode (OS ici derlendi)");
+    term_puts((h->flags & WLF_FLAG_RING3_ELF)
+                  ? "Ring-3 ELF64 (izole)"
+                  : (h->kind == WLF_KIND_NATIVE ? "native (makine kodu)"
+                                                : "bytecode (OS ici derlendi)"));
     term_putc('\n');
     wlf_meta_t wm;
     int hm = (wlf_meta_read(pkg, len, &wm) == 0);
@@ -2478,6 +2481,7 @@ static void cmd_wf(const char *arg) {
         int r = wlf_remove(id);
         if (r == 0) { term_puts("Kaldirildi: "); term_puts(id); term_putc('\n'); }
         else if (r == -2) term_puts("Uygulama acik, once kapat\n");
+        else if (r == -3) term_puts("Sistem uygulamasi kaldirilamaz.\n");
         else term_puts("Bulunamadi\n");
         return;
     }

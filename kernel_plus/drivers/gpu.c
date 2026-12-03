@@ -56,14 +56,14 @@ static inline uint32_t gpu_swap_rb(uint32_t p) {
            ((p & 0x000000FFu) << 16);
 }
 
-static void gpu_copy_wc_rgbx8(uint32_t *dst_vram, const uint32_t *src, size_t count) {
+static void gpu_copy_wc_rgbx8_nofence(uint32_t *dst_vram, const uint32_t *src, size_t count) {
     uint32_t tmp[256] __attribute__((aligned(32)));
     while (count > 0) {
         size_t n = (count > 256u) ? 256u : count;
         for (size_t i = 0; i < n; i++) {
             tmp[i] = gpu_swap_rb(src[i]);
         }
-        gpu_simd_copy_wc(dst_vram, tmp, n * 4u);
+        gpu_simd_copy_wc_nofence(dst_vram, tmp, n * 4u);
         dst_vram += n;
         src += n;
         count -= n;
@@ -101,14 +101,16 @@ void gpu_lfb_blit_rect(gpu_drv_t *drv, const uint32_t *src, int src_pitch_px,
         if (dx == 0 && sx == 0 && w == fb_pitch_px && w == src_pitch_px) {
             const uint32_t *sptr = src + (size_t)sy * (size_t)src_pitch_px;
             uint32_t *dptr = fb_base + (size_t)dy * (size_t)fb_pitch_px;
-            gpu_copy_wc_rgbx8(dptr, sptr, (size_t)w * (size_t)h);
+            gpu_copy_wc_rgbx8_nofence(dptr, sptr, (size_t)w * (size_t)h);
+            gpu_simd_wc_fence();
             return;
         }
         for (int row = 0; row < h; row++) {
             const uint32_t *srow = src + (size_t)(sy + row) * (size_t)src_pitch_px + (size_t)sx;
             uint32_t *drow = fb_base + (size_t)(dy + row) * (size_t)fb_pitch_px + (size_t)dx;
-            gpu_copy_wc_rgbx8(drow, srow, (size_t)w);
+            gpu_copy_wc_rgbx8_nofence(drow, srow, (size_t)w);
         }
+        gpu_simd_wc_fence();
         return;
     }
 
@@ -124,8 +126,9 @@ void gpu_lfb_blit_rect(gpu_drv_t *drv, const uint32_t *src, int src_pitch_px,
     for (int row = 0; row < h; row++) {
         const uint32_t *srow = src + (size_t)(sy + row) * (size_t)src_pitch_px + (size_t)sx;
         uint32_t *drow = fb_base + (size_t)(dy + row) * (size_t)fb_pitch_px + (size_t)dx;
-        gpu_simd_copy_wc(drow, srow, row_bytes);
+        gpu_simd_copy_wc_nofence(drow, srow, row_bytes);
     }
+    gpu_simd_wc_fence();
 }
 
 void gpu_lfb_fill_rect(gpu_drv_t *drv, int x, int y, int w, int h, uint32_t color) {
@@ -150,9 +153,10 @@ void gpu_lfb_fill_rect(gpu_drv_t *drv, int x, int y, int w, int h, uint32_t colo
     }
 
     for (int row = 0; row < h; row++) {
-        gpu_simd_fill32_wc(fb_base + (size_t)(y + row) * (size_t)fb_pitch_px + (size_t)x,
-                           color, (size_t)w);
+        gpu_simd_fill32_wc_nofence(fb_base + (size_t)(y + row) * (size_t)fb_pitch_px + (size_t)x,
+                                   color, (size_t)w);
     }
+    gpu_simd_wc_fence();
 }
 
 void gpu_lfb_alpha_blend(gpu_drv_t *drv, const uint32_t *src, int src_pitch_px,
@@ -647,21 +651,23 @@ void gpu_vsync_flip(void) {
                              (uint32_t)next_page * drv->page_stride_y * (uint32_t)fb_pitch_px;
         if (drv->rgbx8) {
             if (cw == bw && cw == fb_pitch_px) {
-                gpu_copy_wc_rgbx8(dst_base, bb, (size_t)cw * (size_t)ch);
+                gpu_copy_wc_rgbx8_nofence(dst_base, bb, (size_t)cw * (size_t)ch);
             } else {
                 for (int row = 0; row < ch; row++) {
-                    gpu_copy_wc_rgbx8(dst_base + (size_t)row * (size_t)fb_pitch_px,
-                                      bb + (size_t)row * (size_t)bw, (size_t)cw);
+                    gpu_copy_wc_rgbx8_nofence(dst_base + (size_t)row * (size_t)fb_pitch_px,
+                                              bb + (size_t)row * (size_t)bw, (size_t)cw);
                 }
             }
+            gpu_simd_wc_fence();
         } else if (cw == bw && cw == fb_pitch_px) {
             gpu_simd_copy_wc(dst_base, bb, (size_t)cw * (size_t)ch * 4u);
         } else {
             size_t row_bytes = (size_t)cw * 4u;
             for (int row = 0; row < ch; row++) {
-                gpu_simd_copy_wc(dst_base + (size_t)row * (size_t)fb_pitch_px,
-                                 bb + (size_t)row * (size_t)bw, row_bytes);
+                gpu_simd_copy_wc_nofence(dst_base + (size_t)row * (size_t)fb_pitch_px,
+                                         bb + (size_t)row * (size_t)bw, row_bytes);
             }
+            gpu_simd_wc_fence();
         }
         (void)drv->ops.page_flip(drv, next_page);
         return;

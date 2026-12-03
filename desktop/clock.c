@@ -15,6 +15,17 @@ void clock_tick(void) {
         if (g_tb_clock) lv_obj_remove_flag(g_tb_clock, LV_OBJ_FLAG_HIDDEN);
     }
     if (!g_asi->time || !g_asi->time->now) return;
+    /* CMOS RTC okumasini saniyede birle sinirla: saat yalnizca SS:DD gosterir;
+     * 30 ms'de bir outb/inb(0x70/0x71) + cli VMEXIT'i uretmeye gerek yok. */
+    static uint64_t s_last_rtc_poll_ms = 0;
+    if (g_clock_last_sec >= 0 && g_asi->time->ticks_ms) {
+        uint64_t now_ms = g_asi->time->ticks_ms();
+        if (s_last_rtc_poll_ms && (now_ms - s_last_rtc_poll_ms) < 1000u)
+            return;
+        s_last_rtc_poll_ms = now_ms;
+    } else if (g_asi->time->ticks_ms) {
+        s_last_rtc_poll_ms = g_asi->time->ticks_ms();
+    }
     asi_datetime_t dt;
     if (!g_asi->time->now(&dt)) return;
     /* H3: yalnizca saniye karsilastirmak dakika atlamasina yol aciyordu

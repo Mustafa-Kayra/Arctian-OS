@@ -474,6 +474,10 @@ uint32_t mouse_left_press_seq(void) { return s_left_press_seq; }
  * USB ve PS/2 tekerlek yollarinin ikisi de buraya besler. */
 static volatile int s_scroll_delta = 0;
 
+/* Ham sinirsiz delta biriktirici (Pointer Lock / Mouse Grab icin). */
+static volatile int s_raw_dx = 0;
+static volatile int s_raw_dy = 0;
+
 /* Dokunma (tap): basinc esigini asan kisa basislar sayilir. */
 static volatile uint32_t s_tap_count = 0;
 static bool s_pressure_prev = false;
@@ -498,6 +502,9 @@ static void mouse_process_usb(void) {
 
     mouse_state.dx = usb_mouse_dx;
     mouse_state.dy = usb_mouse_dy;
+
+    __atomic_fetch_add(&s_raw_dx, usb_mouse_dx, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s_raw_dy, -usb_mouse_dy, __ATOMIC_RELAXED);
 
     mouse_state.x += usb_mouse_dx;
     mouse_state.y -= usb_mouse_dy;
@@ -618,6 +625,9 @@ static void mouse_decode_packet6(void) {
     mouse_state.dx = dx;
     mouse_state.dy = dy;
 
+    __atomic_fetch_add(&s_raw_dx, dx, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s_raw_dy, -dy, __ATOMIC_RELAXED);
+
     mouse_state.x += dx;
     mouse_state.y -= dy;
 
@@ -653,6 +663,9 @@ static void mouse_decode_packet(void) {
     /* Store deltas for polling consumers */
     mouse_state.dx = dx;
     mouse_state.dy = dy;
+
+    __atomic_fetch_add(&s_raw_dx, dx, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s_raw_dy, -dy, __ATOMIC_RELAXED);
 
     /* Update absolute position (Y inverted: screen Y grows downward) */
     mouse_state.x += dx;
@@ -767,6 +780,8 @@ void mouse_poll(void) {
         if (i2c_hid_poll_event(&dx, &dy, &btns, &scroll)) {
             mouse_state.dx = dx;
             mouse_state.dy = dy;
+            __atomic_fetch_add(&s_raw_dx, dx, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&s_raw_dy, -dy, __ATOMIC_RELAXED);
             mouse_state.x += dx;
             mouse_state.y -= dy;
             if (mouse_state.x < 0) mouse_state.x = 0;
@@ -999,5 +1014,12 @@ int mouse_scroll_delta(void) {
 
 int mouse_tap_count(void) {
     return (int)__atomic_load_n(&s_tap_count, __ATOMIC_RELAXED);
+}
+
+void mouse_raw_delta(int *dx, int *dy) {
+    int x = __atomic_exchange_n(&s_raw_dx, 0, __ATOMIC_RELAXED);
+    int y = __atomic_exchange_n(&s_raw_dy, 0, __ATOMIC_RELAXED);
+    if (dx) *dx = x;
+    if (dy) *dy = y;
 }
 

@@ -692,9 +692,17 @@ static int64_t mem_src_read_at(void *ctx, void *dst, uint64_t len, uint64_t off)
     return (int64_t)len;
 }
 
+typedef struct {
+    void    *afs_handle;
+    uint64_t base_offset;
+} afs_src_ctx_t;
+
 static int64_t afs_src_read_at(void *ctx, void *dst, uint64_t len, uint64_t off) {
-    if (off > 0xFFFFFFFFull || len > 0xFFFFFFFFull) return -1;
-    uint32_t got = afs_read_at(ctx, dst, (uint32_t)len, (uint32_t)off);
+    afs_src_ctx_t *ac = (afs_src_ctx_t *)ctx;
+    if (!ac || !ac->afs_handle) return -1;
+    if (off > 0xFFFFFFFFull - ac->base_offset || len > 0xFFFFFFFFull) return -1;
+    uint32_t got = afs_read_at(ac->afs_handle, dst, (uint32_t)len,
+                               (uint32_t)(ac->base_offset + off));
     return (int64_t)got;
 }
 
@@ -708,12 +716,22 @@ int posix_elf_load(posix_proc_t *p, const uint8_t *img, uint64_t size,
     return elf_load_stream(p, &src, 0ull, argv, argc, envp, envc, out);
 }
 
+int posix_elf_load_afs_off(posix_proc_t *p, void *afs_handle,
+                           uint64_t base_offset, uint64_t size,
+                           char *const argv[], int argc,
+                           char *const envp[], int envc,
+                           posix_elf_info_t *out) {
+    if (!afs_handle) return -ENOENT;
+    afs_src_ctx_t actx = { afs_handle, base_offset };
+    posix_elf_src_t src = { afs_src_read_at, &actx, size };
+    uint64_t key = ((uint64_t)(uintptr_t)afs_handle) ^ base_offset;
+    return elf_load_stream(p, &src, key, argv, argc, envp, envc, out);
+}
+
 int posix_elf_load_afs(posix_proc_t *p, void *afs_handle, uint64_t size,
                        char *const argv[], int argc,
                        char *const envp[], int envc,
                        posix_elf_info_t *out) {
-    if (!afs_handle) return -ENOENT;
-    posix_elf_src_t src = { afs_src_read_at, afs_handle, size };
-    return elf_load_stream(p, &src, (uint64_t)(uintptr_t)afs_handle,
-                           argv, argc, envp, envc, out);
+    return posix_elf_load_afs_off(p, afs_handle, 0ull, size,
+                                  argv, argc, envp, envc, out);
 }

@@ -71,6 +71,7 @@
 #include "wolf_bridge.h"
 #include "wolf.h"
 #include "posix.h"
+#include "av.h"
 #include "ec.h"
 
 asi_t *g_asi = 0;
@@ -703,29 +704,53 @@ static int wlf_run_image_fn(const void *image, uint32_t size) {
     return rc;
 }
 
+typedef struct {
+    wlf_user_t u;
+    void      *body;
+} wlf_body_job_t;
+
+static void wlf_body_worker(void *arg) {
+    wlf_body_job_t *job = (wlf_body_job_t *)arg;
+    /* Masaustu run_app_done() recover_end() ile kurtarma noktasini
+     * birakana kadar bekle; boylece prev_recover her zaman temizdir. */
+    for (int w = 0; w < 200 && g_arctian_recover; w++) sched_sleep_ms(1);
+    int rc = wlf_user_run(&job->u);
+    wolf_bridge_detach();
+    wlf_user_free(&job->u);
+    wolf_bridge_post_exit(job->body);
+    serial_printf("[wlf] izole calistirma bitti (B3): kod=%d\n", rc);
+    kfree(job);
+}
+
 /* B3: GUI koprulu izole calistirma. Masaustu govdeyi verir; api tablosu
  * masaustunden alinir, trampoline sayfalari wlf_user_start'ta kurulur. */
 static int wlf_run_image_body_fn(const void *image, uint32_t size, void *body) {
-    wlf_user_t u;
-    int rc;
-
     if (!image || size < WLF_HEADER_SIZE) return -1;
     wolf_api_t *api = 0;
     if (g_asi && g_asi->wlf && g_asi->wlf->api_for_body)
         api = (wolf_api_t *)g_asi->wlf->api_for_body(body);
     if (!api) return wlf_run_image_fn(image, size);
-    if (!wlf_user_start(image, size, &u)) {
-        serial_printf("[wlf] izole yukleme reddedildi: status=%d\n", (int)u.status);
-        return u.status;
+    if (wolf_bridge_is_active()) return WLF_USER_ERR_STATE;
+
+    wlf_body_job_t *job = (wlf_body_job_t *)kmalloc(sizeof(*job));
+    if (!job) return WLF_USER_ERR_NO_MEM;
+    memset(job, 0, sizeof(*job));
+    job->body = body;
+
+    if (!wlf_user_start(image, size, &job->u)) {
+        int st = (int)job->u.status;
+        serial_printf("[wlf] izole yukleme reddedildi: status=%d\n", st);
+        kfree(job);
+        return st;
     }
-    wolf_bridge_attach(body, api, u.buf_va);
-    rc = wlf_user_run(&u);
-    wolf_bridge_detach();
-    wlf_user_free(&u);
-    if (g_asi && g_asi->wlf && g_asi->wlf->app_exited)
-        g_asi->wlf->app_exited(body);
-    serial_printf("[wlf] izole calistirma bitti (B3): kod=%d\n", rc);
-    return rc;
+    wolf_bridge_attach(body, api, job->u.buf_va);
+    if (sched_spawn("wlf_app", wlf_body_worker, job) <= 0) {
+        wolf_bridge_detach();
+        wlf_user_free(&job->u);
+        kfree(job);
+        return -1;
+    }
+    return 0;
 }
 
 static int      gfx_w(void)   { return backbuffer_width(); }
@@ -795,6 +820,9 @@ static int in_hotkey_pop(void) { keyboard_poll(); return keyboard_pop_hotkey(); 
 static void in_kbd_layout(int id) { keyboard_set_layout(id); }
 static int in_ctrl_down(void) { return keyboard_ctrl_down(); }
 static int in_shift_down(void) { return keyboard_shift_down(); }
+static int in_alt_down(void) { return keyboard_alt_down(); }
+static int in_win_down(void) { return keyboard_win_down(); }
+static void in_mouse_delta(int *dx, int *dy) { mouse_poll(); mouse_raw_delta(dx, dy); }
 /* Sol tus basma kenari sayaci: yavas kare hizinda kaybolan tiklamalar
  * masaustu kabugunda bu sayac uzerinden telafi edilir. */
 static uint32_t in_press_seq(void) { return mouse_left_press_seq(); }
@@ -1189,12 +1217,25 @@ void kernel_plus_main(void *arg) {
     s_input.mouse_press_seq = in_press_seq;
     s_input.key_pop_cp = in_key_pop_cp;
     s_input.key_pop_utf8 = in_key_pop_utf8;
+    s_input.mouse_delta = in_mouse_delta;
+    s_input.alt_down = in_alt_down;
+    s_input.win_down = in_win_down;
     s_system.shutdown = sys_shutdown;
     s_system.reboot = sys_reboot;
     s_system.writeback = sys_writeback;
     s_system.recover_begin = sys_recover_begin;
     s_system.recover_end = sys_recover_end;
     s_system.esp_update_kernel = sys_esp_update_kernel;
+    s_system.av_is_enabled = av_is_enabled;
+    s_system.av_set_enabled = av_set_enabled;
+    s_system.av_scan_file = av_scan_file;
+    s_system.av_scan_dir = av_scan_dir;
+    s_system.av_quarantine_file = av_quarantine_file;
+    s_system.av_get_last_alert = av_get_last_alert;
+    s_system.sec_strict_is_enabled = sec_strict_is_enabled;
+    s_system.sec_strict_set_enabled = sec_strict_set_enabled;
+    s_system.sec_consent_register = sec_consent_register;
+    s_system.sec_consent_drain = sec_consent_drain;
     s_net.present = net_present;
     s_net.send = net_send;
     s_net.recv = net_recv;
@@ -1361,10 +1402,12 @@ void kernel_plus_main(void *arg) {
         extern uint32_t posix_gfx_clip_seq(void);
         extern int      posix_gfx_clip_get(char *out, uint32_t cap);
         extern void     posix_gfx_clip_set(const char *str, uint32_t len, uint32_t *seq_out);
+        extern void     posix_gfx_register_set_flags(void (*on_set_flags)(void *handle, uint32_t flags));
         s_posix.gfx_resize = posix_gfx_resize_win;
         s_posix.clip_seq = posix_gfx_clip_seq;
         s_posix.clip_get = posix_gfx_clip_get;
         s_posix.clip_set = posix_gfx_clip_set;
+        s_posix.gfx_register_set_flags = posix_gfx_register_set_flags;
     }
     g_asi->posix = &s_posix;
 

@@ -43,11 +43,27 @@ int store_install(const void *pkg, uint32_t size, char *err, int errcap) {
 }
 
 
+int store_is_system(const char *id) {
+    int e = dyn_find(id);
+    if (e < 0) return 0;
+    if (g_dyn[e].flags & WLF_FLAG_SYSTEM) return 1;
+    if (g_asi && g_asi->fs && g_asi->fs->stat && g_dyn[e].fname[0]) {
+        asi_stat_t st;
+        if (g_asi->fs->stat(g_dyn[e].fname, &st) == 0 && (st.mode & AFS_MODE_PROTECTED))
+            return 1;
+    }
+    return 0;
+}
+
+
 int store_uninstall(const char *id) {
     int e = dyn_find(id);
     if (e < 0) return -1;
     if (g_dyn[e].open) return -2;
-    if (g_asi && g_asi->fs && g_asi->fs->remove) g_asi->fs->remove(g_dyn[e].fname);
+    if (store_is_system(id)) return -3;
+    if (g_asi && g_asi->fs && g_asi->fs->remove && g_dyn[e].fname[0]) {
+        if (g_asi->fs->remove(g_dyn[e].fname) != 0) return -3;
+    }
     for (int i = e; i < g_dyn_count - 1; i++) g_dyn[i] = g_dyn[i + 1];
     g_dyn_count--;
     rebuild_shell_ui();

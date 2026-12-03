@@ -41,12 +41,17 @@ WLF_AUTHOR_LEN = 40
 WLF_CATEGORY_LEN = 24
 WLF_MAX_PACKAGE = 2 * 1024 * 1024 * 1024   # OS tavanı 0.8'de kalktı (bkz. wlf.h)
 
-# Bayraklar (izinler + pencere davranisi)
+# Bayraklar (izinler + pencere davranisi + ikili turu)
 WLF_FLAG_FS = 0x0001
 WLF_FLAG_NET = 0x0002
 WLF_FLAG_EXEC = 0x0004
 WLF_FLAG_RESIZE = 0x0100
-WLF_FLAG_KNOWN = WLF_FLAG_FS | WLF_FLAG_NET | WLF_FLAG_EXEC | WLF_FLAG_RESIZE
+WLF_FLAG_FULLSCREEN = 0x0200
+WLF_FLAG_RING3_ELF = 0x0400
+WLF_FLAG_SYSTEM = 0x0800
+WLF_FLAG_KNOWN = (WLF_FLAG_FS | WLF_FLAG_NET | WLF_FLAG_EXEC |
+                  WLF_FLAG_RESIZE | WLF_FLAG_FULLSCREEN |
+                  WLF_FLAG_RING3_ELF | WLF_FLAG_SYSTEM)
 
 # include/arctian/memory_map.h
 WLF_BASE = 0x06800000
@@ -262,7 +267,12 @@ def validate(data: bytes) -> dict:
     if payload_off < icon_off + icon_len:
         raise WlfError("ikon ile payload çakışıyor")
 
-    if kind == WLF_KIND_NATIVE:
+    if flags & WLF_FLAG_RING3_ELF:
+        if payload_len < 64:
+            raise WlfError("ELF64 payload çok küçük")
+        if body[payload_off:payload_off + 4] != b"\x7fELF" or body[payload_off + 4] != 2:
+            raise WlfError("payload geçerli Ring-3 ELF64 değil")
+    elif kind == WLF_KIND_NATIVE:
         if load_addr < WLF_BASE:
             raise WlfError("yükleme adresi geçersiz")
         if load_addr + image_size + bss_size > WLF_BASE + WLF_MAX:
@@ -300,6 +310,94 @@ def sign(info: dict, key=None) -> bytes:
     """validate() ciktisini imzali .wlf dosyasi olarak dondurur."""
     key = key or load_key()
     return info["body"] + sign_body(info["body"], key)
+
+
+_ROLE_IDS = {"ui": WLF_ROLE_UI, "cli": WLF_ROLE_CLI, "runtime": WLF_ROLE_RUNTIME}
+
+
+def _pack_meta(meta: dict) -> bytes:
+    """WLFM meta blogu uretir (role, handles, entry, terminal)."""
+    role = str(meta.get("role", "ui")).strip().lower()
+    if role.isdigit():
+        role = {v: k for k, v in _ROLE_IDS.items()}.get(int(role), "ui")
+    if role not in _ROLE_IDS:
+        raise WlfError("geçersiz rol: %s" % role)
+    lines = ["role=%s" % role]
+    hp = meta.get("handles")
+    if hp:
+        if isinstance(hp, (list, tuple)):
+            hp = ",".join(str(x).strip().lstrip(".") for x in hp if str(x).strip())
+        else:
+            hp = ",".join(t.strip().lstrip(".") for t in str(hp).split(",") if t.strip())
+        if hp:
+            lines.append("handles=%s" % hp)
+    if meta.get("entry"):
+        lines.append("entry=%s" % str(meta["entry"]).strip())
+    if meta.get("terminal") or role in ("cli", "runtime"):
+        lines.append("terminal=1")
+    body = ("\n".join(lines) + "\n").encode("utf-8")
+    return struct.pack("<IH", WLF_META_MAGIC, len(body)) + body
+
+
+def _parse_perms(p) -> int:
+    if not p:
+        return 0
+    items = [str(x).strip().lower() for x in (p if isinstance(p, (list, tuple)) else str(p).split(","))]
+    f = 0
+    for it in items:
+        if it in ("fs", "files", "dosya"):
+            f |= WLF_FLAG_FS
+        elif it in ("net", "network", "ag"):
+            f |= WLF_FLAG_NET
+        elif it in ("exec", "run", "calistir"):
+            f |= WLF_FLAG_EXEC
+        elif it in ("all", "tam", "*"):
+            f |= WLF_FLAG_FS | WLF_FLAG_NET | WLF_FLAG_EXEC
+    return f
+
+
+def pack_ring3_elf(meta: dict, elf_bytes: bytes, icon: bytes = b"",
+                   key=None, sign_pkg: bool = True) -> bytes:
+    """Ring-3 ELF64 ikilisini self-contained .wlf konteynerine paketler."""
+    if len(elf_bytes) < 64 or elf_bytes[:4] != b"\x7fELF" or elf_bytes[4] != 2:
+        raise WlfError("girdi geçerli ELF64 değil")
+    name = str(meta.get("name") or "").strip()
+    if not _name_ok(name, WLF_NAME_LEN):
+        raise WlfError("geçersiz uygulama adı: %r" % name)
+
+    win_w = int(meta.get("w", 720) or 720)
+    win_h = int(meta.get("h", 480) or 480)
+    flags = _parse_perms(meta.get("permissions")) | WLF_FLAG_RING3_ELF
+    if meta.get("resizable"):
+        flags |= WLF_FLAG_RESIZE
+    if meta.get("fullscreen"):
+        flags |= WLF_FLAG_FULLSCREEN
+    if meta.get("system"):
+        flags |= WLF_FLAG_SYSTEM
+
+    role_raw = str(meta.get("role", "ui")).strip().lower()
+    role = int(role_raw) if role_raw.isdigit() else _ROLE_IDS.get(role_raw, WLF_ROLE_UI)
+
+    mblk = _pack_meta(meta)
+    payload_off = HDR_SIZE + len(mblk) + len(icon)
+    cks = wlf_checksum(icon + elf_bytes)
+
+    hdr = struct.pack(
+        HDR_FMT,
+        WLF_MAGIC, WLF_VERSION, WLF_KIND_NATIVE, flags, role,
+        win_w, win_h,
+        0, 0, 0, 0,
+        payload_off, len(elf_bytes), len(icon), cks,
+        name.encode("utf-8")[:WLF_NAME_LEN - 1],
+        str(meta.get("title", name)).encode("utf-8")[:WLF_TITLE_LEN - 1],
+        str(meta.get("version", "1.0")).encode("utf-8")[:WLF_VER_LEN - 1],
+        str(meta.get("publisher", meta.get("author", "Arctian"))).encode("utf-8")[:WLF_AUTHOR_LEN - 1],
+        str(meta.get("category", "Genel")).encode("utf-8")[:WLF_CATEGORY_LEN - 1],
+    )
+    body = hdr + mblk + icon + elf_bytes
+    if not sign_pkg:
+        return body
+    return body + sign_body(body, key)
 
 
 def permissions_text(flags: int) -> str:
@@ -438,8 +536,9 @@ if __name__ == "__main__":
     with open(sys.argv[1], "rb") as f:
         blob = f.read()
     info = validate(blob)
-    print("OK  id=%s title=%s ver=%s tur=%s ikon=%d bayt payload=%d" % (
-        info["id"], info["title"], info["version"],
-        "native" if info["kind"] == 0 else "bytecode",
-        len(info["icon"]), info["payload_len"]))
+    tur = ("ring3-elf64" if (info["flags"] & WLF_FLAG_RING3_ELF)
+           else ("native" if info["kind"] == 0 else "bytecode"))
+    print("OK  id=%s title=%s ver=%s tur=%s flags=0x%04x ikon=%d bayt payload=%d" % (
+        info["id"], info["title"], info["version"], tur,
+        info["flags"], len(info["icon"]), info["payload_len"]))
     print("imza gecerli: %s" % verify_pkg(blob))

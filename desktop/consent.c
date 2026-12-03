@@ -22,6 +22,7 @@
 static int  (*s_hook)(int type, const char *src);
 static int   s_answer;
 static int   s_open;
+static const char *s_override_title;
 static lv_obj_t *s_overlay;
 static lv_group_t *s_group;
 static lv_group_t *s_prev_group;
@@ -31,6 +32,7 @@ int  consent_is_open(void) { return s_open; }
 int  consent_answer_now(void) { return s_answer; }
 
 static const char *title_of(void) {
+    if (s_override_title && s_override_title[0]) return s_override_title;
     const char *t = caps_subject_title();
     return (t && t[0]) ? t : "Uygulama";
 }
@@ -113,8 +115,16 @@ static int consent_show(int type, const char *src) {
         for (p = src; p && *p && n < (int)sizeof(msg) - 2; p++) msg[n++] = *p;
         msg[n++] = '"';
     } else if (type == PERM_T_NET) {
-        const char *q = "aga cikmak istiyor.";
-        while (*q && n < (int)sizeof(msg) - 2) msg[n++] = *q++;
+        if (src && src[0] && !(src[0] == '*' && src[1] == 0)) {
+            const char *q = "aga cikmak istiyor:  ";
+            while (*q && n < (int)sizeof(msg) - 2) msg[n++] = *q++;
+            msg[n++] = '"';
+            for (p = src; *p && n < (int)sizeof(msg) - 2; p++) msg[n++] = *p;
+            msg[n++] = '"';
+        } else {
+            const char *q = "aga cikmak istiyor.";
+            while (*q && n < (int)sizeof(msg) - 2) msg[n++] = *q++;
+        }
     } else {
         const char *q = "su dosyaya erismek istiyor:  ";
         while (*q && n < (int)sizeof(msg) - 2) msg[n++] = *q++;
@@ -194,6 +204,14 @@ int consent_ask(int type, const char *src) {
     int v = consent_pump();
     consent_destroy();
     if (v < 0) v = PERM_DENY;             /* sure doldu -> inkar */
+    return v;
+}
+
+int consent_ask_for(const char *app_title, int type, const char *src) {
+    const char *prev = s_override_title;
+    s_override_title = app_title;
+    int v = consent_ask(type, src);
+    s_override_title = prev;
     return v;
 }
 

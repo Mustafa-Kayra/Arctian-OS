@@ -9,6 +9,7 @@
 #include "posix.h"
 #include "alloc.h"
 #include "afs.h"
+#include "av.h"
 #include "audio.h"
 #include "clock.h"
 #include "rtc.h"
@@ -374,12 +375,74 @@ static void build_resolv_conf(void) {
     s_resolv_buf[n] = 0;
 }
 
+/* Yol normalizasyonu: .. / . cozumler, C: onekini atar, / ile baslatir */
+static void posix_canon_path(const char *in, char *out, size_t cap) {
+    if (!out || cap < 2) { if (out && cap) out[0] = 0; return; }
+    if (!in || !in[0]) { out[0] = '/'; out[1] = 0; return; }
+    const char *s = in;
+    if ((s[0] == 'C' || s[0] == 'c') && s[1] == ':') s += 2;
+    char tmp[192];
+    size_t len = 0;
+    tmp[len++] = '/';
+    while (*s) {
+        while (*s == '/' || *s == '\\') s++;
+        if (!*s) break;
+        const char *seg = s;
+        while (*s && *s != '/' && *s != '\\') s++;
+        size_t sl = (size_t)(s - seg);
+        if (sl == 1 && seg[0] == '.') continue;
+        if (sl == 2 && seg[0] == '.' && seg[1] == '.') {
+            if (len > 1) {
+                len--;
+                while (len > 1 && tmp[len - 1] != '/') len--;
+            }
+            continue;
+        }
+        if (len > 1 && len + 1 < sizeof(tmp)) tmp[len++] = '/';
+        for (size_t i = 0; i < sl && len + 1 < sizeof(tmp); i++) tmp[len++] = seg[i];
+    }
+    if (len > 1 && tmp[len - 1] == '/') len--;
+    tmp[len] = 0;
+    strncpy(out, tmp, cap - 1);
+    out[cap - 1] = 0;
+}
+
+static int posix_ci_prefix(const char *path, const char *pref) {
+    size_t i = 0;
+    for (; pref[i]; i++) {
+        char a = path[i];
+        char b = pref[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+        if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+        if (a != b) return 0;
+    }
+    return path[i] == 0 || path[i] == '/';
+}
+
+static int posix_path_is_sensitive(const char *resolved, char *canon_out, size_t cap) {
+    posix_canon_path(resolved, canon_out, cap);
+    if (posix_ci_prefix(canon_out, "/belgeler") ||
+        posix_ci_prefix(canon_out, "/masaustu") ||
+        posix_ci_prefix(canon_out, "/indirilenler")) {
+        return 1;
+    }
+    return 0;
+}
+
 /* ---- openat / close ---- */
 int64_t posix_sys_openat(posix_proc_t *p, int dirfd, uint64_t path_va, int flags, uint32_t mode) {
     (void)mode;
     char raw[192], path[192];
     if (posix_ucstr_in(raw, sizeof(raw), path_va) < 0) return -EFAULT;
     resolve_path_at(p, dirfd, raw, path, sizeof(path));
+
+    if (p && !p->is_system && sec_strict_is_enabled()) {
+        char canon[192];
+        if (posix_path_is_sensitive(path, canon, sizeof(canon))) {
+            if (sec_consent_gate_proc(p, SEC_T_PATH, canon) != 0)
+                return -EACCES;
+        }
+    }
 
     uint32_t fd_flags = (flags & O_CLOEXEC) ? FD_CLOEXEC : 0;
 
@@ -455,6 +518,15 @@ int64_t posix_sys_openat(posix_proc_t *p, int dirfd, uint64_t path_va, int flags
     void *h = afs_lookup_path(path);
     if (h && (flags & O_CREAT) && (flags & O_EXCL)) {
         return -EEXIST;
+    }
+    if (h) {
+        int acc = flags & O_ACCMODE;
+        if (acc == O_WRONLY || acc == O_RDWR || (flags & O_TRUNC)) {
+            asi_stat_t pst;
+            memset(&pst, 0, sizeof(pst));
+            if (afs_stat_handle(h, &pst) == 0 && (pst.mode & AFS_MODE_PROTECTED))
+                return -EPERM;
+        }
     }
     if (!h && (flags & O_CREAT)) {
         char cpath[208];
@@ -1022,8 +1094,18 @@ static void fill_stat_for_file(posix_file_t *f, posix_stat_t *st) {
         int sid = (f->kind == PFD_GFX) ? posix_gfx_shm_id(f->obj_id) : f->obj_id;
         st->st_size = (int64_t)posix_shm_size(sid);
     } else if (f->kind == PFD_AFS && f->afs_handle) {
-        st->st_mode = f->is_dir ? (S_IFDIR | 0755u) : (S_IFREG | 0644u);
-        st->st_size = (int64_t)afs_handle_size(f->afs_handle);
+        asi_stat_t ast;
+        memset(&ast, 0, sizeof(ast));
+        if (afs_stat_handle(f->afs_handle, &ast) == 0) {
+            uint32_t perm = (ast.mode & 07777u) ? (ast.mode & 07777u) : (ast.is_dir ? 0755u : 0644u);
+            st->st_mode = (ast.is_dir ? S_IFDIR : S_IFREG) | perm;
+            st->st_uid  = ast.uid;
+            st->st_gid  = ast.gid;
+            st->st_size = (int64_t)ast.size;
+        } else {
+            st->st_mode = f->is_dir ? (S_IFDIR | 0755u) : (S_IFREG | 0644u);
+            st->st_size = (int64_t)afs_handle_size(f->afs_handle);
+        }
     } else {
         st->st_mode = S_IFREG | 0644u;
     }
@@ -1067,8 +1149,12 @@ int64_t posix_sys_newfstatat(posix_proc_t *p, int dirfd, uint64_t path_va, uint6
         if (!h) return -ENOENT;
         asi_stat_t ast;
         memset(&ast, 0, sizeof(ast));
-        int is_dir = (afs_stat_handle(h, &ast) == 0 && ast.is_dir);
-        st.st_mode = is_dir ? (S_IFDIR | 0755u) : (S_IFREG | 0644u);
+        int ok = (afs_stat_handle(h, &ast) == 0);
+        int is_dir = (ok && ast.is_dir);
+        uint32_t perm = (ok && (ast.mode & 07777u)) ? (ast.mode & 07777u) : (is_dir ? 0755u : 0644u);
+        st.st_mode = (is_dir ? S_IFDIR : S_IFREG) | perm;
+        st.st_uid  = ast.uid;
+        st.st_gid  = ast.gid;
         st.st_size = (int64_t)ast.size;
         st.st_ino  = (uint64_t)(uintptr_t)h;
     }
@@ -1521,6 +1607,13 @@ int64_t posix_sys_mkdirat(posix_proc_t *p, int dirfd, uint64_t path_va, uint32_t
     char raw[192], path[192], cpath[208];
     if (posix_ucstr_in(raw, sizeof(raw), path_va) < 0) return -EFAULT;
     resolve_path_at(p, dirfd, raw, path, sizeof(path));
+    if (p && !p->is_system && sec_strict_is_enabled()) {
+        char canon[192];
+        if (posix_path_is_sensitive(path, canon, sizeof(canon))) {
+            if (sec_consent_gate_proc(p, SEC_T_PATH, canon) != 0)
+                return -EACCES;
+        }
+    }
     afs_norm_cpath(path, cpath, sizeof(cpath));
     afs_ensure_dir(cpath);
     return 0;
@@ -1531,9 +1624,18 @@ int64_t posix_sys_unlinkat(posix_proc_t *p, int dirfd, uint64_t path_va, int fla
     char raw[192], path[192], cpath[208];
     if (posix_ucstr_in(raw, sizeof(raw), path_va) < 0) return -EFAULT;
     resolve_path_at(p, dirfd, raw, path, sizeof(path));
+    if (p && !p->is_system && sec_strict_is_enabled()) {
+        char canon[192];
+        if (posix_path_is_sensitive(path, canon, sizeof(canon))) {
+            if (sec_consent_gate_proc(p, SEC_T_PATH, canon) != 0)
+                return -EACCES;
+        }
+    }
     afs_norm_cpath(path, cpath, sizeof(cpath));
-    if (afs_remove(cpath) == 0) return 0;
     const char *ap = (path[0] == '/') ? path + 1 : path;
+    if (afs_is_protected(cpath) || afs_is_protected(ap) || afs_is_protected(path))
+        return -EPERM;
+    if (afs_remove(cpath) == 0) return 0;
     return afs_remove(ap) == 0 ? 0 : -ENOENT;
 }
 
@@ -1543,10 +1645,26 @@ int64_t posix_sys_rename(posix_proc_t *p, uint64_t old_va, uint64_t new_va) {
     if (posix_ucstr_in(r2, sizeof(r2), new_va) < 0) return -EFAULT;
     resolve_path(p, r1, p1, sizeof(p1));
     resolve_path(p, r2, p2, sizeof(p2));
+    if (p && !p->is_system && sec_strict_is_enabled()) {
+        char canon1[192], canon2[192];
+        if (posix_path_is_sensitive(p1, canon1, sizeof(canon1))) {
+            if (sec_consent_gate_proc(p, SEC_T_PATH, canon1) != 0)
+                return -EACCES;
+        }
+        if (posix_path_is_sensitive(p2, canon2, sizeof(canon2))) {
+            if (sec_consent_gate_proc(p, SEC_T_PATH, canon2) != 0)
+                return -EACCES;
+        }
+    }
     afs_norm_cpath(p1, c1, sizeof(c1));
     afs_norm_cpath(p2, c2, sizeof(c2));
+    const char *ap1 = (p1[0] == '/') ? p1 + 1 : p1;
+    const char *ap2 = (p2[0] == '/') ? p2 + 1 : p2;
+    if (afs_is_protected(c1) || afs_is_protected(ap1) || afs_is_protected(p1) ||
+        afs_is_protected(c2) || afs_is_protected(ap2) || afs_is_protected(p2))
+        return -EPERM;
     if (afs_rename_replace(c1, c2) == 0) return 0;
-    return afs_rename_replace((p1[0] == '/') ? p1 + 1 : p1, (p2[0] == '/') ? p2 + 1 : p2) == 0 ? 0 : -ENOENT;
+    return afs_rename_replace(ap1, ap2) == 0 ? 0 : -ENOENT;
 }
 
 /* Linux x86-64 struct linux_dirent64 */

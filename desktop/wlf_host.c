@@ -1080,6 +1080,24 @@ static int h_exec(const char *cmd, char *out, int cap) {
     if (!cmd) return -1;
     /* Komut kapisi - karar deposu veya onay penceresi.     */
     if (perm_exec(cmd)) return -2;
+    /* Ring-3 POSIX ELF64 baslatma ("elfrun /doom.elf" vb.) */
+    if (cmd[0] == 'e' && cmd[1] == 'l' && cmd[2] == 'f' && cmd[3] == 'r' &&
+        cmd[4] == 'u' && cmd[5] == 'n' && cmd[6] == ' ') {
+        const char *ep = cmd + 7;
+        while (*ep == ' ') ep++;
+        if (ep[0] == '/' && s_asi && s_asi->posix && s_asi->posix->spawn_elf_path) {
+            char epath[192];
+            bin_copy(epath, (int)sizeof(epath), ep);
+            char *argv[2] = { epath, 0 };
+            int pid = s_asi->posix->spawn_elf_path(epath, argv, 1);
+            if (pid >= 0) {
+                bin_copy(out, cap, "OK");
+                return 0;
+            }
+        }
+        bin_copy(out, cap, "hata");
+        return -1;
+    }
     /* Kabuk alt kumesi: yalnizca bilgi komutlari (guvenlik). */
     const char *allowed[] = { "date", "sysinfo", "mem", "whoami", "pwd",
                               "ls", "ip", "apps", "uptime", 0 };

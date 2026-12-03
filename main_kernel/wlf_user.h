@@ -29,6 +29,7 @@
 #define WLF_USER_MAGIC       0x57554631u   /* "WUF1" */
 #define WLF_USER_FREED       0x46524545u   /* "FREE" - cift serbest korumasi */
 #define WLF_USER_STACK_SIZE  (16u * 1024u) /* 4 sayfa yigin */
+#define WLF_USER_MAX_PT      10u           /* dusuk VA ozel PDPT+PD+PT cerceveleri */
 
 /* wlf_user_t.status / wlf_user_start hata kodlari (0 = basarili). */
 #define WLF_USER_OK            0
@@ -63,6 +64,8 @@ typedef struct {
     uint64_t  api_va;        /* wolf_api_t + syscall trampoline stublari */
     uint64_t  loop_va;       /* wolf_main donusunde calisan olay dongusu */
     uint64_t  buf_va;        /* olay tamponu + ret string tamponu (W+NX) */
+    uint64_t  pt_frames[WLF_USER_MAX_PT];
+    uint32_t  pt_frame_count;
 } wlf_user_t;
 
 /** Imaji yukler ve giris adresini dondurur. Hatali baslikta 0 doner ve

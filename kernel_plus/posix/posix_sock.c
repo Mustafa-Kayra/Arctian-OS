@@ -7,6 +7,7 @@
  */
 #include "posix.h"
 #include "alloc.h"
+#include "av.h"
 #include "tcp.h"
 #include "udp.h"
 #include "ipv4.h"
@@ -840,6 +841,37 @@ int64_t posix_sys_connect(posix_proc_t *p, int fd, uint64_t addr_va, uint32_t ad
         if (posix_ucopy_in(&sin, addr_va, sizeof(sin)) < 0) return -EFAULT;
         if (sin.sin_family != AF_INET) return -EAFNOSUPPORT;
         isock_t *s = &s_isocks[f->obj_id];
+
+        /* Ring-3 Siki Izin Kapisi: yeni dis/ag baglantisinda onay iste */
+        int already_connecting = (s->type == SOCK_STREAM && (f->flags & O_NONBLOCK) &&
+                                  s->connecting && s->tcp_id >= 0);
+        if (!already_connecting && p && !p->is_system && sec_strict_is_enabled()) {
+            uint8_t ip4[4];
+            memcpy(ip4, &sin.sin_addr, 4);
+            uint16_t port = bswap16(sin.sin_port);
+            char target[32];
+            int ti = 0;
+            for (int k = 0; k < 4; k++) {
+                uint8_t v = ip4[k];
+                char d[4]; int dn = 0;
+                if (v == 0) d[dn++] = '0';
+                else { while (v) { d[dn++] = (char)('0' + (v % 10)); v /= 10; } }
+                while (dn > 0 && ti < (int)sizeof(target) - 2) target[ti++] = d[--dn];
+                if (k < 3 && ti < (int)sizeof(target) - 2) target[ti++] = '.';
+            }
+            if (ti < (int)sizeof(target) - 2) target[ti++] = ':';
+            {
+                uint16_t pv = port;
+                char d[6]; int dn = 0;
+                if (pv == 0) d[dn++] = '0';
+                else { while (pv) { d[dn++] = (char)('0' + (pv % 10)); pv /= 10; } }
+                while (dn > 0 && ti < (int)sizeof(target) - 1) target[ti++] = d[--dn];
+            }
+            target[ti] = 0;
+            if (sec_consent_gate_proc(p, SEC_T_NET, target) != 0)
+                return -EACCES;
+        }
+
         memcpy(s->peer_ip, &sin.sin_addr, 4);
         s->peer_port = bswap16(sin.sin_port);
 

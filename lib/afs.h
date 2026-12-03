@@ -59,6 +59,15 @@ int         afs_list_dir(const char *path, int idx, char *out, int cap, int *is_
 void        afs_set_subject(int uid, int gid);
 void        afs_set_current_uid(uint16_t uid, uint16_t gid);
 void        afs_get_subject(int *uid, int *gid);
+#define AFS_INODE_PROTECTED 0x02u   /* afs_v7_inode_t.flags bit 1: korumali sistem dosyasi */
+#ifndef AFS_MODE_PROTECTED
+#define AFS_MODE_PROTECTED  0x10000u /* asi_stat_t.mode ust biti: korumali dosya */
+#endif
+
+int         afs_set_protected(const char *path, int prot);
+int         afs_is_protected(const char *path);
+void        afs_set_system_unlock(int unlock);
+
 int         afs_chmod(const char *path, uint32_t mode);
 int         afs_chown(const char *path, int uid, int gid);
 int         afs_stat(const char *path, asi_stat_t *out);

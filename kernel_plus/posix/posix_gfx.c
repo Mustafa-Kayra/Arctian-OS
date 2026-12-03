@@ -35,6 +35,8 @@ typedef struct {
     volatile int want_open;
     volatile int want_close;
     volatile int dirty;
+    volatile int flags_dirty;
+    uint32_t     flags;
     int32_t      dx, dy, dw, dh;
     void        *desktop_handle;
     /* Girdi olay halkasi */
@@ -66,16 +68,22 @@ static inline pgfx_win_t *pgfx_slot(int id) {
 typedef void *(*pgfx_open_cb_t)(int win_id, const char *title, uint32_t w, uint32_t h);
 typedef void  (*pgfx_blit_cb_t)(void *handle, int win_id, int32_t x, int32_t y, int32_t w, int32_t h);
 typedef void  (*pgfx_close_cb_t)(void *handle);
+typedef void  (*pgfx_set_flags_cb_t)(void *handle, uint32_t flags);
 
-static pgfx_open_cb_t  s_cb_open;
-static pgfx_blit_cb_t  s_cb_blit;
-static pgfx_close_cb_t s_cb_close;
+static pgfx_open_cb_t      s_cb_open;
+static pgfx_blit_cb_t      s_cb_blit;
+static pgfx_close_cb_t     s_cb_close;
+static pgfx_set_flags_cb_t s_cb_set_flags;
 
 void posix_gfx_register_desktop(pgfx_open_cb_t on_open, pgfx_blit_cb_t on_blit,
                                 pgfx_close_cb_t on_close) {
     s_cb_open  = on_open;
     s_cb_blit  = on_blit;
     s_cb_close = on_close;
+}
+
+void posix_gfx_register_set_flags(pgfx_set_flags_cb_t on_set_flags) {
+    s_cb_set_flags = on_set_flags;
 }
 
 void posix_gfx_init(void) {
@@ -241,6 +249,17 @@ void posix_gfx_desktop_drain(void) {
                 gw->desktop_handle = s_cb_open(i, gw->title, gw->width, gw->height);
         }
 
+        if (gw->flags_dirty && gw->desktop_handle && s_cb_set_flags) {
+            uint64_t fl = sched_irq_save();
+            spin_lock(&gw->lock);
+            uint32_t wf = gw->flags;
+            gw->flags_dirty = 0;
+            void *h = gw->desktop_handle;
+            spin_unlock(&gw->lock);
+            sched_irq_restore(fl);
+            if (h) s_cb_set_flags(h, wf);
+        }
+
         if (gw->dirty && gw->desktop_handle && s_cb_blit) {
             int32_t x = gw->dx, y = gw->dy, w = gw->dw, h = gw->dh;
             gw->dirty = 0;
@@ -249,9 +268,8 @@ void posix_gfx_desktop_drain(void) {
     }
 }
 
-/* ---- Syscall'lar (500..507) ---- */
+/* ---- Syscall'lar (500..508) ---- */
 int64_t posix_sys_gfx_create(posix_proc_t *p, uint64_t title_va, uint32_t w, uint32_t h, uint32_t flags) {
-    (void)flags;
     if (w == 0 || h == 0 || w > 2560 || h > 1440) return -EINVAL;
     char title[64];
     if (title_va && posix_ucstr_in(title, sizeof(title), title_va) == 0) {
@@ -315,6 +333,8 @@ int64_t posix_sys_gfx_create(posix_proc_t *p, uint64_t title_va, uint32_t w, uin
         gw->height = h;
         gw->shm_id = sid;
         gw->want_open = 1;
+        gw->flags = flags & (ARCTIAN_GFX_FLAG_MAXIMIZED | ARCTIAN_GFX_FLAG_MOUSE_GRAB);
+        gw->flags_dirty = (gw->flags != 0) ? 1 : 0;
     }
     spin_unlock(&s_win_tab_lock);
     sched_irq_restore(fl);
@@ -421,6 +441,22 @@ int64_t posix_sys_gfx_resize(posix_proc_t *p, int fd, uint32_t w, uint32_t h) {
     pgfx_win_t *gw = pgfx_slot(f->obj_id);
     if (!gw || !gw->used) return -EBADF;
     return pgfx_resize_slot(gw, w, h);
+}
+
+int64_t posix_sys_gfx_set_flags(posix_proc_t *p, int fd, uint32_t flags) {
+    posix_file_t *f = posix_fd_get(p, fd);
+    if (!f || f->kind != PFD_GFX) return -EBADF;
+    pgfx_win_t *gw = pgfx_slot(f->obj_id);
+    if (!gw || !gw->used) return -EBADF;
+
+    uint32_t clean_flags = flags & (ARCTIAN_GFX_FLAG_MAXIMIZED | ARCTIAN_GFX_FLAG_MOUSE_GRAB);
+    uint64_t fl = sched_irq_save();
+    spin_lock(&gw->lock);
+    gw->flags = clean_flags;
+    gw->flags_dirty = 1;
+    spin_unlock(&gw->lock);
+    sched_irq_restore(fl);
+    return 0;
 }
 
 int64_t posix_sys_gfx_destroy(posix_proc_t *p, int fd) {

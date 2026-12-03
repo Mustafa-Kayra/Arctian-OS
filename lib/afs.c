@@ -219,6 +219,7 @@ static uint32_t        s_ln_count = 0;
 
 static int             mounted = 0;
 static int             s_locked = 0;
+static int             s_sys_unlock = 0;
 static uint32_t        s_base = AFS_BASE_LBA;
 static uint32_t        s_uid = 0;
 static uint32_t        s_gid = 0;
@@ -427,6 +428,10 @@ void afs_get_subject(int *uid, int *gid) {
     if (gid) *gid = (int)s_gid;
 }
 
+void afs_set_system_unlock(int unlock) {
+    s_sys_unlock = unlock ? 1 : 0;
+}
+
 #define AFS_R 4u
 #define AFS_W 2u
 #define AFS_X 1u
@@ -531,6 +536,12 @@ static inline int slot_used(uint32_t idx) {
         return in ? (in->used != 0) : 0;
     }
     return (s_hdr && idx < H.max_files) ? (H.files[idx].used != 0) : 0;
+}
+
+static int slot_is_protected(uint32_t idx) {
+    if (s_ver == 6 || idx >= slot_capacity() || !slot_used(idx)) return 0;
+    afs_v7_inode_t *in = v7_inode(idx);
+    return (in && (in->flags & AFS_INODE_PROTECTED)) ? 1 : 0;
 }
 
 static inline const char *slot_name(uint32_t idx) {
@@ -2261,6 +2272,7 @@ static int afs_rename_impl(const char *from, const char *to, int replace) {
     }
     if (fi < 0) return -1;
     if (seq(slot_name((uint32_t)fi), AFS_LONGNAME_FILE)) return -1;
+    if (!s_sys_unlock && slot_is_protected((uint32_t)fi)) return -1;
 
     const char *orig_full = entry_full_name((uint32_t)fi);
     int isd = afs_is_dir(orig_full);
@@ -2278,6 +2290,7 @@ static int afs_rename_impl(const char *from, const char *to, int replace) {
     if (ti >= 0) {
         if (!replace) return -2;
         if (seq(slot_name((uint32_t)ti), AFS_LONGNAME_FILE)) return -1;
+        if (!s_sys_unlock && slot_is_protected((uint32_t)ti)) return -1;
         int tisd = afs_is_dir(entry_full_name((uint32_t)ti));
         if (tisd != isd) return -1;
         if (tisd) {
@@ -2947,6 +2960,7 @@ static int v7_write_at_inner(int i, const uint8_t *buf, uint32_t len, uint32_t o
 int afs_write_at(void *h, const void *buf, uint32_t len, uint32_t off) {
     int i = hnd_dec(h);
     if (i < 0) return -1;
+    if (!s_sys_unlock && slot_is_protected((uint32_t)i)) return -1;
     if (len > 0 && !buf) return -1;
     uint32_t uid, gid, mode;
     slot_get_perm((uint32_t)i, &uid, &gid, &mode);
@@ -2959,6 +2973,7 @@ int afs_write_at(void *h, const void *buf, uint32_t len, uint32_t off) {
 int afs_truncate_handle(void *h, uint32_t new_size) {
     int i = hnd_dec(h);
     if (i < 0) return -1;
+    if (!s_sys_unlock && slot_is_protected((uint32_t)i)) return -1;
     uint32_t uid, gid, mode;
     slot_get_perm((uint32_t)i, &uid, &gid, &mode);
     if (!perm_ok(uid, gid, mode, AFS_W)) return -1;
@@ -3040,6 +3055,7 @@ int afs_truncate_handle(void *h, uint32_t new_size) {
 int afs_write_handle(void *h, const void *data, uint32_t size) {
     int i = hnd_dec(h);
     if (i < 0) return -1;
+    if (!s_sys_unlock && slot_is_protected((uint32_t)i)) return -1;
     uint32_t uid, gid, mode;
     slot_get_perm((uint32_t)i, &uid, &gid, &mode);
     if (!perm_ok(uid, gid, mode, AFS_W)) return -1;
@@ -3149,6 +3165,7 @@ int afs_remove(const char *name) {
     if (seq(name, AFS_LONGNAME_FILE)) return -1;
     int i = find_idx(name);
     if (i < 0) return -1;
+    if (!s_sys_unlock && slot_is_protected((uint32_t)i)) return -1;
 
     uint32_t fuid, fgid, fmode;
     slot_get_perm((uint32_t)i, &fuid, &fgid, &fmode);
@@ -3216,6 +3233,7 @@ int afs_stat(const char *path, asi_stat_t *out) {
     } else {
         out->is_dir = afs_is_dir(H.files[i].name) ? 1u : 0u;
     }
+    if (slot_is_protected((uint32_t)i)) out->mode |= AFS_MODE_PROTECTED;
     out->size = slot_size((uint32_t)i);
     return 0;
 }
@@ -3230,6 +3248,7 @@ int afs_stat_handle(void *h, asi_stat_t *out) {
     } else {
         out->is_dir = afs_is_dir(H.files[i].name) ? 1u : 0u;
     }
+    if (slot_is_protected((uint32_t)i)) out->mode |= AFS_MODE_PROTECTED;
     out->size = slot_size((uint32_t)i);
     return 0;
 }
@@ -3238,6 +3257,7 @@ int afs_chmod(const char *path, uint32_t mode) {
     if (!mounted) afs_mount();
     int i = find_idx(path);
     if (i < 0) return -1;
+    if (!s_sys_unlock && slot_is_protected((uint32_t)i)) return -1;
     uint32_t uid, gid, oldm;
     slot_get_perm((uint32_t)i, &uid, &gid, &oldm);
     if (s_uid != 0 && s_uid != uid) return -1;
@@ -3250,12 +3270,35 @@ int afs_chown(const char *path, int uid, int gid) {
     if (!mounted) afs_mount();
     int i = find_idx(path);
     if (i < 0) return -1;
+    if (!s_sys_unlock && slot_is_protected((uint32_t)i)) return -1;
     if (s_uid != 0) return -1;
     uint32_t ouid, ogid, omode;
     slot_get_perm((uint32_t)i, &ouid, &ogid, &omode);
     slot_set_perm_owner((uint32_t)i, (uint32_t)uid, (uint32_t)gid, omode);
     afs_commit();
     return 0;
+}
+
+int afs_set_protected(const char *path, int prot) {
+    if (!mounted) afs_mount();
+    if (!mounted || s_ver == 6 || !path || !path[0]) return -1;
+    if (!s_sys_unlock && s_uid != 0) return -1;
+    int i = find_idx(path);
+    if (i < 0) return -1;
+    afs_v7_inode_t *in = v7_inode((uint32_t)i);
+    if (!in) return -1;
+    if (prot) in->flags |= AFS_INODE_PROTECTED;
+    else      in->flags &= (uint8_t)~AFS_INODE_PROTECTED;
+    v7_mark_dirty((uint32_t)i);
+    return afs_commit() == 0 ? 0 : -1;
+}
+
+int afs_is_protected(const char *path) {
+    if (!mounted) afs_mount();
+    if (!mounted || s_ver == 6 || !path || !path[0]) return 0;
+    int i = find_idx(path);
+    if (i < 0) return 0;
+    return slot_is_protected((uint32_t)i);
 }
 
 int afs_perm_selftest(void) {

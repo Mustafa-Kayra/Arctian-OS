@@ -21,6 +21,9 @@ int  lv_port_take_dirty(int *x, int *y, int *w, int *h);
 /* En fazla max_rects ayrik kirli dikdortgeni dondurur ve sifirlar. */
 int  lv_port_take_dirty_list(lv_port_rect_t *out, int max_rects);
 
+/* Bekleyen kirli alan var mi (1/0). */
+int  lv_port_has_dirty(void);
+
 void lv_port_set_resolution(int w, int h);
 
 /* Pointer input device (fare imleci icin) */

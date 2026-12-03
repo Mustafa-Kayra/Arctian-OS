@@ -323,8 +323,15 @@ void menu_delete_cb(lv_event_t *e) {
             /* Dosyanin kendisi de silinir: yalniz widget silinirse simge
              * sonraki yeniden kurmada depodan yeniden listelenip geri
              * geliyordu. */
-            if (g_asi && g_asi->fs && g_asi->fs->remove)
-                g_asi->fs->remove(d->name);
+            if (g_asi && g_asi->fs) {
+                asi_stat_t st;
+                if (g_asi->fs->stat && g_asi->fs->stat(d->name, &st) == 0 &&
+                    (st.mode & AFS_MODE_PROTECTED)) {
+                    arctian_notify("Koruma", "Sistem uygulamasi silinemez (korumali).");
+                } else if (g_asi->fs->remove && g_asi->fs->remove(d->name) != 0) {
+                    arctian_notify("Koruma", "Sistem uygulamasi silinemez (korumali).");
+                }
+            }
         } else if (d->app && dshort_find(d->app->name) >= 0) {
             /* Kisayol: kalici listeden cikar; dshort_toggle yeniden
              * kurmayi da kendisi yapar. Sabit simgeler (Dosya Yoneticisi,

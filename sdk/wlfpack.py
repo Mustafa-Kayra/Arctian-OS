@@ -51,6 +51,9 @@ HEADER_BASE = struct.calcsize("<IHHHHiiIIIIIIII")   # 52
 FLAG_FS, FLAG_NET, FLAG_EXEC = 0x0001, 0x0002, 0x0004
 FLAG_RESIZE = 0x0100
 FLAG_FULLSCREEN = 0x0200   # cercevesiz tam ekran basla (ofis uygulamalari)
+FLAG_RING3_ELF = 0x0400    # payload ham Ring-3 ELF64 ikilisidir
+WLF_FLAG_SYSTEM = 0x0800   # korumali sistem uygulamasi
+FLAG_SYSTEM = WLF_FLAG_SYSTEM
 
 
 def checksum(data):
@@ -125,17 +128,19 @@ def read_meta(data):
     return out, WLF_META_HDR + mlen
 
 
-def build(meta, payload, kind, entry_off=0, load_addr=0, bss_size=0):
+def build(meta, payload, kind, entry_off=0, load_addr=0, bss_size=0, extra_flags=0):
     name = str(meta.get("name") or "uygulama")
     if not name or len(name) > NAME_LEN - 1:
         raise SystemExit("name 1..%d karakter olmali" % (NAME_LEN - 1))
     win_w = int(meta.get("w", 520) or 520)
     win_h = int(meta.get("h", 400) or 400)
-    flags = parse_perms(meta.get("permissions"))
+    flags = parse_perms(meta.get("permissions")) | extra_flags
     if meta.get("resizable"):
         flags |= FLAG_RESIZE
     if meta.get("fullscreen"):
         flags |= FLAG_FULLSCREEN
+    if meta.get("system"):
+        flags |= WLF_FLAG_SYSTEM
 
     role_name = str(meta.get("role", "ui")).strip().lower()
     try:
@@ -155,13 +160,16 @@ def build(meta, payload, kind, entry_off=0, load_addr=0, bss_size=0):
     mblk = pack_meta(meta)
     payload_off = HDR_SIZE + len(mblk) + len(icon)
     cks = checksum(icon + payload)
+    is_flat_native = (kind == WLF_KIND_NATIVE) and not (flags & FLAG_RING3_ELF)
 
     hdr = struct.pack(
         HDR_FMT,
         WLF_MAGIC, WLF_VERSION, kind, flags, role,
         win_w, win_h,
-        load_addr, len(payload) if kind == WLF_KIND_NATIVE else 0,
-        bss_size, entry_off,
+        load_addr if is_flat_native else 0,
+        len(payload) if is_flat_native else 0,
+        bss_size if is_flat_native else 0,
+        entry_off if is_flat_native else 0,
         payload_off, len(payload), len(icon), cks,
         name.encode()[:NAME_LEN - 1],
         str(meta.get("title", name)).encode()[:TITLE_LEN - 1],
@@ -220,7 +228,10 @@ def inspect(path):
     print("Surum    : %s" % s(sver))
     print("Yazar    : %s" % s(author))
     print("Kategori : %s" % s(cat))
-    print("Tur      : %s" % ("native" if kind == WLF_KIND_NATIVE else "bytecode"))
+    print("Tur      : %s%s" % (
+        "ring3-elf64" if (flags & FLAG_RING3_ELF)
+        else ("native" if kind == WLF_KIND_NATIVE else "bytecode"),
+        " [sistem]" if (flags & WLF_FLAG_SYSTEM) else ""))
     print("Rol      : %s" % m.get("role", ROLE_BY_ID.get(role, "ui")))
     if m.get("handles"):
         print("Isler    : %s" % m["handles"])
@@ -340,6 +351,7 @@ def main():
     ap.add_argument("--w", type=int, default=520, help="--new pencere genisligi")
     ap.add_argument("--h", type=int, default=400, help="--new pencere yuksekligi")
     ap.add_argument("--bin", help="native kod (objcopy -O binary ciktisi)")
+    ap.add_argument("--elf", help="Ring-3 ELF64 ikilisi")
     ap.add_argument("--bytecode", help="Wolf bytecode (.wlfb)")
     ap.add_argument("--json", default="wolf.json")
     ap.add_argument("--entry", type=int, default=0, help="entry_off")
@@ -347,6 +359,7 @@ def main():
     ap.add_argument("--bss", type=int, default=0)
     ap.add_argument("-o", "--out")
     ap.add_argument("--inspect")
+    ap.add_argument("--system", action="store_true", help="sistem uygulamasi bayragini (WLF_FLAG_SYSTEM) ayarla")
     ap.add_argument("--key", help="yerel imza anahtari (yalniz Arctian ekibi icin)")
     a = ap.parse_args()
 
@@ -363,15 +376,23 @@ def main():
     if os.path.isfile(a.json):
         meta = json.load(open(a.json, encoding="utf-8"))
 
+    sys_flag = WLF_FLAG_SYSTEM if a.system else 0
+
     if a.bytecode:
         payload = open(a.bytecode, "rb").read()
-        blob = build(meta, payload, WLF_KIND_SCRIPT)
+        blob = build(meta, payload, WLF_KIND_SCRIPT, extra_flags=sys_flag)
+    elif a.elf:
+        payload = open(a.elf, "rb").read()
+        if len(payload) < 64 or payload[:4] != b"\x7fELF" or payload[4] != 2:
+            raise SystemExit("gecersiz ELF64 dosyasi: %s" % a.elf)
+        blob = build(meta, payload, WLF_KIND_NATIVE, extra_flags=FLAG_RING3_ELF | sys_flag)
     elif a.bin:
         payload = open(a.bin, "rb").read()
         blob = build(meta, payload, WLF_KIND_NATIVE,
-                     entry_off=a.entry, load_addr=a.load, bss_size=a.bss)
+                     entry_off=a.entry, load_addr=a.load, bss_size=a.bss,
+                     extra_flags=sys_flag)
     else:
-        raise SystemExit("--bin veya --bytecode gerekli")
+        raise SystemExit("--bin, --elf veya --bytecode gerekli")
 
     out = a.out or (str(meta.get("name", "uygulama")) + ".wlf")
 

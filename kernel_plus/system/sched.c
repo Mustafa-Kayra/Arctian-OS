@@ -87,6 +87,7 @@ static volatile uint64_t s_total_ticks;
 static volatile int s_ready;
 static uint32_t s_spawn_rr;         /* spawn round-robin sayaci (C3) */
 static uint32_t s_bsp_rr;           /* CPU 0 arkaplan gorevleri icin adil RR imleci */
+static volatile uint32_t s_bsp_slice_ticks; /* mevcut CPU 0 gorevinin harcadigi tik */
 
 static runq_t s_runq[CPU_MAX_APICS];
 
@@ -396,6 +397,7 @@ static void schedule(void) {
     (void)__atomic_compare_exchange_n(&cur->state, &cur_exp, TASK_READY, false,
                                       __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
     s_current = next;
+    s_bsp_slice_ticks = 0;
     cur->switches++;
     sched_switch_to(cur, next);
 }
@@ -404,6 +406,7 @@ void sched_tick(void) {
     if (!s_ready) return;
     s_tick++;
     s_total_ticks++;
+    s_bsp_slice_ticks++;
     if (s_current && s_current->state == TASK_RUNNING) s_current->ticks++;
 
     uint32_t cap = __atomic_load_n(&s_alloc_cap, __ATOMIC_ACQUIRE);
@@ -420,10 +423,21 @@ void sched_tick(void) {
     }
 
     /* 1.2 Onplan UI onceligi:
-     * - Masaustu kompozitoru (tid 0): 8 ms dilim (kare ortasinda kesilmesin)
+     * - Masaustu kompozitoru (tid 0) uyandiysa arkaplan/Ring-3 gorevi aninda kes
+     * - Masaustu kompozitoru (tid 0): tam 8 ms dilim (kare ortasinda kesilmesin)
      * - CPU 0'a tasan arkaplan gorevleri: 2 ms kisa dilim (fare/UI asla donmasin) */
+    if (s_current && s_current->id != 0) {
+        sched_task_t *t0 = task_at(0);
+        if (t0 && __atomic_load_n(&t0->state, __ATOMIC_ACQUIRE) == TASK_READY &&
+            !__atomic_load_n(&t0->on_cpu, __ATOMIC_ACQUIRE)) {
+            s_bsp_slice_ticks = 0;
+            schedule();
+            return;
+        }
+    }
     uint32_t slice = (s_current && s_current->id == 0) ? 8u : 2u;
-    if ((s_tick % slice) != 0) return;
+    if (s_bsp_slice_ticks < slice) return;
+    s_bsp_slice_ticks = 0;
     schedule();
 }
 

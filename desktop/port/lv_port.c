@@ -40,6 +40,11 @@ static uint32_t tick_cb(void) {
 void lv_port_tick_advance(uint32_t ms) { s_tick += ms; }
 
 static void dirty_add_box(int x1, int y1, int x2, int y2) {
+    if (W <= 0 || H <= 0) return;
+    if (x1 < 0) x1 = 0;
+    if (y1 < 0) y1 = 0;
+    if (x2 >= W) x2 = W - 1;
+    if (y2 >= H) y2 = H - 1;
     if (x1 > x2 || y1 > y2) return;
     if (x1 < s_dx1) s_dx1 = x1;
     if (y1 < s_dy1) s_dy1 = y1;
@@ -47,7 +52,9 @@ static void dirty_add_box(int x1, int y1, int x2, int y2) {
     if (y2 > s_dy2) s_dy2 = y2;
     if (s_dirty_overflow) return;
 
-    /* Bitisik yatay/dikey seritleri veya ic ice kutulari birlestir. */
+    int64_t new_area = (int64_t)(x2 - x1 + 1) * (int64_t)(y2 - y1 + 1);
+
+    /* Bitisik, ic ice veya ortusen kutulari alan sismesi olmadan birlestir. */
     for (int i = 0; i < s_dirty_n; i++) {
         lv_port_box_t *b = &s_dirty[i];
         if (x1 >= b->x1 && x2 <= b->x2 && y1 >= b->y1 && y2 <= b->y2)
@@ -67,6 +74,20 @@ static void dirty_add_box(int x1, int y1, int x2, int y2) {
             if (x1 < b->x1) b->x1 = x1;
             if (x2 > b->x2) b->x2 = x2;
             return;
+        }
+        /* Ortuşen veya bitisik dikdortgenlerde birlesim fazla buyumuyorsa birlestir */
+        if (x1 <= b->x2 + 1 && x2 + 1 >= b->x1 &&
+            y1 <= b->y2 + 1 && y2 + 1 >= b->y1) {
+            int ux1 = (x1 < b->x1) ? x1 : b->x1;
+            int uy1 = (y1 < b->y1) ? y1 : b->y1;
+            int ux2 = (x2 > b->x2) ? x2 : b->x2;
+            int uy2 = (y2 > b->y2) ? y2 : b->y2;
+            int64_t u_area = (int64_t)(ux2 - ux1 + 1) * (int64_t)(uy2 - uy1 + 1);
+            int64_t b_area = (int64_t)(b->x2 - b->x1 + 1) * (int64_t)(b->y2 - b->y1 + 1);
+            if (u_area <= b_area + new_area) {
+                b->x1 = ux1; b->y1 = uy1; b->x2 = ux2; b->y2 = uy2;
+                return;
+            }
         }
     }
 
@@ -122,6 +143,10 @@ int lv_port_take_dirty(int *x, int *y, int *w, int *h) {
     return 1;
 }
 
+int lv_port_has_dirty(void) {
+    return (s_dx1 <= s_dx2 && s_dy1 <= s_dy2) ? 1 : 0;
+}
+
 int lv_port_take_dirty_list(lv_port_rect_t *out, int max_rects) {
     if (s_dx1 > s_dx2 || s_dy1 > s_dy2) return 0;
     int count = 0;
@@ -174,8 +199,9 @@ static void read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
     }
     if (!down && seq != s_last_seq) {
         s_last_seq = seq;
-        s_synth = 2;                 /* bu yoklamada bas, sonrakinde birak */
+        s_synth = 2;                 /* bu yoklamada bas, hemen ardindan birak */
         data->state = LV_INDEV_STATE_PRESSED;
+        data->continue_reading = true;
         return;
     }
     s_last_seq = seq;

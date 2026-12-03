@@ -28,6 +28,9 @@ enum {
 #define ARCTIAN_MOD_CTRL  2u
 #define ARCTIAN_MOD_ALT   4u
 
+#define ARCTIAN_GFX_FLAG_MAXIMIZED  1u
+#define ARCTIAN_GFX_FLAG_MOUSE_GRAB 2u
+
 typedef struct {
     uint32_t type;       /* ARCTIAN_EV_* */
     int32_t  x;          /* fare X veya yeni genislik */

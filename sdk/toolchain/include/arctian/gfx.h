@@ -18,8 +18,9 @@ extern "C" {
 #define ARCTIAN_SYS_GFX_RESIZE  503
 #define ARCTIAN_SYS_GFX_DESTROY 504
 #define ARCTIAN_SYS_SHM_CREATE  505
-#define ARCTIAN_SYS_CLIP_GET    506
-#define ARCTIAN_SYS_CLIP_SET    507
+#define ARCTIAN_SYS_CLIP_GET      506
+#define ARCTIAN_SYS_CLIP_SET      507
+#define ARCTIAN_SYS_GFX_SET_FLAGS 508
 
 static inline long arctian_syscall6(long n, long a1, long a2, long a3,
                                     long a4, long a5, long a6) {
@@ -58,6 +59,11 @@ static inline int arctian_gfx_poll(int win_fd, arctian_gfx_event_t *ev, int time
 static inline int arctian_gfx_resize(int win_fd, uint32_t w, uint32_t h) {
     return (int)arctian_syscall6(ARCTIAN_SYS_GFX_RESIZE, (long)win_fd,
                                  (long)w, (long)h, 0, 0, 0);
+}
+
+static inline int arctian_gfx_set_flags(int win_fd, uint32_t flags) {
+    return (int)arctian_syscall6(ARCTIAN_SYS_GFX_SET_FLAGS, (long)win_fd,
+                                 (long)flags, 0, 0, 0, 0);
 }
 
 static inline int arctian_gfx_destroy(int win_fd) {

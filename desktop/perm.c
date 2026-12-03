@@ -655,9 +655,120 @@ int perm_net(void) {
     return -1;
 }
 
+/* Ring-3 POSIX onay isleyicisi: YALNIZCA masaustu LVGL baglaminda cagrilir. */
+int perm_ring3_consent(const char *app_name, int perm_type, const char *target) {
+    const char *disp_app = (app_name && app_name[0]) ? app_name : "Uygulama";
+    const char *disp_tgt = (target && target[0]) ? target : "*";
+
+    char id[DEC_ID];
+    id[0] = 'r'; id[1] = '3'; id[2] = ':';
+    int n = 3;
+    for (int i = 0; disp_app[i] && n < DEC_ID - 1; i++) {
+        char c = disp_app[i];
+        id[n++] = (c == ' ' || c == '\t' || c == '\n' || c == '\r') ? '_' : c;
+    }
+    id[n] = 0;
+
+    char key[DEC_SRC];
+    if (perm_type == PERM_T_PATH) {
+        char norm[192];
+        if (!perm_norm(norm, sizeof(norm), disp_tgt)) return PERM_DENY;
+        int k = 0;
+        for (int i = 0; norm[i] && k < DEC_SRC - 1; i++) {
+            char c = norm[i];
+            key[k++] = (c == ' ' || c == '\t' || c == '\n' || c == '\r') ? '_' : c;
+        }
+        key[k] = 0;
+    } else {
+        int k = 0;
+        for (int i = 0; disp_tgt[i] && k < DEC_SRC - 1; i++) {
+            char c = disp_tgt[i];
+            key[k++] = (c == ' ' || c == '\t' || c == '\n' || c == '\r') ? '_' : c;
+        }
+        key[k] = 0;
+    }
+
+    int v = perm_dec_get(id, perm_type, key);
+    if (v == PERM_ALWAYS || v == PERM_DENY) return v;
+    if (v == PERM_ONCE) {
+        perm_dec_consume(id, perm_type, key);
+        return PERM_ONCE;
+    }
+
+    s_policy_busy = 1;
+    v = consent_ask_for(disp_app, perm_type, disp_tgt);
+    s_policy_busy = 0;
+
+    if (v == PERM_ALWAYS || v == PERM_DENY) {
+        perm_dec_set(id, perm_type, key, v);
+        return v;
+    }
+    if (v == PERM_ONCE) return PERM_ONCE;
+    return PERM_DENY;
+}
+
+#define SEC_CFG_PATH "C:/arctian_sec.cfg"
+
+void sec_cfg_load(void) {
+    int strict_on = 1;
+    int av_on = 1;
+    if (g_asi && g_asi->fs && g_asi->fs->read_path) {
+        char buf[256];
+        uint32_t len = g_asi->fs->read_path(SEC_CFG_PATH, buf, sizeof(buf) - 1);
+        if (len > 0) {
+            buf[len] = 0;
+            uint32_t i = 0;
+            while (i < len) {
+                uint32_t ls = i;
+                while (i < len && buf[i] != '\n' && buf[i] != '\r') i++;
+                uint32_t le = i;
+                while (i < len && (buf[i] == '\n' || buf[i] == '\r')) i++;
+                if (le <= ls) continue;
+                buf[le] = 0;
+                const char *line = buf + ls;
+                if (p_starts(line, "strict=")) {
+                    strict_on = (line[7] == '0') ? 0 : 1;
+                } else if (p_starts(line, "av=")) {
+                    av_on = (line[3] == '0') ? 0 : 1;
+                }
+            }
+        }
+    }
+    if (g_asi && g_asi->system) {
+        if (g_asi->system->sec_strict_set_enabled)
+            g_asi->system->sec_strict_set_enabled(strict_on);
+        if (g_asi->system->av_set_enabled)
+            g_asi->system->av_set_enabled(av_on);
+    }
+}
+
+void sec_cfg_save(int strict_on, int av_on) {
+    if (!g_asi || !g_asi->fs || !g_asi->fs->create || !g_asi->fs->write) return;
+    int prev_saving = s_saving;
+    s_saving = 1;
+    char out[64];
+    int n = 0;
+    const char *p1 = "strict=";
+    while (*p1) out[n++] = *p1++;
+    out[n++] = strict_on ? '1' : '0';
+    out[n++] = '\n';
+    const char *p2 = "av=";
+    while (*p2) out[n++] = *p2++;
+    out[n++] = av_on ? '1' : '0';
+    out[n++] = '\n';
+    out[n] = 0;
+
+    void *h = g_asi->fs->find ? g_asi->fs->find(0, SEC_CFG_PATH) : 0;
+    if (!h) h = g_asi->fs->create(0, SEC_CFG_PATH, 0);
+    if (h) g_asi->fs->write(h, out, (uint32_t)n);
+    s_saving = prev_saving;
+}
+
 /* Kapilari kur: dosya kapisina politikayi ver (bir kez). */
 void perm_init(void) {
     asi_sandbox_t *s = (g_asi && g_asi->sandbox) ? g_asi->sandbox : 0;
     if (s && s->set_policy) s->set_policy(perm_policy);
+    if (g_asi && g_asi->system && g_asi->system->sec_consent_register)
+        g_asi->system->sec_consent_register(perm_ring3_consent);
     perm_dec_load();
 }

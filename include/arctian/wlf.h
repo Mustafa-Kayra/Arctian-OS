@@ -76,12 +76,14 @@
  * pratik sinir artik makinenin bellek ve diskidir. */
 #define WLF_MAX_PACKAGE  (2u * 1024u * 1024u * 1024u)
 
-/* Bayraklar: izinler + pencere davranisi */
+/* Bayraklar: izinler + pencere davranisi + ikili turu */
 #define WLF_FLAG_FS         0x0001u
 #define WLF_FLAG_NET        0x0002u
 #define WLF_FLAG_EXEC       0x0004u
 #define WLF_FLAG_RESIZE     0x0100u
 #define WLF_FLAG_FULLSCREEN 0x0200u   /* cercevesiz tam ekran basla (ofis) */
+#define WLF_FLAG_RING3_ELF  0x0400u   /* payload ham Ring-3 ELF64 ikilisidir */
+#define WLF_FLAG_SYSTEM     0x0800u   /* korumali sistem uygulamasi — kullanici silemez */
 
 #define WLF_DEFAULT_LOAD 0x06800000u   /* varsayilan native yukleme adresi (WLF_BASE) */
 

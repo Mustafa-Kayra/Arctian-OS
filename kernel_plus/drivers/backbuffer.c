@@ -163,7 +163,7 @@ static bool bb_lfb_is_rgbx8(void) {
     return false;
 }
 
-static void bb_copy_wc_rgbx8(uint32_t *dst_vram, const uint32_t *src, size_t count) {
+static void bb_copy_wc_rgbx8_nofence(uint32_t *dst_vram, const uint32_t *src, size_t count) {
     uint32_t tmp[256] __attribute__((aligned(32)));
     while (count > 0) {
         size_t n = (count > 256u) ? 256u : count;
@@ -171,7 +171,7 @@ static void bb_copy_wc_rgbx8(uint32_t *dst_vram, const uint32_t *src, size_t cou
             uint32_t p = src[i];
             tmp[i] = (p & 0xFF00FF00u) | ((p & 0x00FF0000u) >> 16) | ((p & 0x000000FFu) << 16);
         }
-        gpu_simd_copy_wc(dst_vram, tmp, n * 4u);
+        gpu_simd_copy_wc_nofence(dst_vram, tmp, n * 4u);
         dst_vram += n;
         src += n;
         count -= n;
@@ -197,14 +197,16 @@ void backbuffer_blit(void) {
 
     if (rgbx8) {
         if (copy_w == bb_width && copy_w == fb_pitch_dwords) {
-            bb_copy_wc_rgbx8(fb->address, backbuffer, (size_t)copy_w * (size_t)copy_h);
+            bb_copy_wc_rgbx8_nofence(fb->address, backbuffer, (size_t)copy_w * (size_t)copy_h);
+            gpu_simd_wc_fence();
             return;
         }
         for (int row = 0; row < copy_h; row++) {
             const uint32_t *s = backbuffer + (size_t)row * (size_t)bb_width;
             uint32_t *d = fb->address + (size_t)row * (size_t)fb_pitch_dwords;
-            bb_copy_wc_rgbx8(d, s, (size_t)copy_w);
+            bb_copy_wc_rgbx8_nofence(d, s, (size_t)copy_w);
         }
+        gpu_simd_wc_fence();
         return;
     }
 
@@ -217,8 +219,9 @@ void backbuffer_blit(void) {
     for (int row = 0; row < copy_h; row++) {
         const uint32_t *s = backbuffer + (size_t)row * (size_t)bb_width;
         uint32_t *d = fb->address + (size_t)row * (size_t)fb_pitch_dwords;
-        gpu_simd_copy_wc(d, s, row_bytes);
+        gpu_simd_copy_wc_nofence(d, s, row_bytes);
     }
+    gpu_simd_wc_fence();
 }
 
 /* Kirli bolge blit'i (performans): GPU alt sistemi (WC + SIMD + VirtIO-GPU)
@@ -246,19 +249,21 @@ void backbuffer_blit_rect(int x, int y, int w, int h) {
 
     if (bb_lfb_is_rgbx8()) {
         for (int row = y; row < y + h; row++) {
-            bb_copy_wc_rgbx8(fb->address + (size_t)row * (size_t)fb_pitch_dwords + (size_t)x,
-                             backbuffer + (size_t)row * (size_t)bb_width + (size_t)x,
-                             (size_t)w);
+            bb_copy_wc_rgbx8_nofence(fb->address + (size_t)row * (size_t)fb_pitch_dwords + (size_t)x,
+                                     backbuffer + (size_t)row * (size_t)bb_width + (size_t)x,
+                                     (size_t)w);
         }
+        gpu_simd_wc_fence();
         return;
     }
 
     size_t row_bytes = (size_t)w * 4u;
     for (int row = y; row < y + h; row++) {
-        gpu_simd_copy_wc(fb->address + (size_t)row * (size_t)fb_pitch_dwords + (size_t)x,
-                         backbuffer + (size_t)row * (size_t)bb_width + (size_t)x,
-                         row_bytes);
+        gpu_simd_copy_wc_nofence(fb->address + (size_t)row * (size_t)fb_pitch_dwords + (size_t)x,
+                                 backbuffer + (size_t)row * (size_t)bb_width + (size_t)x,
+                                 row_bytes);
     }
+    gpu_simd_wc_fence();
 }
 
 bool backbuffer_is_active(void) {    return active;

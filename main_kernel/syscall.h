@@ -12,11 +12,12 @@
 #define SYS_OPEN    5
 #define SYS_READ    6
 #define SYS_CLOSE   7
-/* B3: izole .wlf GUI koprusu. CALL = wolf_api_t trampoline cagrisi
- * (rax = SYS_WOLF_CALL + tablo indeksi); WAIT = olay kuyrugunda bekle
- * (rdi = kullanici alanindaki olay tamponu). */
-#define SYS_WOLF_CALL 8
-#define SYS_WOLF_WAIT 9
+/* B3: izole .wlf GUI koprusu. WAIT = olay kuyrugunda bekle
+ * (rdi = kullanici alanindaki olay tamponu); CALL = wolf_api_t trampoline
+ * cagrisi (rax = SYS_WOLF_CALL + tablo indeksi, 0..SYS_WOLF_COUNT-1). */
+#define SYS_WOLF_WAIT  9
+#define SYS_WOLF_CALL  16
+#define SYS_WOLF_COUNT 94
 
 typedef int (*arctian_cap_check_fn)(uint32_t cap);
 void arctian_set_cap_check(arctian_cap_check_fn fn);

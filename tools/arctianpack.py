@@ -273,6 +273,33 @@ def build_iso(cfg, stage2, main_kernel, module_payloads, img_bytes=b"", hd_boot=
             shutil.copyfile(wlf_src, os.path.join(iso_root, iso_wlf))
             bundled.append((iso_wlf, os.path.getsize(wlf_src)))
 
+    # Ring-3 .wlf uygulamalari + DOOM verisi
+    extra_iso_files = [
+        ("TERMINAL.WLF", "build/wlf/terminal.wlf"),
+        ("DOSYA.WLF",    "build/wlf/dosya.wlf"),
+        ("METIN.WLF",    "build/wlf/metin.wlf"),
+        ("SISTEM.WLF",   "build/wlf/sistem.wlf"),
+        ("FOTO.WLF",     "build/wlf/foto.wlf"),
+        ("TAKVIM.WLF",   "build/wlf/takvim.wlf"),
+        ("HESAP.WLF",    "build/wlf/hesap.wlf"),
+        ("DOOM.WLF",     "build/wlf/doom.wlf"),
+        ("BUSYBOX.WLF",  "build/wlf/busybox.wlf"),
+        ("TCC.WLF",      "build/wlf/tcc.wlf"),
+        ("MEDYA.WLF",    "build/wlf/medya.wlf"),
+        ("PYTHON.WLF",   "build/wlf/python.wlf"),
+        ("LUA.WLF",      "build/wlf/lua.wlf"),
+        ("SQLITE3.WLF",  "build/wlf/sqlite3.wlf"),
+        ("MAKE.WLF",     "build/wlf/make.wlf"),
+        ("NANO.WLF",     "build/wlf/nano.wlf"),
+        ("FETCH.WLF",    "build/wlf/fetch.wlf"),
+        ("RAYCAST.WLF",  "build/wlf/raycaster.wlf"),
+        ("DOOM1.WAD",    "sdk/doom/assets/doom1.wad"),
+    ]
+    for iso_name, src_path in extra_iso_files:
+        if os.path.isfile(src_path):
+            shutil.copyfile(src_path, os.path.join(iso_root, iso_name))
+            bundled.append((iso_name, os.path.getsize(src_path)))
+
     # Hibrit BIOS + UEFI (Cift El Torito + ISOHybrid MBR/GPT)
     bootx64_src = _find_optional_file("ARCTIAN_UEFI_EFI", ["build/uefi/BOOTX64.EFI"])
     default_kelf = os.path.splitext(cfg["boot"]["main_kernel"])[0] + ".elf"

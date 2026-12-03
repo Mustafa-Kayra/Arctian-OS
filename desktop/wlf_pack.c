@@ -51,6 +51,13 @@ uint32_t wlf_pack_bytecode_ex(const char *name, const char *title,
                               const uint8_t *prog, uint32_t prog_len,
                               uint8_t *out, uint32_t cap);
 
+uint32_t wlf_pack_ring3_elf_ex(const char *name, const char *title,
+                               const char *version, const char *author,
+                               const char *category, int win_w, int win_h,
+                               uint16_t flags, const char *meta,
+                               const uint8_t *elf, uint32_t elf_len,
+                               uint8_t *out, uint32_t cap);
+
 uint32_t wlf_pack_bytecode(const char *name, const char *title,
                            const char *version, const char *author,
                            const char *category, int win_w, int win_h,
@@ -109,5 +116,56 @@ uint32_t wlf_pack_bytecode_ex(const char *name, const char *title,
         for (uint32_t i = 0; i < mlen; i++) m[WLF_META_HDR + i] = (uint8_t)meta[i];
     }
     for (uint32_t i = 0; i < prog_len; i++) p[off + i] = prog[i];
+    return total;
+}
+
+uint32_t wlf_pack_ring3_elf_ex(const char *name, const char *title,
+                               const char *version, const char *author,
+                               const char *category, int win_w, int win_h,
+                               uint16_t flags, const char *meta,
+                               const uint8_t *elf, uint32_t elf_len,
+                               uint8_t *out, uint32_t cap) {
+    if (!name_ok(name) || !elf || elf_len < 64u) return 0;
+    if (elf[0] != 0x7Fu || elf[1] != 'E' || elf[2] != 'L' || elf[3] != 'F') return 0;
+
+    uint32_t mlen = 0;
+    if (meta) while (meta[mlen]) mlen++;
+    if (mlen > 2000) return 0;
+    uint32_t mblk = mlen ? WLF_META_HDR + mlen : 0;
+
+    uint32_t off = WLF_HEADER_SIZE + mblk;
+    uint32_t total = off + elf_len;
+    if (total > cap) return 0;
+
+    uint8_t *p = out;
+    for (uint32_t i = 0; i < off; i++) p[i] = 0;
+    put32(p + 0, WLF_MAGIC);
+    put16(p + 4, WLF_VERSION);
+    put16(p + 6, WLF_KIND_NATIVE);
+    put16(p + 8, (uint16_t)(flags | WLF_FLAG_RING3_ELF));
+    put32(p + 12, (uint32_t)(win_w > 0 ? win_w : 520));
+    put32(p + 16, (uint32_t)(win_h > 0 ? win_h : 400));
+    put32(p + 20, 0);
+    put32(p + 24, 0);
+    put32(p + 28, 0);
+    put32(p + 32, 0);
+    put32(p + 36, off);
+    put32(p + 40, elf_len);
+    put32(p + 44, 0);
+    uint32_t s = 0x12345678u;
+    for (uint32_t i = 0; i < elf_len; i++) s = (s << 1) ^ (s >> 31) ^ elf[i];
+    put32(p + 48, s);
+    bin_copy((char *)p + 52, WLF_NAME_LEN, name);
+    bin_copy((char *)p + 84, WLF_TITLE_LEN, title && title[0] ? title : name);
+    bin_copy((char *)p + 148, WLF_VER_LEN, version && version[0] ? version : "1.0");
+    bin_copy((char *)p + 164, WLF_AUTHOR_LEN, author ? author : "");
+    bin_copy((char *)p + 204, WLF_CATEGORY_LEN, category && category[0] ? category : "Genel");
+    if (mblk) {
+        uint8_t *m = p + WLF_HEADER_SIZE;
+        put32(m, WLF_META_MAGIC);
+        put16(m + 4, (uint16_t)mlen);
+        for (uint32_t i = 0; i < mlen; i++) m[WLF_META_HDR + i] = (uint8_t)meta[i];
+    }
+    for (uint32_t i = 0; i < elf_len; i++) p[off + i] = elf[i];
     return total;
 }

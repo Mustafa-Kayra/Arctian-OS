@@ -49,6 +49,25 @@ static lv_obj_t   *g_upd_bar;
 static lv_timer_t *g_upd_timer;
 static lv_obj_t   *g_upd_notes_lbl;
 
+#define SHIELD_COOLDOWN_MS 600000ULL
+enum {
+    SHIELD_IDLE = 0,
+    SHIELD_PASS_STEP = 1,
+    SHIELD_COOLDOWN = 2
+};
+static int         s_shield_state = SHIELD_IDLE;
+static uint64_t    s_shield_cd_start_ms = 0;
+static lv_obj_t   *g_shield_pw_ta;
+static lv_group_t *g_shield_grp;
+static lv_obj_t   *g_shield_cd_lbl;
+static lv_obj_t   *g_shield_confirm_btn;
+static lv_timer_t *g_shield_timer;
+static char        s_shield_msg[160];
+static char        s_scan_msg[256];
+static char        s_scan_threat_path[192];
+static char        s_scan_threat_name[64];
+static int         s_scan_has_threat = 0;
+
 static const char *const g_nav_labels[S_NPAGES] = {
     "Görünüm", "Ağ ve internet", "Bildirimler", "Gizlilik ve güvenlik",
     "Güncelleme", "Hakkında", "Hesaplar"
@@ -1355,14 +1374,327 @@ static void s_apps_card(void) {
             lv_obj_set_style_text_color(l, lv_color_hex(ADL_TEXT), 0);
             lv_obj_t *bo = sbutton(r, "Aç", ADL_ACCENT, 0xFFFFFF, 60, 32);
             lv_obj_add_event_cb(bo, s_inst_open_cb, LV_EVENT_CLICKED, (void *)spool(id));
-            lv_obj_t *bd = sbutton(r, "Kaldır", ADL_SURFACE_2, ADL_DANGER, 76, 32);
-            lv_obj_add_event_cb(bd, s_inst_del_cb, LV_EVENT_CLICKED, (void *)spool(id));
+            if (arctian_store->is_system && arctian_store->is_system(id)) {
+                lv_obj_t *bs = sbutton(r, "Sistem", ADL_SURFACE_2, ADL_TEXT_DIM, 76, 32);
+                lv_obj_add_state(bs, LV_STATE_DISABLED);
+                lv_obj_set_style_opa(bs, LV_OPA_50, 0);
+            } else {
+                lv_obj_t *bd = sbutton(r, "Kaldır", ADL_SURFACE_2, ADL_DANGER, 76, 32);
+                lv_obj_add_event_cb(bd, s_inst_del_cb, LV_EVENT_CLICKED, (void *)spool(id));
+            }
         }
     }
 }
 
+static void s_shield_pw_focus_cb(lv_event_t *e) {
+    (void)e;
+    if (!g_shield_pw_ta) return;
+    if (!g_shield_grp) g_shield_grp = lv_group_create();
+    lv_group_remove_all_objs(g_shield_grp);
+    lv_group_add_obj(g_shield_grp, g_shield_pw_ta);
+    lv_indev_t *kp = lv_port_get_keypad();
+    if (kp) lv_indev_set_group(kp, g_shield_grp);
+    lv_group_focus_obj(g_shield_pw_ta);
+}
+
+static void s_shield_scan_cb(lv_event_t *e) {
+    (void)e;
+    s_scan_msg[0] = 0;
+    s_scan_threat_path[0] = 0;
+    s_scan_threat_name[0] = 0;
+    s_scan_has_threat = 0;
+
+    asi_system_t *sys = s_asi ? s_asi->system : 0;
+    if (!sys || !sys->av_scan_dir) {
+        scpy(s_scan_msg, sizeof(s_scan_msg), "Antivirüs tarama servisi kullanılamıyor.");
+        s_page(3);
+        return;
+    }
+
+    static const char *const dirs[4] = {
+        "C:/indirilenler", "C:/belgeler", "C:/masaustu", "C:/apps"
+    };
+    int total_files = 0, total_threats = 0;
+    for (int i = 0; i < 4; i++) {
+        int fc = 0, tc = 0;
+        char tp[192], tn[64];
+        tp[0] = 0; tn[0] = 0;
+        sys->av_scan_dir(dirs[i], &fc, &tc, tp, sizeof(tp), tn, sizeof(tn));
+        total_files += fc;
+        total_threats += tc;
+        if (tc > 0 && !s_scan_threat_path[0]) {
+            scpy(s_scan_threat_path, sizeof(s_scan_threat_path), tp);
+            scpy(s_scan_threat_name, sizeof(s_scan_threat_name), tn[0] ? tn : "Tehdit");
+        }
+    }
+
+    if (total_threats > 0) {
+        s_scan_has_threat = 1;
+        scpy(s_scan_msg, sizeof(s_scan_msg), "TEHDİT BULUNDU: ");
+        scat(s_scan_msg, sizeof(s_scan_msg), s_scan_threat_path);
+        scat(s_scan_msg, sizeof(s_scan_msg), " (");
+        scat(s_scan_msg, sizeof(s_scan_msg), s_scan_threat_name);
+        scat(s_scan_msg, sizeof(s_scan_msg), ")");
+    } else {
+        char nb[16];
+        snum(nb, sizeof(nb), (unsigned)total_files);
+        scpy(s_scan_msg, sizeof(s_scan_msg), nb);
+        scat(s_scan_msg, sizeof(s_scan_msg), " dosya tarandı — tehdit bulunmadı");
+    }
+    s_page(3);
+}
+
+static void s_shield_quarantine_cb(lv_event_t *e) {
+    (void)e;
+    asi_system_t *sys = s_asi ? s_asi->system : 0;
+    if (!sys || !sys->av_quarantine_file || !s_scan_threat_path[0]) return;
+    if (sys->av_quarantine_file(s_scan_threat_path) == 0) {
+        s_scan_has_threat = 0;
+        scpy(s_scan_msg, sizeof(s_scan_msg), "Karantinaya alındı (C:/karantina/).");
+        s_scan_threat_path[0] = 0;
+        s_scan_threat_name[0] = 0;
+    } else {
+        scpy(s_scan_msg, sizeof(s_scan_msg), "Dosya karantinaya alınamadı.");
+    }
+    s_page(3);
+}
+
+static void s_shield_cd_refresh(void) {
+    if (s_shield_state != SHIELD_COOLDOWN) return;
+    uint64_t now_ms = (s_asi && s_asi->time && s_asi->time->ticks_ms)
+                      ? s_asi->time->ticks_ms() : 0;
+    uint64_t elapsed = (now_ms >= s_shield_cd_start_ms) ? (now_ms - s_shield_cd_start_ms) : 0;
+
+    if (elapsed >= SHIELD_COOLDOWN_MS) {
+        if (g_shield_cd_lbl) {
+            lv_label_set_text(g_shield_cd_lbl,
+                "Bekleme süresi doldu (00:00) — Kalkanı kapatabilirsiniz.");
+            lv_obj_set_style_text_color(g_shield_cd_lbl, lv_color_hex(0x34D399), 0);
+        }
+        if (g_shield_confirm_btn) {
+            lv_obj_remove_state(g_shield_confirm_btn, LV_STATE_DISABLED);
+            lv_obj_set_style_opa(g_shield_confirm_btn, LV_OPA_COVER, 0);
+        }
+        if (g_shield_timer) {
+            lv_timer_delete(g_shield_timer);
+            g_shield_timer = 0;
+        }
+        return;
+    }
+
+    uint64_t rem_ms = SHIELD_COOLDOWN_MS - elapsed;
+    uint32_t rem_s = (uint32_t)((rem_ms + 999ULL) / 1000ULL);
+    if (rem_s > 600u) rem_s = 600u;
+    uint32_t mm = rem_s / 60u;
+    uint32_t ss = rem_s % 60u;
+
+    if (g_shield_cd_lbl) {
+        char buf[96];
+        scpy(buf, sizeof(buf), "Ciddi güvenlik değişikliği — ");
+        char ts[8];
+        ts[0] = (char)('0' + (mm / 10u) % 10u);
+        ts[1] = (char)('0' + (mm % 10u));
+        ts[2] = ':';
+        ts[3] = (char)('0' + (ss / 10u) % 10u);
+        ts[4] = (char)('0' + (ss % 10u));
+        ts[5] = 0;
+        scat(buf, sizeof(buf), ts);
+        scat(buf, sizeof(buf), " bekleniyor...");
+        lv_label_set_text(g_shield_cd_lbl, buf);
+    }
+    if (g_shield_confirm_btn) {
+        lv_obj_add_state(g_shield_confirm_btn, LV_STATE_DISABLED);
+        lv_obj_set_style_opa(g_shield_confirm_btn, LV_OPA_50, 0);
+    }
+}
+
+static void s_shield_timer_cb(lv_timer_t *t) {
+    (void)t;
+    if (g_page != 3 || s_shield_state != SHIELD_COOLDOWN) {
+        if (g_shield_timer) { lv_timer_delete(g_shield_timer); g_shield_timer = 0; }
+        return;
+    }
+    s_shield_cd_refresh();
+}
+
+static void s_shield_start_off_cb(lv_event_t *e) {
+    (void)e;
+    s_shield_state = SHIELD_PASS_STEP;
+    s_shield_msg[0] = 0;
+    s_page(3);
+}
+
+static void s_shield_pw_verify_cb(lv_event_t *e) {
+    (void)e;
+    char pw[48];
+    sfw_read(g_shield_pw_ta, pw, sizeof(pw));
+    if (!arctian_auth_verify(pw)) {
+        scpy(s_shield_msg, sizeof(s_shield_msg), "Hatalı şifre");
+        s_page(3);
+        return;
+    }
+    s_shield_msg[0] = 0;
+    s_shield_cd_start_ms = (s_asi && s_asi->time && s_asi->time->ticks_ms)
+                           ? s_asi->time->ticks_ms() : 0;
+    s_shield_state = SHIELD_COOLDOWN;
+    s_page(3);
+}
+
+static void s_shield_cancel_cb(lv_event_t *e) {
+    (void)e;
+    s_shield_state = SHIELD_IDLE;
+    s_shield_cd_start_ms = 0;
+    s_shield_msg[0] = 0;
+    if (g_shield_timer) { lv_timer_delete(g_shield_timer); g_shield_timer = 0; }
+    s_page(3);
+}
+
+static void s_shield_confirm_cb(lv_event_t *e) {
+    (void)e;
+    if (s_shield_state != SHIELD_COOLDOWN) return;
+    uint64_t now_ms = (s_asi && s_asi->time && s_asi->time->ticks_ms)
+                      ? s_asi->time->ticks_ms() : 0;
+    uint64_t elapsed = (now_ms >= s_shield_cd_start_ms) ? (now_ms - s_shield_cd_start_ms) : 0;
+    if (elapsed < SHIELD_COOLDOWN_MS) return;
+
+    asi_system_t *sys = s_asi ? s_asi->system : 0;
+    if (sys) {
+        if (sys->sec_strict_set_enabled) sys->sec_strict_set_enabled(0);
+        if (sys->av_set_enabled) sys->av_set_enabled(0);
+    }
+    sec_cfg_save(0, 0);
+    s_shield_state = SHIELD_IDLE;
+    s_shield_cd_start_ms = 0;
+    if (g_shield_timer) { lv_timer_delete(g_shield_timer); g_shield_timer = 0; }
+    scpy(s_shield_msg, sizeof(s_shield_msg), "Arctian Shield koruması kapatıldı.");
+    s_page(3);
+}
+
+static void s_shield_enable_cb(lv_event_t *e) {
+    (void)e;
+    asi_system_t *sys = s_asi ? s_asi->system : 0;
+    if (sys) {
+        if (sys->sec_strict_set_enabled) sys->sec_strict_set_enabled(1);
+        if (sys->av_set_enabled) sys->av_set_enabled(1);
+    }
+    sec_cfg_save(1, 1);
+    s_shield_state = SHIELD_IDLE;
+    s_shield_cd_start_ms = 0;
+    scpy(s_shield_msg, sizeof(s_shield_msg), "Arctian Shield koruması yeniden etkinleştirildi.");
+    s_page(3);
+}
+
 static void s_page_privacy(void) {
     s_phead("Sistem \xe2\x80\xba Gizlilik ve güvenlik", "Gizlilik ve güvenlik");
+
+    /* 1. Arctian Shield (Siki Izin + Antivirus) */
+    asi_system_t *sys = s_asi ? s_asi->system : 0;
+    int strict_on = (sys && sys->sec_strict_is_enabled) ? sys->sec_strict_is_enabled() : 1;
+    int av_on = (sys && sys->av_is_enabled) ? sys->av_is_enabled() : 1;
+
+    lv_obj_t *c1 = scard(g_content);
+    stitle(c1, "Arctian Shield (Güvenlik)");
+    sdesc(c1, "Ring-3 sıkı izin onay kapısı ve yerleşik antivirüs koruması.");
+
+    {
+        lv_obj_t *r = srow(c1, 28);
+        lv_obj_t *kl = lv_label_create(r);
+        lv_label_set_text(kl, "Sıkı İzin Koruması (Ring-3 Onay Kapısı)");
+        lv_obj_set_style_text_color(kl, lv_color_hex(ADL_TEXT_DIM), 0);
+        if (f12) lv_obj_set_style_text_font(kl, f12, 0);
+        lv_obj_t *vl = lv_label_create(r);
+        lv_label_set_text(vl, strict_on ? "AKTİF" : "KAPALI");
+        lv_obj_set_style_text_color(vl, lv_color_hex(strict_on ? 0x34D399 : 0xF87171), 0);
+        if (f12) lv_obj_set_style_text_font(vl, f12, 0);
+    }
+    {
+        lv_obj_t *r = srow(c1, 28);
+        lv_obj_t *kl = lv_label_create(r);
+        lv_label_set_text(kl, "Yerleşik Antivirüs (Arctian Shield)");
+        lv_obj_set_style_text_color(kl, lv_color_hex(ADL_TEXT_DIM), 0);
+        if (f12) lv_obj_set_style_text_font(kl, f12, 0);
+        lv_obj_t *vl = lv_label_create(r);
+        lv_label_set_text(vl, av_on ? "AKTİF" : "KAPALI");
+        lv_obj_set_style_text_color(vl, lv_color_hex(av_on ? 0x34D399 : 0xF87171), 0);
+        if (f12) lv_obj_set_style_text_font(vl, f12, 0);
+    }
+
+    const char *alert = (sys && sys->av_get_last_alert) ? sys->av_get_last_alert() : "";
+    if (alert && alert[0]) {
+        char abuf[224];
+        scpy(abuf, sizeof(abuf), "Son engellenen tehdit: ");
+        scat(abuf, sizeof(abuf), alert);
+        lv_obj_t *al = lv_label_create(c1);
+        lv_label_set_text(al, abuf);
+        lv_obj_set_style_text_color(al, lv_color_hex(0xF87171), 0);
+        if (f12) lv_obj_set_style_text_font(al, f12, 0);
+        lv_label_set_long_mode(al, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(al, LV_PCT(100));
+    }
+
+    if (strict_on || av_on) {
+        if (s_shield_state == SHIELD_IDLE) {
+            lv_obj_t *br = srow_start(c1, 44);
+            lv_obj_t *boff = sbutton(br, "Güvenlik Kalkanını Kapat", ADL_DANGER, 0xFFFFFF, 210, 38);
+            lv_obj_add_event_cb(boff, s_shield_start_off_cb, LV_EVENT_CLICKED, 0);
+        } else if (s_shield_state == SHIELD_PASS_STEP) {
+            sdesc(c1, "Adım 1/2: Kalkanı kapatmak için hesap parolanızı doğrulayın.");
+            lv_obj_t *pr = srow_start(c1, 46);
+            g_shield_pw_ta = lv_textarea_create(pr);
+            lv_obj_set_size(g_shield_pw_ta, 220, 38);
+            lv_textarea_set_one_line(g_shield_pw_ta, true);
+            lv_textarea_set_password_mode(g_shield_pw_ta, true);
+            lv_textarea_set_max_length(g_shield_pw_ta, 31);
+            lv_textarea_set_placeholder_text(g_shield_pw_ta, "Hesap parolası");
+            lv_obj_add_event_cb(g_shield_pw_ta, s_shield_pw_focus_cb, LV_EVENT_CLICKED, 0);
+
+            lv_obj_t *bv = sbutton(pr, "Doğrula", SC_ACC, 0xFFFFFF, 100, 38);
+            lv_obj_add_event_cb(bv, s_shield_pw_verify_cb, LV_EVENT_CLICKED, 0);
+            lv_obj_t *bc = sbutton(pr, "İptal Et", ADL_SURFACE_2, ADL_TEXT, 96, 38);
+            lv_obj_add_event_cb(bc, s_shield_cancel_cb, LV_EVENT_CLICKED, 0);
+            s_shield_pw_focus_cb(0);
+        } else if (s_shield_state == SHIELD_COOLDOWN) {
+            sdesc(c1, "Adım 2/2: Güvenlik kalkanını devre dışı bırakmak için 10 dakikalık zorunlu bekleme süresi işliyor.");
+            g_shield_cd_lbl = lv_label_create(c1);
+            lv_label_set_text(g_shield_cd_lbl, "Ciddi güvenlik değişikliği — 10:00 bekleniyor...");
+            lv_obj_set_style_text_color(g_shield_cd_lbl, lv_color_hex(0xFBBF24), 0);
+            if (f13) lv_obj_set_style_text_font(g_shield_cd_lbl, f13, 0);
+
+            lv_obj_t *cr = srow_start(c1, 44);
+            g_shield_confirm_btn = sbutton(cr, "Kalkanı Kapatmayı Onayla", ADL_DANGER, 0xFFFFFF, 220, 38);
+            lv_obj_add_event_cb(g_shield_confirm_btn, s_shield_confirm_cb, LV_EVENT_CLICKED, 0);
+            lv_obj_t *bc = sbutton(cr, "İptal Et", ADL_SURFACE_2, ADL_TEXT, 100, 38);
+            lv_obj_add_event_cb(bc, s_shield_cancel_cb, LV_EVENT_CLICKED, 0);
+
+            s_shield_cd_refresh();
+            if (!g_shield_timer) g_shield_timer = lv_timer_create(s_shield_timer_cb, 250, 0);
+        }
+    } else {
+        lv_obj_t *br = srow_start(c1, 44);
+        lv_obj_t *bon = sbutton(br, "Güvenlik Kalkanını Tekrar Aç", 0x2E7D4F, 0xFFFFFF, 240, 38);
+        lv_obj_add_event_cb(bon, s_shield_enable_cb, LV_EVENT_CLICKED, 0);
+    }
+    if (s_shield_msg[0]) sdesc(c1, s_shield_msg);
+
+    /* 2. Antivirus Tarama */
+    lv_obj_t *c2 = scard(g_content);
+    stitle(c2, "Antivirüs Tarama");
+    sdesc(c2, "C:/indirilenler, C:/belgeler, C:/masaustu ve C:/apps klasörlerini EICAR, zararlı komut ve ELF64 RWX sezgisi ile tarar.");
+    lv_obj_t *sr = srow_start(c2, 44);
+    lv_obj_t *bs = sbutton(sr, "Şimdi Tara", SC_ACC, 0xFFFFFF, 130, 38);
+    lv_obj_add_event_cb(bs, s_shield_scan_cb, LV_EVENT_CLICKED, 0);
+    if (s_scan_has_threat && s_scan_threat_path[0]) {
+        lv_obj_t *bq = sbutton(sr, "Karantinaya Al", ADL_DANGER, 0xFFFFFF, 150, 38);
+        lv_obj_add_event_cb(bq, s_shield_quarantine_cb, LV_EVENT_CLICKED, 0);
+    }
+    if (s_scan_msg[0]) {
+        lv_obj_t *ml = lv_label_create(c2);
+        lv_label_set_text(ml, s_scan_msg);
+        lv_obj_set_style_text_color(ml, lv_color_hex(s_scan_has_threat ? 0xF87171 : 0x34D399), 0);
+        if (f12) lv_obj_set_style_text_font(ml, f12, 0);
+        lv_label_set_long_mode(ml, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(ml, LV_PCT(100));
+    }
 
     lv_obj_t *c3 = scard(g_content);
     stitle(c3, "Güvenlik Duvarı");
@@ -1398,7 +1730,7 @@ static void s_page_privacy(void) {
         lv_obj_add_event_cb(b, s_crypt_setup_cb, LV_EVENT_CLICKED, 0);
     }
     if (s_crypt_msg[0]) sdesc(c4, s_crypt_msg);
-    s_crypt_focus();
+    if (s_shield_state != SHIELD_PASS_STEP) s_crypt_focus();
 }
 
 static void s_page_about(void) {
@@ -1784,6 +2116,7 @@ static const s_search_item_t s_search_items[] = {
     { "Ağ Bağlantısı ve DHCP", "ag internet wifi ethernet ip dns gecit dhcp", 1 },
     { "Saat Dilimi (UTC)", "saat dilimi timezone utc istanbul", 2 },
     { "Görev Çubuğu, Saat ve Klavye Düzeni", "gorev cubugu saat 24 klavye turkce calisma alani kilit", 2 },
+    { "Arctian Shield ve Antivirüs", "arctian shield antivirus tarama karantina guvenlik kalkan izin", 3 },
     { "Güvenlik Duvarı", "guvenlik duvari firewall port tcp udp", 3 },
     { "Disk Şifreleme (AES-XTS)", "disk sifreleme parola gizlilik guvenlik", 3 },
     { "Sistem Güncelleme", "guncelleme ota otomatik surum", 4 },
@@ -1863,10 +2196,13 @@ static void s_page(int p) {
     g_fw_port = 0; g_fw_name = 0; g_fw_dir = 0; g_fw_proto = 0; g_fw_action = 0;
     g_acc_user = 0; g_acc_pw = 0; g_pw_new1 = 0; g_pw_new2 = 0;
     if (g_upd_timer) { lv_timer_delete(g_upd_timer); g_upd_timer = 0; }
+    if (g_shield_timer) { lv_timer_delete(g_shield_timer); g_shield_timer = 0; }
+    g_shield_pw_ta = 0; g_shield_cd_lbl = 0; g_shield_confirm_btn = 0;
     g_upd_msg = 0; g_upd_bar = 0; g_upd_plan_lbl = 0; g_upd_delay_lbl = 0; g_upd_auto_lbl = 0; g_upd_notes_lbl = 0;
     g_fw_port = 0; g_fw_name = 0; g_fw_dir = 0; g_fw_proto = 0; g_fw_action = 0; g_fw_ip = 0;
     if (g_crypt_group) lv_group_remove_all_objs(g_crypt_group);
     if (g_acc_grp) lv_group_remove_all_objs(g_acc_grp);
+    if (g_shield_grp) lv_group_remove_all_objs(g_shield_grp);
     {
         lv_indev_t *kp = lv_port_get_keypad();
         if (kp) lv_indev_set_group(kp, 0);
@@ -2033,11 +2369,15 @@ static void s_build_content(void) {
 static void s_win_del_cb(lv_event_t *e) {
     (void)e;
     if (g_upd_timer) { lv_timer_delete(g_upd_timer); g_upd_timer = 0; }
+    if (g_shield_timer) { lv_timer_delete(g_shield_timer); g_shield_timer = 0; }
     lv_indev_t *kp = lv_port_get_keypad();
     if (kp) lv_indev_set_group(kp, 0);
     if (g_search_grp) { lv_group_delete(g_search_grp); g_search_grp = 0; }
     if (g_crypt_group) { lv_group_delete(g_crypt_group); g_crypt_group = 0; }
     if (g_acc_grp) { lv_group_delete(g_acc_grp); g_acc_grp = 0; }
+    if (g_shield_grp) { lv_group_delete(g_shield_grp); g_shield_grp = 0; }
+    g_shield_pw_ta = 0; g_shield_cd_lbl = 0; g_shield_confirm_btn = 0;
+    s_shield_state = SHIELD_IDLE; s_shield_cd_start_ms = 0; s_shield_msg[0] = 0;
     g_search_ta = 0; s_search_q[0] = 0;
     g_upd_msg = 0; g_upd_bar = 0; g_upd_plan_lbl = 0; g_upd_notes_lbl = 0;
     g_fw_port = 0; g_fw_name = 0; g_fw_dir = 0; g_fw_proto = 0; g_fw_action = 0; g_fw_ip = 0;

@@ -19,6 +19,7 @@
 #include "vmm_space.h"
 #include "alloc.h"
 #include "wlf_abi.h"
+#include "syscall.h"
 #include "wolf.h"
 #include "serial.h"
 #include <stddef.h>
@@ -64,6 +65,72 @@ static void wlf_free_frames(wlf_user_t *out, uint32_t mapped) {
     out->frame_count = 0;
 }
 
+/* Dusuk sanal adresli (load_addr < VMM_USER_BASE) eski native .wlf'ler icin
+ * yalnizca uygulama alanina ozel PML4[0]->PDPT[0]->PD->PT dallanmasi kurar;
+ * cekirdek sayfa tablolarina dokunmaz ve uygulama disi 4KB sayfalarda U=0 korur. */
+static int wlf_low_init(wlf_user_t *out) {
+    uint64_t *pml4 = (uint64_t *)(uintptr_t)out->space;
+    if (!(pml4[0] & VMM_PTE_P) || (pml4[0] & VMM_PTE_HUGE)) return WLF_USER_ERR_MAP;
+    uint64_t *k_pdpt = (uint64_t *)(uintptr_t)(pml4[0] & VMM_ADDR_MASK);
+    if (!(k_pdpt[0] & VMM_PTE_P) || (k_pdpt[0] & VMM_PTE_HUGE)) return WLF_USER_ERR_MAP;
+    uint64_t *k_pd = (uint64_t *)(uintptr_t)(k_pdpt[0] & VMM_ADDR_MASK);
+
+    uint64_t u_pdpt_pa = vmm_alloc_frame();
+    if (!u_pdpt_pa) return WLF_USER_ERR_NO_MEM;
+    out->pt_frames[out->pt_frame_count++] = u_pdpt_pa;
+
+    uint64_t u_pd_pa = vmm_alloc_frame();
+    if (!u_pd_pa) return WLF_USER_ERR_NO_MEM;
+    out->pt_frames[out->pt_frame_count++] = u_pd_pa;
+
+    uint64_t *u_pdpt = (uint64_t *)(uintptr_t)u_pdpt_pa;
+    uint64_t *u_pd   = (uint64_t *)(uintptr_t)u_pd_pa;
+    for (int k = 0; k < 512; k++) {
+        u_pdpt[k] = (k_pdpt[k] & VMM_PTE_P) ? (k_pdpt[k] & ~VMM_PTE_U) : 0ull;
+        u_pd[k]   = (k_pd[k]   & VMM_PTE_P) ? (k_pd[k]   & ~VMM_PTE_U) : 0ull;
+    }
+    u_pdpt[0] = u_pd_pa | VMM_PTE_P | VMM_PTE_W | VMM_PTE_U;
+    pml4[0]   = u_pdpt_pa | VMM_PTE_P | VMM_PTE_W | VMM_PTE_U;
+    return WLF_USER_OK;
+}
+
+static int wlf_low_map_page(wlf_user_t *out, uint64_t va, uint64_t pa, uint64_t flags) {
+    uint64_t *pml4   = (uint64_t *)(uintptr_t)out->space;
+    uint64_t *u_pdpt = (uint64_t *)(uintptr_t)(pml4[0] & VMM_ADDR_MASK);
+    uint64_t *u_pd   = (uint64_t *)(uintptr_t)(u_pdpt[0] & VMM_ADDR_MASK);
+    uint32_t i2 = (uint32_t)((va >> 21) & 0x1FFu);
+    uint32_t i1 = (uint32_t)((va >> 12) & 0x1FFu);
+
+    if (!(u_pd[i2] & VMM_PTE_P) || (u_pd[i2] & VMM_PTE_HUGE)) {
+        if (out->pt_frame_count >= WLF_USER_MAX_PT) return WLF_USER_ERR_NO_MEM;
+        uint64_t pt_pa = vmm_alloc_frame();
+        if (!pt_pa) return WLF_USER_ERR_NO_MEM;
+        out->pt_frames[out->pt_frame_count++] = pt_pa;
+        uint64_t *pt = (uint64_t *)(uintptr_t)pt_pa;
+        if (u_pd[i2] & VMM_PTE_HUGE) {
+            uint64_t base_2m = u_pd[i2] & ~0x1FFFFFull & VMM_ADDR_MASK;
+            for (uint32_t k = 0; k < 512u; k++)
+                pt[k] = (base_2m + (uint64_t)k * WLF_PAGE_SIZE) | VMM_PTE_P | VMM_PTE_W;
+        }
+        u_pd[i2] = pt_pa | VMM_PTE_P | VMM_PTE_W | VMM_PTE_U;
+    }
+
+    uint64_t *pt = (uint64_t *)(uintptr_t)(u_pd[i2] & VMM_ADDR_MASK);
+    uint64_t pte_flags = flags & (VMM_PTE_W | VMM_PTE_PWT | VMM_PTE_PCD | VMM_PTE_NX);
+    pt[i1] = pa | pte_flags | VMM_PTE_P | VMM_PTE_U;
+    return 0;
+}
+
+static void wlf_free_pt_frames(wlf_user_t *out) {
+    for (uint32_t j = 0; j < out->pt_frame_count; j++) {
+        if (out->pt_frames[j]) {
+            vmm_free_frame(out->pt_frames[j]);
+            out->pt_frames[j] = 0;
+        }
+    }
+    out->pt_frame_count = 0;
+}
+
 uint64_t wlf_user_start(const void *image, uint64_t size, wlf_user_t *out) {
     wlf_header_t hdr;
     uint64_t code_pages, data_pages, stack_pages, total_pages, total_size;
@@ -97,19 +164,33 @@ uint64_t wlf_user_start(const void *image, uint64_t size, wlf_user_t *out) {
     /* B3: +3 sayfa: api tablosu+stublar (X), olay dongusu (X), tamponlar (W+NX) */
     total_pages = code_pages + data_pages + stack_pages + 3;
 
-    /* Tasma / aralik denetimi: toplam alan kullanici VA'sina sigmali. */
+    /* Tasma / aralik denetimi: toplam alan kullanici VA'sina veya dusuk .wlf
+     * baglama adresine sigmali. */
     if (total_pages == 0 || total_pages > 0xFFFFFFFFull) {
         out->status = WLF_USER_ERR_TOO_BIG;
         return 0;
     }
     total_size = total_pages * WLF_PAGE_SIZE;
-    if (total_size < total_pages || !vmm_space_user_range(VMM_USER_BASE,
-                                                          total_size)) {
+    if (total_size < total_pages) {
+        out->status = WLF_USER_ERR_TOO_BIG;
+        return 0;
+    }
+    if (hdr.load_addr == 0) {
+        base_va = (uint64_t)VMM_USER_BASE;
+        if (!vmm_space_user_range(base_va, total_size)) {
+            out->status = WLF_USER_ERR_TOO_BIG;
+            return 0;
+        }
+    } else if (vmm_space_user_range((uint64_t)hdr.load_addr, total_size)) {
+        base_va = (uint64_t)hdr.load_addr;
+    } else if (hdr.load_addr >= 0x00100000u && (hdr.load_addr & 0xFFFull) == 0 &&
+               (uint64_t)hdr.load_addr + total_size <= 0x40000000ull) {
+        base_va = (uint64_t)hdr.load_addr;
+    } else {
         out->status = WLF_USER_ERR_TOO_BIG;
         return 0;
     }
 
-    base_va  = (uint64_t)VMM_USER_BASE;
     data_va  = base_va + code_pages * WLF_PAGE_SIZE;
     stack_va = data_va + data_pages * WLF_PAGE_SIZE;
     stack_top = stack_va + stack_pages * WLF_PAGE_SIZE;
@@ -119,6 +200,14 @@ uint64_t wlf_user_start(const void *image, uint64_t size, wlf_user_t *out) {
     if (!out->space) {
         out->status = WLF_USER_ERR_NO_SPACE;
         return 0;
+    }
+
+    if (base_va < (uint64_t)VMM_USER_BASE) {
+        int lrc = wlf_low_init(out);
+        if (lrc != WLF_USER_OK) {
+            out->status = lrc;
+            goto fail;
+        }
     }
 
     out->frames = (uint64_t *)kmalloc((size_t)total_pages * sizeof(uint64_t));
@@ -150,8 +239,11 @@ uint64_t wlf_user_start(const void *image, uint64_t size, wlf_user_t *out) {
             flags = (i == (uint32_t)total_pages - 1u) ? flags_data : 0ull;
         else flags = flags_data;
 
-        if (vmm_space_map_user((vmm_space_t)out->space, va, pa, flags) != 0) {
-            out->status = WLF_USER_ERR_MAP;
+        int mrc = (base_va < (uint64_t)VMM_USER_BASE)
+                ? wlf_low_map_page(out, va, pa, flags)
+                : vmm_space_map_user((vmm_space_t)out->space, va, pa, flags);
+        if (mrc != 0) {
+            out->status = (mrc == WLF_USER_ERR_NO_MEM) ? WLF_USER_ERR_NO_MEM : WLF_USER_ERR_MAP;
             goto fail;
         }
         mapped++;
@@ -182,6 +274,7 @@ uint64_t wlf_user_start(const void *image, uint64_t size, wlf_user_t *out) {
         uint64_t pa_tab  = out->frames[code_pages + data_pages + stack_pages];
         uint64_t pa_loop = out->frames[code_pages + data_pages + stack_pages + 1];
         uint64_t pa_buf  = out->frames[code_pages + data_pages + stack_pages + 2];
+        (void)pa_buf;
         uint64_t api_va  = stack_top;
         uint64_t loop_va = stack_top + WLF_PAGE_SIZE;
         uint64_t buf_va  = stack_top + 2 * WLF_PAGE_SIZE;
@@ -229,11 +322,11 @@ uint64_t wlf_user_start(const void *image, uint64_t size, wlf_user_t *out) {
             { int32_t d = (int32_t)(argbuf + 56 - (va + o + 7));
               s[o++] = (uint8_t)d; s[o++] = (uint8_t)(d >> 8);
               s[o++] = (uint8_t)(d >> 16); s[o++] = (uint8_t)(d >> 24); }
-            uint32_t nr = 8u + i;
+            uint32_t nr = (uint32_t)SYS_WOLF_CALL + i;
             s[o++] = 0xB8;
             s[o++] = (uint8_t)nr; s[o++] = (uint8_t)(nr >> 8);
             s[o++] = (uint8_t)(nr >> 16); s[o++] = (uint8_t)(nr >> 24);
-            s[o++] = 0x0F; s[o++] = 0x05;
+            s[o++] = 0xCD; s[o++] = 0x80;
             s[o++] = 0xC3;
         }
 
@@ -245,8 +338,8 @@ uint64_t wlf_user_start(const void *image, uint64_t size, wlf_user_t *out) {
         L[o++] = 0x48; L[o++] = 0x8D; L[o++] = 0x3D;
         L[o++] = (uint8_t)d1; L[o++] = (uint8_t)(d1 >> 8);
         L[o++] = (uint8_t)(d1 >> 16); L[o++] = (uint8_t)(d1 >> 24);
-        L[o++] = 0xB8; L[o++] = 9; L[o++] = 0; L[o++] = 0; L[o++] = 0;
-        L[o++] = 0x0F; L[o++] = 0x05;
+        L[o++] = 0xB8; L[o++] = SYS_WOLF_WAIT; L[o++] = 0; L[o++] = 0; L[o++] = 0;
+        L[o++] = 0xCD; L[o++] = 0x80;
         L[o++] = 0x48; L[o++] = 0x85; L[o++] = 0xC0;
         L[o++] = 0x78; L[o++] = 0x1A;
         L[o++] = 0x48; L[o++] = 0x8B; L[o++] = 0x47; L[o++] = 0x18;
@@ -260,7 +353,7 @@ uint64_t wlf_user_start(const void *image, uint64_t size, wlf_user_t *out) {
         L[o++] = 0xEB; L[o++] = 0xD3;
         L[o++] = 0xBF; L[o++] = 0; L[o++] = 0; L[o++] = 0; L[o++] = 0;
         L[o++] = 0xB8; L[o++] = 0; L[o++] = 0; L[o++] = 0; L[o++] = 0;
-        L[o++] = 0x0F; L[o++] = 0x05;
+        L[o++] = 0xCD; L[o++] = 0x80;
         L[o++] = 0x0F; L[o++] = 0x0B;
 
         /* wolf_main ret adresi = olay dongusu (yiginin en ust sozcugu) */
@@ -274,7 +367,7 @@ uint64_t wlf_user_start(const void *image, uint64_t size, wlf_user_t *out) {
 
     out->base_va     = base_va;
     out->entry_va    = base_va + hdr.entry_off;
-    out->stack_top   = stack_top;
+    out->stack_top   = stack_top - 8ull;
     out->code_pages  = (uint32_t)code_pages;
     out->data_pages  = (uint32_t)data_pages;
     out->stack_pages = (uint32_t)stack_pages;
@@ -289,11 +382,21 @@ uint64_t wlf_user_start(const void *image, uint64_t size, wlf_user_t *out) {
 
 fail:
     /* Once alan (eslenmis cerceveler + tablolar), sonra eslenmemis
-     * cerceveler. mapped sayaci cift serbest birakmayi onler. */
+     * cerceveler. mapped sayaci cift serbest birakmayi onler. Dusuk VA
+     * yolunda PML4[0] cercevelerini vmm_space_destroy temizlemez. */
     if (out->space) {
         vmm_space_destroy((vmm_space_t)out->space);
         out->space = 0;
     }
+    if (out->pt_frame_count > 0 && out->frames) {
+        for (uint32_t j = 0; j < mapped; j++) {
+            if (out->frames[j]) {
+                vmm_free_frame(out->frames[j]);
+                out->frames[j] = 0;
+            }
+        }
+    }
+    wlf_free_pt_frames(out);
     wlf_free_frames(out, mapped);
     out->base_va = out->entry_va = out->stack_top = 0;
     return 0;
@@ -308,6 +411,15 @@ int wlf_user_free(wlf_user_t *out) {
         vmm_space_destroy((vmm_space_t)out->space);
         out->space = 0;
     }
+    if (out->pt_frame_count > 0 && out->frames) {
+        for (uint32_t j = 0; j < out->frame_count; j++) {
+            if (out->frames[j]) {
+                vmm_free_frame(out->frames[j]);
+                out->frames[j] = 0;
+            }
+        }
+    }
+    wlf_free_pt_frames(out);
     /* Basarili yuklemede cerceveler alanla birlikte serbest birakildi;
      * burada yalnizca kmalloc listesi geri verilir. */
     if (out->frames) {
@@ -344,6 +456,7 @@ extern void enter_user_arg(uint64_t rip, uint64_t rsp, uint64_t rflags,
 extern arctian_recover_t *g_arctian_recover;
 
 static wlf_user_t *volatile s_active;   /* calisan izole uygulama (tek) */
+static volatile int      s_wlf_user_active = 0;
 static uint64_t          s_kernel_space; /* uygulama CR3'unden donus icin */
 static volatile int      s_exit_seen;
 static volatile uint32_t s_exit_code;
@@ -363,16 +476,20 @@ int wlf_user_run(wlf_user_t *u) {
     if (!u || u->magic != WLF_USER_MAGIC || u->status != WLF_USER_OK)
         return WLF_USER_ERR_ARG;
     if (!u->space || !u->entry_va || !u->stack_top) return WLF_USER_ERR_STATE;
-    if (s_active) return WLF_USER_ERR_STATE;        /* ic ice yurutme yok */
-    if (g_arctian_recover) return WLF_USER_ERR_STATE;
+    if (s_wlf_user_active || s_active) return WLF_USER_ERR_STATE; /* ic ice yurutme yok */
 
     vmm_state_t *st = VMM_STATE;
     if (!st->ready || !st->kernel_space) return WLF_USER_ERR_STATE;
+
+    s_wlf_user_active = 1;
+    arctian_recover_t * volatile prev_recover = g_arctian_recover;
+    g_arctian_recover = 0;
 
     s_kernel_space = vmm_current();
 
     static arctian_recover_t rec;   /* gorev basina tek: ic ice yok */
     rec.active = 0;
+    rec.deadline_ms = 0xFFFFFFFFu;
     rec.code = 0;
     rec.reason[0] = '\0';
     s_exit_seen = 0;
@@ -408,6 +525,8 @@ int wlf_user_run(wlf_user_t *u) {
     g_arctian_recover = 0;
     vmm_switch((vmm_space_t)s_kernel_space);
     wlf_user_free(u);
+    g_arctian_recover = prev_recover;
+    s_wlf_user_active = 0;
     __asm__ volatile("sti");
 
     if (s_exit_seen) return (int)s_exit_code;
