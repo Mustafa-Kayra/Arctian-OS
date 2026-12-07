@@ -19,9 +19,13 @@ Kendi önyükleyicisi (MBR / El Torito / UEFI PE-COFF + Live-USB RAMDisk), kendi
 
 ---
 
-## Arctian OS 1.4 Öne Çıkan Yenilikler
+## 1.4 Sürümünde Yapılanlar
 
-- **Gerçek Mozilla Firefox 161.0.1 (`wf install firefox` / `firefox.wlf`, 169.6 MiB tek dosya):** `PT_INTERP` dinamik ELF64 (`ld-musl-x86_64.so.1`) yükleme, simetrik `swapgs`/`gs_base` bağlam geçişi, `memfd_create` mühürleme (`F_ADD_SEALS`/`F_GET_SEALS`), `FIONREAD`, `fallocate`, `AF_UNIX` `SOCK_SEQPACKET`, `/proc/self/fd` ve [`sdk/wayland/`](sdk/wayland/) (`arctian-wayland.elf`) Wayland compositor köprüsü üzerinde çalışır. ISO boyutunu büyütmemek için ISO'ya gömülü değildir; `terminal.wlf` içinden `wf install firefox` komutuyla `apps-v1` kataloğundan doğrudan kurulur ([`sdk/firefox/`](sdk/firefox/), [`sdk/userland/apps/terminal_r3.c`](sdk/userland/apps/terminal_r3.c)).
+### Gerçek Mozilla Firefox 161.0.1 Portlandı (`wf install firefox`)
+
+![Arctian OS 1.4 üzerinde Mozilla Firefox 161.0.1 — Google](docs/media/08_firefox_161.png)
+
+- **Gerçek Mozilla Firefox 161.0.1 (`wf install firefox` / `firefox.wlf`, 169.6 MiB tek dosya):** Sıfırdan yazılmış kendi x86_64 çekirdeğimiz üzerinde `PT_INTERP` dinamik ELF64 (`ld-musl-x86_64.so.1`) yükleme, simetrik `swapgs`/`gs_base` bağlam geçişi, `memfd_create` mühürleme (`F_ADD_SEALS`/`F_GET_SEALS`), `FIONREAD`, `fallocate`, `AF_UNIX` `SOCK_SEQPACKET`, `/proc/self/fd` ve [`sdk/wayland/`](sdk/wayland/) (`arctian-wayland.elf`) Wayland compositor köprüsüyle doğrudan çalışır. ISO'yu büyütmemek için gömülü değildir; terminalden `wf install firefox` komutuyla `apps-v1` kataloğundan tek komutla kurulur ([`sdk/firefox/`](sdk/firefox/), [`sdk/userland/apps/terminal_r3.c`](sdk/userland/apps/terminal_r3.c)).
 - **macOS Liquid Glass Arayüz & Konum Duyarlı Paneller:** Yarı saydam cam üst bar ve noktasız dock ([`desktop/taskbar.c`](desktop/taskbar.c)), 4 sütunlu yeni Başlat Menüsü ([`desktop/startmenu.c`](desktop/startmenu.c)), üst bardan üstte / alt dock'tan altta yön duyarlı `overshoot` animasyonlu Hızlı Ayarlar, Bildirimler ve Ağ panelleri ([`desktop/quickctl.c`](desktop/quickctl.c), [`desktop/network_panel.c`](desktop/network_panel.c)) ve düzeltilmiş Kilit Ekranı Wi-Fi ikonu ([`desktop/lock.c`](desktop/lock.c)).
 - **Performans, Oyun & Ofis Düzeltmeleri:** WebKit titreme düzeltmesi ([`desktop/posix_win.c`](desktop/posix_win.c)), VirtIO-Net (`128` tanımlayıcı `VNET_MAX_BUFS`, zero-copy toplu RX) + TCP (2-paket/`PSH` ACK) + `64` girişli DNS önbelleği (`DNS_CACHE_MAX`) ağ hızlandırması ([`kernel_plus/drivers/virtio_net.c`](kernel_plus/drivers/virtio_net.c), [`kernel_plus/net/tcp.c`](kernel_plus/net/tcp.c), [`kernel_plus/net/dns.c`](kernel_plus/net/dns.c)), DOOM `W/A/S/D` + `E` + `Shift` kontrolleri ve 2 sn `Z` imleç gizleme bildirimi ([`sdk/doom/doomgeneric_arctian.c`](sdk/doom/doomgeneric_arctian.c)), ayrıca 5 Ofis `.wlf` uygulamasının tamamı (**Şafak**, **Mürekkep**, **Abaküs**, **Sahne**, **Mercek**).
 
