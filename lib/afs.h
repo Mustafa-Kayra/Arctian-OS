@@ -60,12 +60,17 @@ void        afs_set_subject(int uid, int gid);
 void        afs_set_current_uid(uint16_t uid, uint16_t gid);
 void        afs_get_subject(int *uid, int *gid);
 #define AFS_INODE_PROTECTED 0x02u   /* afs_v7_inode_t.flags bit 1: korumali sistem dosyasi */
+#define AFS_INODE_SYMLINK   0x04u   /* afs_v7_inode_t.flags bit 2: sembolik bag */
 #ifndef AFS_MODE_PROTECTED
 #define AFS_MODE_PROTECTED  0x10000u /* asi_stat_t.mode ust biti: korumali dosya */
+#endif
+#ifndef AFS_MODE_SYMLINK
+#define AFS_MODE_SYMLINK    0x20000u /* asi_stat_t.mode ust biti: sembolik bag */
 #endif
 
 int         afs_set_protected(const char *path, int prot);
 int         afs_is_protected(const char *path);
+int         afs_set_symlink_handle(void *h, int is_symlink);
 void        afs_set_system_unlock(int unlock);
 
 int         afs_chmod(const char *path, uint32_t mode);

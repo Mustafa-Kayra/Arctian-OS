@@ -21,6 +21,7 @@ enter_user:
     push rdx
     push 0x23
     push rdi
+    swapgs
     iretq
 
 global enter_user_arg
@@ -40,6 +41,7 @@ enter_user_arg:
     push rdx
     push 0x23
     push r8
+    swapgs
     iretq
 
 ring3_payload_start:

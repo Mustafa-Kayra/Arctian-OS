@@ -416,6 +416,7 @@ void win_active_minimize(void);
 void win_active_toggle_max(void);
 void win_active_close(void);
 int  tb_topbar_height(void);
+int  tb_topbar_is_visible(void);
 void tb_topbar_set_clock(const char *txt);
 void tb_topbar_destroy(void);
 void tb_topbar_set_locked(int locked);
@@ -541,6 +542,8 @@ void qc_destroy(void);            /* yikici olmayan yeniden kurulum oncesi temiz
 void qc_close_panels(void);       /* acik hizli ayar/bildirim panellerini gizle */
 void qc_show_quick(void);         /* hizli ayarlar panelini ac/kapa */
 void qc_show_notif(void);         /* bildirim merkezini ac/kapa */
+void qc_show_quick_at(int from_top);  /* ustbar/dock konumuna gore hizli ayarlar */
+void qc_show_notif_at(int from_top);  /* ustbar/dock konumuna gore bildirimler */
 void qc_osd(const char *label, int pct);  /* 1.5 sn ses/parlaklik gostergesi */
 void qc_notify_add(const char *title, const char *msg);  /* bildirim yigina */
 int  qc_unread_count(void);   /* okunmamis bildirim sayisi (rozet) */
@@ -580,6 +583,7 @@ void open_registry_app(int idx);
 void reg_tile_cb(lv_event_t *e);
 void start_menu_anim_cb(void *var, int32_t value);
 void toggle_start_menu(void);
+void toggle_start_menu_at(int from_top);
 /* Dock arama kutusundan canli arama.      */
 void startmenu_filter(const char *q);
 /* 0.6: odak calmadan canli arama + ilk sonucu ac */

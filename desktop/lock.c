@@ -27,6 +27,7 @@
 
 extern void dsk_loading_show(const char *msg);
 extern void dsk_loading_hide(void);
+extern const char SVG_DK_WIFI[];
 
 /* Manrope (SIL OFL 1.1) - design/font/Manrope-*.ttf, bin2c ile gomulu. */
 extern const unsigned char font_manrope_thin[];
@@ -205,7 +206,7 @@ static void update_clock(void) {
 }
 
 /* ---- SVG ikon -> canvas (sartname bolum 4) ---- */
-#define IC_MAX 8
+#define IC_MAX 16
 static uint32_t *s_ic_buf[IC_MAX];
 static int s_ic_n;
 
@@ -226,7 +227,7 @@ static lv_obj_t *icon_canvas(lv_obj_t *parent, const char *svg, int px) {
 #define SVG_USER  "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#5A5373\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"8\" r=\"4\"/><path d=\"M4 21c0-4.4 3.6-7 8-7s8 2.6 8 7\"/></svg>"
 #define SVG_LOCK  "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#5A5373\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"5\" y=\"11\" width=\"14\" height=\"9\" rx=\"2.5\"/><path d=\"M8 11V8a4 4 0 0 1 8 0v3\"/></svg>"
 #define SVG_ARROW "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#FFFFFF\" stroke-width=\"2.4\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M5 12h14\"/><path d=\"M13 6l6 6-6 6\"/></svg>"
-#define SVG_NET   "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#FFFFFF\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M2 9a15 15 0 0 1 20 0\"/><path d=\"M5 12.5a10 10 0 0 1 14 0\"/><path d=\"M8.5 16a5 5 0 0 1 7 0\"/><circle cx=\"12\" cy=\"19.2\" r=\"1\" fill=\"#FFFFFF\"/></svg>"
+#define SVG_NET   SVG_DK_WIFI
 #define SVG_RESTART "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#FFFFFF\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M20 11a8 8 0 1 0-2.3 5.7\"/><path d=\"M20 4v7h-7\"/></svg>"
 #define SVG_POWER "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#FFFFFF\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 3v9\"/><path d=\"M6.4 6.6a8 8 0 1 0 11.2 0\"/></svg>"
 #define SVG_PLUS  "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#2B2438\" stroke-width=\"2\" stroke-linecap=\"round\"><path d=\"M12 5v14\"/><path d=\"M5 12h14\"/></svg>"

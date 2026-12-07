@@ -116,6 +116,7 @@ bool net_register_usb(void *ctx,
         net_drv.send_packet    = send;
         net_drv.has_packet     = has;
         net_drv.receive_packet = recv;
+        net_drv.poll_rx        = 0;
         memcpy(net_if.mac, mac, NET_MAC_LEN);
         net_if.valid       = true;
         net_if.rx_head     = 0;
@@ -144,6 +145,7 @@ void net_init(void) {
     net_drv.send_packet = 0;
     net_drv.has_packet = 0;
     net_drv.receive_packet = 0;
+    net_drv.poll_rx = 0;
 
     kernel_debug("NET: Ag sistemi baslatiliyor...");
 
@@ -160,6 +162,7 @@ void net_init(void) {
         c.drv.send_packet    = virtio_net_drv_send;
         c.drv.has_packet     = virtio_net_drv_has;
         c.drv.receive_packet = virtio_net_drv_recv;
+        c.drv.poll_rx        = virtio_net_drv_poll;
         c.mac_valid = net_if.valid;
         if (c.mac_valid) memcpy(c.mac, net_if.mac, NET_MAC_LEN);
         c.link_up = virtio_net_link_up();
@@ -354,6 +357,44 @@ bool net_receive_packet(uint8_t *buf, uint16_t *length) {
     if (!ok) return false;
     *length = pkt_len;
     return pkt_len <= cap;
+}
+
+__attribute__((noinline))
+static int net_poll_rx_single(net_rx_cb_t cb, void *ctx, uint32_t budget) {
+    int count = 0;
+    for (uint32_t i = 0; i < budget; i++) {
+        uint8_t rx_buf[NET_PKT_MAX];
+        uint16_t rx_len = sizeof(rx_buf);
+        if (!net_drv.receive_packet(net_drv.driver_ctx, rx_buf, &rx_len)) break;
+        if (rx_len > 0) cb(rx_buf, rx_len, ctx);
+        count++;
+    }
+    return count;
+}
+
+int net_poll_rx(net_rx_cb_t cb, void *ctx, uint32_t budget) {
+    if (!cb || budget == 0) return 0;
+    int total = 0;
+    while (net_if.queue_count > 0 && (uint32_t)total < budget) {
+        uint16_t idx = net_if.rx_tail;
+        uint16_t len = net_if.pkts[idx].length;
+        uint8_t tmp[NET_PKT_MAX];
+        if (len > NET_PKT_MAX) len = NET_PKT_MAX;
+        memcpy(tmp, net_if.pkts[idx].data, len);
+        net_if.pkts[idx].in_use = false;
+        net_if.rx_tail = (net_if.rx_tail + 1) % NET_RING_SIZE;
+        net_if.queue_count--;
+        cb(tmp, len, ctx);
+        total++;
+    }
+    if ((uint32_t)total >= budget) return total;
+    if (!net_drv.driver_ctx) return total;
+    if (net_drv.poll_rx) {
+        total += net_drv.poll_rx(net_drv.driver_ctx, cb, ctx, budget - (uint32_t)total);
+    } else if (net_drv.receive_packet) {
+        total += net_poll_rx_single(cb, ctx, budget - (uint32_t)total);
+    }
+    return total;
 }
 
 bool net_has_packet(void) {

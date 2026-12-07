@@ -4,6 +4,7 @@
 #include "alloc.h"
 #include "ipv4.h"
 #include "net.h"
+#include "net_task.h"
 #include "firewall.h"
 #include "kernel.h"
 #include "clock.h"
@@ -288,6 +289,7 @@ static int tcp_alloc_conn_locked(uint8_t init_state) {
             c->last_adv_win = TCP_RXBUF_SIZE;
             c->ack_pending = 0;
             c->ack_pkts = 0;
+            c->ack_ts = 0;
             return i;
         }
     }
@@ -527,6 +529,7 @@ static bool tcp_build_segment_locked(int conn_id, uint32_t seq, uint8_t flags,
     if (flags & TCP_FLAG_ACK) {
         conn->ack_pending = 0;
         conn->ack_pkts = 0;
+        conn->ack_ts = 0;
         conn->last_adv_win = (flags & TCP_FLAG_SYN) ? win : (win << conn->wscale_shift);
     }
 
@@ -597,6 +600,7 @@ static int tcp_connect_start(const uint8_t dst_ip[4], uint16_t dst_port) {
         sched_irq_restore(fl);
         return -1;
     }
+    net_task_wake();
     return id;
 }
 
@@ -659,6 +663,7 @@ int tcp_listen(uint16_t port) {
     }
     spin_unlock(&net_lock);
     sched_irq_restore(fl);
+    if (id >= 0) net_task_wake();
     return id;
 }
 
@@ -815,6 +820,7 @@ bool tcp_send(int conn_id, const uint8_t *data, uint16_t length) {
     tcp_connections[conn_id].last_activity = tcp_ticks;
     spin_unlock(&net_lock);
     sched_irq_restore(fl);
+    net_task_wake();
     return true;
 }
 
@@ -945,8 +951,11 @@ int tcp_receive(int conn_id, uint8_t *buf, uint16_t buf_size) {
     spin_unlock(&net_lock);
     sched_irq_restore(fl);
 
-    if (rx_used < (TCP_RXBUF_SIZE / 2u))
+    if (rx_used == 0) {
         tcp_poll();
+    } else if (rx_used < (TCP_RXBUF_SIZE - 4096u) && net_has_packet()) {
+        ipv4_poll();
+    }
 
     tcp_tx_pkt_t win_ack;
     win_ack.valid = false;
@@ -976,8 +985,8 @@ int tcp_receive(int conn_id, uint8_t *buf, uint16_t buf_size) {
     if (conn->state == TCP_STATE_ESTABLISHED || conn->state == TCP_STATE_CLOSE_WAIT) {
         uint32_t used  = conn->recv_buf_tail - conn->recv_buf_head;
         uint32_t avail = (used < TCP_RXBUF_SIZE) ? (TCP_RXBUF_SIZE - used) : 0;
-        if (avail >= conn->last_adv_win + 32768u ||
-            (conn->last_adv_win < 32768u && avail >= 32768u)) {
+        if (avail >= conn->last_adv_win + 16384u ||
+            (conn->last_adv_win < 32768u && avail >= 16384u)) {
             tcp_build_segment_locked(conn_id, conn->send_seq, TCP_FLAG_ACK, 0, 0, &win_ack);
         }
     }
@@ -1332,8 +1341,9 @@ bool tcp_receive_packet(const uint8_t *src_ip, const uint8_t *packet, uint16_t l
                             }
                         }
                     }
+                    if (!conn->ack_pending) conn->ack_ts = tcp_now();
                     conn->ack_pending = 1;
-                    if (conn->nodelay || ++conn->ack_pkts >= 8)
+                    if (conn->nodelay || ++conn->ack_pkts >= 2 || (flags & TCP_FLAG_PSH))
                         tcp_build_segment_locked(i, conn->send_seq, TCP_FLAG_ACK, 0, 0, &out_pkt);
                 }
                 handled = true;
@@ -1370,8 +1380,9 @@ bool tcp_receive_packet(const uint8_t *src_ip, const uint8_t *packet, uint16_t l
                             }
                         }
                         if (take > 0) {
+                            if (!conn->ack_pending) conn->ack_ts = tcp_now();
                             conn->ack_pending = 1;
-                            if (conn->nodelay || ++conn->ack_pkts >= 8)
+                            if (conn->nodelay || ++conn->ack_pkts >= 2 || (flags & TCP_FLAG_PSH))
                                 immediate_ack = true;
                         } else {
                             /* Tekrar paket, keepalive yoklamasi, veya tampon dolu */
@@ -1495,7 +1506,7 @@ void tcp_poll(void) {
     /* RX kuyrugunu bosalt (kilitsiz cagri -> iceride net_lock kilitlenir) */
     ipv4_poll();
 
-    tcp_tx_pkt_t tx_pkts[16];
+    tcp_tx_pkt_t tx_pkts[8];
     int ntx = 0;
 
     uint32_t now = tcp_now();
@@ -1510,7 +1521,7 @@ void tcp_poll(void) {
                 if (++c->retransmit_count > 5) { tcp_release_conn(c); break; }
                 c->retransmit_timer = now;
                 c->rtt_measuring = 0;
-                if (ntx < 16 &&
+                if (ntx < 8 &&
                     tcp_build_segment_locked(i, c->send_unack, TCP_FLAG_SYN, 0, 0, &tx_pkts[ntx]))
                     ntx++;
             }
@@ -1520,7 +1531,7 @@ void tcp_poll(void) {
                 if (++c->retransmit_count > 5) { tcp_release_conn(c); break; }
                 c->retransmit_timer = now;
                 c->rtt_measuring = 0;
-                if (ntx < 16 &&
+                if (ntx < 8 &&
                     tcp_build_segment_locked(i, c->send_unack,
                                              TCP_FLAG_SYN | TCP_FLAG_ACK, 0, 0, &tx_pkts[ntx]))
                     ntx++;
@@ -1536,7 +1547,7 @@ void tcp_poll(void) {
                 }
                 tcp_newreno_on_rto(c);
                 c->retransmit_timer = now;
-                if (ntx < 16 && c->send_buffer) {
+                if (ntx < 8 && c->send_buffer) {
                     uint16_t n = c->send_buf_len < TCP_MSS ? (uint16_t)c->send_buf_len : TCP_MSS;
                     uint8_t tmp[TCP_MSS];
                     tcp_tx_peek(c, tmp, n);
@@ -1545,6 +1556,10 @@ void tcp_poll(void) {
                                                  tmp, n, &tx_pkts[ntx]))
                         ntx++;
                 }
+            } else if (c->ack_pending && tcp_ms_due(c->ack_ts, TCP_DELACK_MS)) {
+                if (ntx < 8 &&
+                    tcp_build_segment_locked(i, c->send_seq, TCP_FLAG_ACK, 0, 0, &tx_pkts[ntx]))
+                    ntx++;
             } else if (c->keepalive && c->send_buf_len == 0 &&
                        tcp_ms_due(c->idle_ms, 30000u) &&
                        tcp_ms_due(c->keepalive_ts, 5000u)) {
@@ -1553,9 +1568,16 @@ void tcp_poll(void) {
                     break;
                 }
                 c->keepalive_ts = now;
-                if (ntx < 16 &&
+                if (ntx < 8 &&
                     tcp_build_segment_locked(i, c->send_unack - 1u,
                                              TCP_FLAG_ACK, 0, 0, &tx_pkts[ntx]))
+                    ntx++;
+            }
+            break;
+        case TCP_STATE_CLOSE_WAIT:
+            if (c->ack_pending && tcp_ms_due(c->ack_ts, TCP_DELACK_MS)) {
+                if (ntx < 8 &&
+                    tcp_build_segment_locked(i, c->send_seq, TCP_FLAG_ACK, 0, 0, &tx_pkts[ntx]))
                     ntx++;
             }
             break;
@@ -1566,7 +1588,7 @@ void tcp_poll(void) {
                 if (++c->retransmit_count > 5) { tcp_release_conn(c); break; }
                 c->retransmit_timer = now;
                 c->rtt_measuring = 0;
-                if (ntx < 16 &&
+                if (ntx < 8 &&
                     tcp_build_segment_locked(i, c->send_seq - 1,
                                              TCP_FLAG_FIN | TCP_FLAG_ACK, 0, 0, &tx_pkts[ntx]))
                     ntx++;
@@ -1589,6 +1611,28 @@ void tcp_poll(void) {
     for (int k = 0; k < ntx; k++) {
         tcp_emit_pkt(&tx_pkts[k]);
     }
+}
+
+int tcp_activity_state(void) {
+    int state = 0;
+    uint64_t fl = sched_irq_save();
+    spin_lock(&net_lock);
+    for (int i = 0; i < TCP_MAX_CONNECTIONS; i++) {
+        const tcp_connection_t *c = &tcp_connections[i];
+        if (c->state == TCP_STATE_CLOSED) continue;
+        if (c->state == TCP_STATE_SYN_SENT || c->state == TCP_STATE_SYN_RECEIVED ||
+            c->state == TCP_STATE_FIN_WAIT1 || c->state == TCP_STATE_CLOSING ||
+            c->state == TCP_STATE_LAST_ACK ||
+            c->send_buf_len > 0 || c->ack_pending ||
+            (c->recv_buf_tail != c->recv_buf_head)) {
+            state = 2;
+            break;
+        }
+        state = 1;
+    }
+    spin_unlock(&net_lock);
+    sched_irq_restore(fl);
+    return state;
 }
 
 void tcp_10_selftest(void) {

@@ -27,19 +27,24 @@ typedef struct {
     } pkts[NET_RING_SIZE];
 } net_if_t;
 
+typedef void (*net_rx_cb_t)(const uint8_t *frame, uint16_t length, void *ctx);
+
 typedef struct {
     int type;
     void *driver_ctx;
     bool (*send_packet)(void *ctx, const uint8_t *data, uint16_t length);
     bool (*has_packet)(void *ctx);
     bool (*receive_packet)(void *ctx, uint8_t *buf, uint16_t *length);
+    int  (*poll_rx)(void *ctx, net_rx_cb_t cb, void *cb_ctx, uint32_t budget);
 } net_driver_t;
 
 extern net_if_t net_if;
 
 void net_init(void);
+bool net_is_ready(void);
 bool net_send_packet(const uint8_t *data, uint16_t length);
 bool net_receive_packet(uint8_t *buf, uint16_t *length);
+int  net_poll_rx(net_rx_cb_t cb, void *ctx, uint32_t budget);
 bool net_has_packet(void);
 const uint8_t *net_get_mac(void);
 uint32_t net_rand32(void);    /* RDRAND / zaman damgasi karisimi rastgele */

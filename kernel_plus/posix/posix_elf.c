@@ -47,6 +47,7 @@
 #define AT_RANDOM 25
 
 #define POSIX_PIE_LOAD_BASE   0x0000008000400000ull
+#define INTERP_LOAD_BASE      0x00007F0000000000ull
 #define POSIX_USER_STACK_TOP  0x00007FFFFFF00000ull
 #define POSIX_USER_STACK_SZ   POSIX_USER_STACK_SZ_BYTES    /* 4 MB */
 #define POSIX_USER_STACK_INIT (64ull * 1024ull)            /* ilk 64 KB hazir */
@@ -388,12 +389,40 @@ static int write_to_space(vmm_space_t sp, uint64_t va, const void *src, uint64_t
     return 0;
 }
 
-static int elf_load_stream(posix_proc_t *p, const posix_elf_src_t *src,
-                           uint64_t cache_file_key,
-                           char *const argv[], int argc,
-                           char *const envp[], int envc,
-                           posix_elf_info_t *out) {
-    if (!p || !src || !src->read_at || !out || src->size < sizeof(elf64_ehdr_t))
+typedef struct {
+    void    *afs_handle;
+    uint64_t base_offset;
+} afs_src_ctx_t;
+
+static int64_t afs_src_read_at(void *ctx, void *dst, uint64_t len, uint64_t off) {
+    afs_src_ctx_t *ac = (afs_src_ctx_t *)ctx;
+    if (!ac || !ac->afs_handle) return -1;
+    if (off > 0xFFFFFFFFull - ac->base_offset || len > 0xFFFFFFFFull) return -1;
+    uint32_t got = afs_read_at(ac->afs_handle, dst, (uint32_t)len,
+                               (uint32_t)(ac->base_offset + off));
+    return (int64_t)got;
+}
+
+static void *elf_lookup_interp_afs(const char *interp_path) {
+    if (!interp_path || !interp_path[0]) return 0;
+    void *h = posix_afs_lookup(interp_path, 1, 0, 0, 0, 0);
+    if (h) return h;
+    char cpath[208];
+    posix_to_afs_path(interp_path, cpath, sizeof(cpath));
+    h = afs_find_handle(cpath);
+    if (h) return h;
+    h = afs_find_handle(interp_path);
+    if (h) return h;
+    const char *p = (interp_path[0] == '/') ? interp_path + 1 : interp_path;
+    return afs_find_handle(p);
+}
+
+static int elf_map_image(posix_proc_t *p, const posix_elf_src_t *src,
+                         uint64_t cache_file_key, uint64_t pie_base,
+                         elf64_ehdr_t *eh_out, uint64_t *load_bias_out,
+                         uint64_t *phdr_va_out, uint64_t *max_end_out,
+                         char *interp_out, size_t interp_cap, int *has_interp_out) {
+    if (!p || !src || !src->read_at || src->size < sizeof(elf64_ehdr_t))
         return -ENOEXEC;
 
     if (cache_file_key)
@@ -433,20 +462,36 @@ static int elf_load_stream(posix_proc_t *p, const posix_elf_src_t *src,
         }
     }
 
-    uint64_t load_bias = (eh.e_type == ET_DYN) ? POSIX_PIE_LOAD_BASE : 0ull;
+    uint64_t load_bias = (eh.e_type == ET_DYN) ? pie_base : 0ull;
     uint64_t max_end = 0;
     uint64_t phdr_va = 0;
     uint64_t nx = vmm_space_nx_ok() ? VMM_PTE_NX : 0ull;
     int rc = 0;
 
-    uint64_t t0_ms = clock_ms();
-    if (src->size > (4ull * 1024ull * 1024ull))
-        serial_printf("[elf] stream load start size=%u KB\n", (unsigned)(src->size / 1024ull));
+    if (has_interp_out) *has_interp_out = 0;
 
     for (uint16_t i = 0; i < eh.e_phnum; i++) {
         elf64_phdr_t ph;
         memcpy(&ph, ph_buf + (uint64_t)i * eh.e_phentsize, sizeof(ph));
 
+        if (ph.p_type == PT_INTERP) {
+            if (interp_out && interp_cap > 0 && has_interp_out && !*has_interp_out && ph.p_filesz > 0) {
+                if (ph.p_offset > src->size || ph.p_filesz > src->size - ph.p_offset) {
+                    rc = -ENOEXEC;
+                    break;
+                }
+                uint64_t rlen = ph.p_filesz;
+                if (rlen > interp_cap) rlen = interp_cap;
+                if (src->read_at(src->ctx, interp_out, rlen, ph.p_offset) != (int64_t)rlen) {
+                    rc = -EIO;
+                    break;
+                }
+                interp_out[interp_cap - 1] = 0;
+                if (rlen < interp_cap) interp_out[rlen] = 0;
+                if (interp_out[0] != 0) *has_interp_out = 1;
+            }
+            continue;
+        }
         if (ph.p_type == PT_PHDR) {
             phdr_va = load_bias + ph.p_vaddr;
             continue;
@@ -573,6 +618,72 @@ static int elf_load_stream(posix_proc_t *p, const posix_elf_src_t *src,
     if (rc < 0) return rc;
     if (max_end == 0) return -ENOEXEC;
 
+    *eh_out = eh;
+    *load_bias_out = load_bias;
+    *phdr_va_out = phdr_va;
+    *max_end_out = max_end;
+    return 0;
+}
+
+static int elf_load_stream(posix_proc_t *p, const posix_elf_src_t *src,
+                           uint64_t cache_file_key,
+                           char *const argv[], int argc,
+                           char *const envp[], int envc,
+                           posix_elf_info_t *out) {
+    if (!p || !src || !src->read_at || !out || src->size < sizeof(elf64_ehdr_t))
+        return -ENOEXEC;
+
+    uint64_t t0_ms = clock_ms();
+    if (src->size > (4ull * 1024ull * 1024ull))
+        serial_printf("[elf] stream load start size=%u KB\n", (unsigned)(src->size / 1024ull));
+
+    elf64_ehdr_t eh;
+    uint64_t load_bias = 0, phdr_va = 0, max_end = 0;
+    char interp_path[128];
+    int has_interp = 0;
+    interp_path[0] = 0;
+
+    int rc = elf_map_image(p, src, cache_file_key, POSIX_PIE_LOAD_BASE,
+                           &eh, &load_bias, &phdr_va, &max_end,
+                           interp_path, sizeof(interp_path), &has_interp);
+    if (rc < 0) return rc;
+
+    uint64_t main_entry = load_bias + eh.e_entry;
+    if (main_entry < load_bias || !vmm_space_user_range(main_entry, 1))
+        return -ENOEXEC;
+
+    uint64_t entry_va = main_entry;
+    uint64_t at_base = 0;
+
+    if (has_interp) {
+        void *interp_h = elf_lookup_interp_afs(interp_path);
+        if (!interp_h) {
+            serial_printf("[elf] PT_INTERP bulunamadi: %s\n", interp_path);
+            return -ENOENT;
+        }
+        asi_stat_t iast;
+        memset(&iast, 0, sizeof(iast));
+        if (afs_stat_handle(interp_h, &iast) != 0 || iast.is_dir || iast.size < sizeof(elf64_ehdr_t))
+            return -ENOEXEC;
+
+        afs_src_ctx_t iactx = { interp_h, 0ull };
+        posix_elf_src_t isrc = { afs_src_read_at, &iactx, (uint64_t)iast.size };
+        elf64_ehdr_t interp_eh;
+        uint64_t interp_bias = 0, interp_phdr = 0, interp_max_end = 0;
+        rc = elf_map_image(p, &isrc, (uint64_t)(uintptr_t)interp_h, INTERP_LOAD_BASE,
+                           &interp_eh, &interp_bias, &interp_phdr, &interp_max_end,
+                           0, 0, 0);
+        if (rc < 0) return rc;
+
+        uint64_t interp_entry = interp_bias + interp_eh.e_entry;
+        if (interp_entry < interp_bias || !vmm_space_user_range(interp_entry, 1))
+            return -ENOEXEC;
+        entry_va = interp_entry;
+        at_base = interp_bias;
+    }
+
+    uint64_t nx = vmm_space_nx_ok() ? VMM_PTE_NX : 0ull;
+
     /* 4 MB kullanici yigini (RW + NX): ust 64 KB hemen eslenir, alt kisim
      * ilk erisimde demand-zeroed #PF ile tahsis edilir. */
     uint64_t stack_bot  = POSIX_USER_STACK_TOP - POSIX_USER_STACK_SZ;
@@ -619,17 +730,14 @@ static int elf_load_stream(posix_proc_t *p, const posix_elf_src_t *src,
 
     sp &= ~15ull;
 
-    uint64_t entry_va = load_bias + eh.e_entry;
-    if (entry_va < load_bias || !vmm_space_user_range(entry_va, 1))
-        return -ENOEXEC;
     uint64_t auxv[][2] = {
         { AT_PHDR,   phdr_va },
         { AT_PHENT,  eh.e_phentsize },
         { AT_PHNUM,  eh.e_phnum },
         { AT_PAGESZ, PAGE_SZ },
-        { AT_BASE,   0 },
+        { AT_BASE,   at_base },
         { AT_FLAGS,  0 },
-        { AT_ENTRY,  entry_va },
+        { AT_ENTRY,  main_entry },
         { AT_UID,    (uint64_t)p->uid },
         { AT_EUID,   (uint64_t)p->euid },
         { AT_GID,    (uint64_t)p->gid },
@@ -690,20 +798,6 @@ static int64_t mem_src_read_at(void *ctx, void *dst, uint64_t len, uint64_t off)
     if (len > avail) len = avail;
     memcpy(dst, m->img + off, (size_t)len);
     return (int64_t)len;
-}
-
-typedef struct {
-    void    *afs_handle;
-    uint64_t base_offset;
-} afs_src_ctx_t;
-
-static int64_t afs_src_read_at(void *ctx, void *dst, uint64_t len, uint64_t off) {
-    afs_src_ctx_t *ac = (afs_src_ctx_t *)ctx;
-    if (!ac || !ac->afs_handle) return -1;
-    if (off > 0xFFFFFFFFull - ac->base_offset || len > 0xFFFFFFFFull) return -1;
-    uint32_t got = afs_read_at(ac->afs_handle, dst, (uint32_t)len,
-                               (uint32_t)(ac->base_offset + off));
-    return (int64_t)got;
 }
 
 int posix_elf_load(posix_proc_t *p, const uint8_t *img, uint64_t size,

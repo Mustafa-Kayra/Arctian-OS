@@ -3,6 +3,24 @@
 Sürüm numarasının tek kaynağı [`version.json`](version.json)'dur; Makefile derleme
 anında okuyup `ARCTIAN_VERSION` olarak gömer.
 
+## 1.4 — Dinamik ELF64 (`PT_INTERP`) & Firefox 161.0.1, Wayland Birleştirici, Liquid Glass Masaüstü & `wf` Paket Kurulumu
+
+**Dinamik Bağlama (`PT_INTERP`), Ring-3 Çekirdek ABI & Wayland Birleştirici (`main_kernel/`, `kernel_plus/posix/`, `sdk/wayland/`, `sdk/firefox/`)**
+
+- **Dinamik ELF64 & `musl` Çalışma Zamanı:** `posix_elf.c` ve `wlf_user.c` içine `PT_INTERP` (`ld-musl-x86_64.so.1`) yükleme desteği eklendi; `syscall_entry.S`, `isr.asm`, `ring3_user.asm`, `percpu.c` ve `sched.c` üzerinde `swapgs` / `IA32_GS_BASE` bağlam geçişi ile `CLONE_SETTLS` düzeltildi.
+- **Yeni POSIX / Linux Uyumluluk Çağrıları (`posix_fd.c`, `posix_proc.c`, `posix_sock.c`, `posix_vm.c`):** `memfd_create` + `F_ADD_SEALS`/`F_GET_SEALS` (`memfd` sealing), `FIONREAD`, `fallocate`, `AF_UNIX` `SOCK_SEQPACKET` ve `/proc/self/fd` eklendi.
+- **Wayland & Tek Dosya Firefox 161.0.1 (`sdk/wayland/arctian_wayland.c`, `sdk/firefox/`):** Ring-3 `wl_shm` Wayland sunucusu `arctian-wayland.elf` ve AppImage tarzı `ARCFX1\0\0` gömülü payload ile tek dosya **Firefox 161.0.1** (`firefox.wlf`, 169.64 MiB) paketi hazırlandı.
+
+**Liquid Glass Masaüstü, Popover Animasyonları & Kilit Ekranı (`desktop/`)**
+
+- `desktop/dsk.h`, `main.c`, `taskbar.c`, `startmenu.c`, `quickctl.c`, `network_panel.c`, `lock.c`: macOS Liquid Glass görünümü, 4 sütunlu Başlat Menüsü, üst çubuk/dock konumuna duyarlı (location-aware) yönlü overshoot animasyonlu popover pencereleri (Başlat Menüsü, Hızlı Ayarlar, Bildirimler, Ağ Paneli) ve Kilit Ekranı Wi-Fi simgesi düzeltmesi.
+
+**Tarayıcı, DOOM, Ofis `.wlf` Uygulamaları & Ağ Akış Optimizasyonu (`desktop/posix_win.c`, `sdk/doom/`, `kernel_plus/drivers/`, `kernel_plus/net/`)**
+
+- **WebKit, DOOM & Ofis Uygulamaları:** `posix_win.c` içinde WebKit titreme (flicker) sorunu giderildi; `doomgeneric_arctian.c` için `W/A/S/D` + `E` + `Shift` kontrolleri ve 2 saniyelik `Z` imleç gizleme bildirimi (toast) eklendi; 5 yerleşik Ofis `.wlf` uygulaması (`safak`, `murekkep`, `abakus`, `sahne`, `mercek`) onarıldı.
+- **Ağ Verimliliği:** `virtio_net.c`, `net.c`, `net_task.c`, `tcp.c`, `ipv4.c` ve `dns.c` üzerinde büyük indirme/akış throughput optimizasyonu yapıldı.
+- **Ring-3 Terminal Paket Yöneticisi (`sdk/userland/apps/terminal_r3.c`):** `terminal.wlf` içine `/apps/` listeleme (`wf list`), `apps-v1/catalog.txt` veya doğrudan URL üzerinden `/apps/fetch.wlf` ile kurulum (`wf install <ad|url>`) ve korumalı inode uyumlu kaldırma (`wf remove <ad>`) komutları eklendi.
+
 ## 1.3 — Ring-3 `.wlf` Uygulama Mimarisi, 18 Bağımsız Araç & Uygulama, Arctian Shield & Masaüstü Performansı
 
 **Ring-3 `.wlf` Yürütülebilir Mimarisi & Geriye Dönük Uyumluluk (`include/arctian/wlf.h`, `main_kernel/wlf_user.c`, `desktop/wlf*.c`, `store/common/wlflib.py`)**

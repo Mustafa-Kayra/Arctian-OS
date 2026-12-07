@@ -86,7 +86,7 @@ void percpu_bind_gs(uint32_t index) {
     if (index >= s_count) return;
     uint64_t base = (uint64_t)(uintptr_t)&s_cpu[index];
     percpu_wrmsr64(MSR_GS_BASE, base);
-    percpu_wrmsr64(MSR_KERNEL_GS_BASE, base);
+    percpu_wrmsr64(MSR_KERNEL_GS_BASE, 0);
 }
 
 percpu_t *percpu_by_apic(uint32_t apic_id) {

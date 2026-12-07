@@ -492,44 +492,44 @@ static int poll_enter(void) {
 
 int ipv4_poll_nested(void) { return s_poll_busy != 0; }
 
-static void ipv4_drain(int handle_ip) {
-    for (int n = 0; n < 128; n++) {
-        uint8_t rx_buf[NET_PKT_MAX];
-        uint16_t rx_len = sizeof(rx_buf);
-        if (!net_receive_packet(rx_buf, &rx_len)) break;
-        if (rx_len < 14) continue;
+static void ipv4_rx_frame(const uint8_t *rx_buf, uint16_t rx_len, void *ctx) {
+    int handle_ip = *(int *)ctx;
+    if (rx_len < 14) return;
 
-        uint16_t ether_type = ((uint16_t)rx_buf[12] << 8) | rx_buf[13];
-        if (ether_type == 0x0806) {
-            arp_receive(rx_buf, rx_len);
-            continue;
-        }
-        if (!handle_ip) continue;   /* ic-ice ARP bosaltmasi: katmanlara
-                                     * dokunma, TCP/UDP kuyrugunu karistir */
-        if (ether_type == ETHER_TYPE_IPV6) {
-            ipv6_rx(rx_buf, rx_len);
-            continue;
-        }
-        if (ether_type != 0x0800) continue;
-
-        ip_pkt_t p;
-        if (!ip_parse(rx_buf, rx_len, &p)) continue;
-
-        if (!p.fragmented) {
-            ip_dispatch(p.src, p.dst, p.proto, p.payload, p.payload_len);
-            continue;
-        }
-
-        /* Parcali datagram: birlestir, tamamlaninca dagit. */
-        uint64_t now = clock_ms();
-        frag_sweep(now);
-        const uint8_t *msg = 0;
-        uint16_t mlen = 0;
-        int slot = frag_feed(&p, now, &msg, &mlen);
-        if (slot < 0) continue;
-        ip_dispatch(p.src, p.dst, p.proto, msg, mlen);
-        frag_release(&s_frag[slot]);
+    uint16_t ether_type = ((uint16_t)rx_buf[12] << 8) | rx_buf[13];
+    if (ether_type == 0x0806) {
+        arp_receive(rx_buf, rx_len);
+        return;
     }
+    if (!handle_ip) return;   /* ic-ice ARP bosaltmasi: katmanlara
+                                * dokunma, TCP/UDP kuyrugunu karistir */
+    if (ether_type == ETHER_TYPE_IPV6) {
+        ipv6_rx(rx_buf, rx_len);
+        return;
+    }
+    if (ether_type != 0x0800) return;
+
+    ip_pkt_t p;
+    if (!ip_parse(rx_buf, rx_len, &p)) return;
+
+    if (!p.fragmented) {
+        ip_dispatch(p.src, p.dst, p.proto, p.payload, p.payload_len);
+        return;
+    }
+
+    /* Parcali datagram: birlestir, tamamlaninca dagit. */
+    uint64_t now = clock_ms();
+    frag_sweep(now);
+    const uint8_t *msg = 0;
+    uint16_t mlen = 0;
+    int slot = frag_feed(&p, now, &msg, &mlen);
+    if (slot < 0) return;
+    ip_dispatch(p.src, p.dst, p.proto, msg, mlen);
+    frag_release(&s_frag[slot]);
+}
+
+static void ipv4_drain(int handle_ip) {
+    net_poll_rx(ipv4_rx_frame, &handle_ip, 128u);
     if (handle_ip) tcp_flush_acks();
 }
 

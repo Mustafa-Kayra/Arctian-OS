@@ -100,6 +100,24 @@ static unsigned char arctian_key_to_doom(uint32_t key) {
             return KEY_UPARROW;
         case KBD_KEY_DOWN:
             return KEY_DOWNARROW;
+        case 'w':
+        case 'W':
+            return KEY_UPARROW;
+        case 's':
+        case 'S':
+            return KEY_DOWNARROW;
+        case 'a':
+        case 'A':
+            return KEY_STRAFE_L;
+        case 'd':
+        case 'D':
+            return KEY_STRAFE_R;
+        case 'e':
+        case 'E':
+            return KEY_USE;
+        case 'z':
+        case 'Z':
+            return 0;
         case ' ':
             return KEY_USE;
         case '=':

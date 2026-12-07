@@ -3230,6 +3230,7 @@ int afs_stat(const char *path, asi_stat_t *out) {
     if (s_ver == 7) {
         afs_v7_inode_t *in = v7_inode((uint32_t)i);
         out->is_dir = (in && (in->flags & 1u)) ? 1u : 0u;
+        if (in && (in->flags & AFS_INODE_SYMLINK)) out->mode |= AFS_MODE_SYMLINK;
     } else {
         out->is_dir = afs_is_dir(H.files[i].name) ? 1u : 0u;
     }
@@ -3245,6 +3246,7 @@ int afs_stat_handle(void *h, asi_stat_t *out) {
     if (s_ver == 7) {
         afs_v7_inode_t *in = v7_inode((uint32_t)i);
         out->is_dir = (in && (in->flags & 1u)) ? 1u : 0u;
+        if (in && (in->flags & AFS_INODE_SYMLINK)) out->mode |= AFS_MODE_SYMLINK;
     } else {
         out->is_dir = afs_is_dir(H.files[i].name) ? 1u : 0u;
     }
@@ -3299,6 +3301,18 @@ int afs_is_protected(const char *path) {
     int i = find_idx(path);
     if (i < 0) return 0;
     return slot_is_protected((uint32_t)i);
+}
+
+int afs_set_symlink_handle(void *h, int is_symlink) {
+    if (!mounted) afs_mount();
+    int i = hnd_dec(h);
+    if (i < 0 || s_ver != 7) return -1;
+    afs_v7_inode_t *in = v7_inode((uint32_t)i);
+    if (!in) return -1;
+    if (is_symlink) in->flags |= AFS_INODE_SYMLINK;
+    else            in->flags &= (uint8_t)~AFS_INODE_SYMLINK;
+    v7_mark_dirty((uint32_t)i);
+    return afs_commit() == 0 ? 0 : -1;
 }
 
 int afs_perm_selftest(void) {

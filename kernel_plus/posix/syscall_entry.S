@@ -18,7 +18,7 @@ arctian_syscall_entry:
     movq %gs:0, %rsp          /* kernel stack top */
     pushq $0x1B               /* ss = GDT_USER_DATA | 3 */
     pushq %gs:8               /* rsp = user RSP */
-    swapgs                    /* GS_BASE=0, KERNEL_GS_BASE=percpu geri yuklendi */
+    /* GS_BASE=percpu, KERNEL_GS_BASE=user_gs cekirdek boyunca korunur */
     pushq %r11                /* rflags */
     pushq $0x23               /* cs = GDT_USER_CODE | 3 */
     pushq %rcx                /* rip */
@@ -77,6 +77,7 @@ posix_iret_return:
     popq %rcx
     popq %rbx
     popq %rax
+    swapgs
     iretq
 .size arctian_syscall_entry, .-arctian_syscall_entry
 

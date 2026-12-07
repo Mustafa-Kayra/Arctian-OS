@@ -230,6 +230,8 @@ static posix_proc_t *pproc_alloc(int ppid, const char *name) {
         p->gid = (uint16_t)caps_gid();
         p->egid = p->gid;
         p->cap_mask = CAP_FS | CAP_NET | CAP_GFX | CAP_AUDIO;
+        p->dumpable = 1u;
+        p->no_new_privs = 0u;
         spin_init(&p->lock);
         waitq_init(&p->wait_wq);
         strcpy(p->cwd, "/");
@@ -294,6 +296,13 @@ static posix_thr_t *pthr_alloc(posix_proc_t *p) {
         t->used = 1;
         t->tid = (p->nthreads == 0) ? p->pid : s_next_tid++;
         t->proc = p;
+        t->altstack.ss_flags = SS_DISABLE;
+        if (p->name[0]) {
+            size_t cn = strlen(p->name);
+            if (cn > 15u) cn = 15u;
+            memcpy(t->comm, p->name, cn);
+            t->comm[cn] = 0;
+        }
         p->nthreads++;
     }
     spin_unlock(&s_ptab_lock);
@@ -318,6 +327,7 @@ static void posix_thr_trampoline(void *arg) {
         __asm__ volatile("pause" ::: "memory");
     sched_set_posix_thr(sched_current(), t);
     sched_set_fs_base(t->fs_base);
+    sched_set_gs_base(t->gs_base);
 
     uint32_t ci = percpu_self_index();
     if (ci >= CPU_MAX_APICS) ci = 0;
@@ -465,28 +475,30 @@ int posix_spawn_elf_mem(const char *name, const uint8_t *elf, uint64_t size,
 /* AFS yolundan ELF64 veya .wlf tutamagi bul (boyut siniri yok; akisli yuklenir). */
 static void *find_afs_elf(const char *path, uint64_t *sz_out) {
     if (!path || !sz_out) return 0;
-    char clean[192];
-    const char *p = path;
-    if (p[0] == '/') p++;
-    size_t n = strlen(p);
-    if (n >= sizeof(clean)) return 0;
-    memcpy(clean, p, n + 1);
-
-    void *h = afs_find_handle(path);
-    if (!h) h = afs_find_handle(clean);
-    if (!h) {
-        char cpath[200];
-        cpath[0] = 'C'; cpath[1] = ':'; cpath[2] = '/';
-        size_t m = strlen(clean);
-        if (m + 4 > sizeof(cpath)) return 0;
-        memcpy(cpath + 3, clean, m + 1);
-        h = afs_find_handle(cpath);
-    }
-    if (!h) return 0;
-
     asi_stat_t ast;
     memset(&ast, 0, sizeof(ast));
-    if (afs_stat_handle(h, &ast) != 0) return 0;
+    void *h = posix_afs_lookup(path, 1, 0, 0, &ast, 0);
+    if (!h) {
+        char clean[192];
+        const char *p = path;
+        if (p[0] == '/') p++;
+        size_t n = strlen(p);
+        if (n < sizeof(clean)) {
+            memcpy(clean, p, n + 1);
+            h = afs_find_handle(path);
+            if (!h) h = afs_find_handle(clean);
+            if (!h) {
+                char cpath[200];
+                cpath[0] = 'C'; cpath[1] = ':'; cpath[2] = '/';
+                if (n + 4 <= sizeof(cpath)) {
+                    memcpy(cpath + 3, clean, n + 1);
+                    h = afs_find_handle(cpath);
+                }
+            }
+        }
+        if (h && afs_stat_handle(h, &ast) != 0) return 0;
+    }
+    if (!h) return 0;
     if (ast.is_dir || ast.size < 64u) return 0;
     *sz_out = (uint64_t)ast.size;
     return h;
@@ -711,6 +723,9 @@ int64_t posix_sys_fork_ex(posix_regs_t *regs, uint64_t child_stack, uint64_t fla
     ch->egid = par->egid;
     ch->cap_mask = par->cap_mask;
     ch->is_system = par->is_system;
+    ch->dumpable = par->dumpable;
+    ch->no_new_privs = par->no_new_privs;
+    memcpy(ch->sig_actions, par->sig_actions, sizeof(ch->sig_actions));
     memcpy(ch->app_name, par->app_name, sizeof(ch->app_name));
     strcpy(ch->cwd, par->cwd);
     strcpy(ch->exe_path, par->exe_path);
@@ -768,7 +783,11 @@ int64_t posix_sys_fork_ex(posix_regs_t *regs, uint64_t child_stack, uint64_t fla
     }
 
     ct->fs_base = cur_t->fs_base;
+    ct->gs_base = cur_t->gs_base;
     ct->clear_child_tid = (flags & CLONE_CHILD_CLEARTID) ? ctid : 0;
+    ct->sig_mask = cur_t->sig_mask;
+    ct->altstack = cur_t->altstack;
+    memcpy(ct->comm, cur_t->comm, sizeof(ct->comm));
     ct->init_regs = *regs;
     ct->init_regs.rax = 0;  /* fork()/clone() cocukta 0 doner */
     if (child_stack) ct->init_regs.rsp = child_stack;
@@ -863,7 +882,13 @@ int64_t posix_sys_clone(posix_regs_t *regs, uint64_t flags, uint64_t child_stack
     if (!nt) return -ENOMEM;
 
     nt->fs_base = (flags & CLONE_SETTLS) ? newtls : cur_t->fs_base;
+    nt->gs_base = cur_t->gs_base;
     nt->clear_child_tid = (flags & CLONE_CHILD_CLEARTID) ? ctid : 0;
+    nt->sig_mask = cur_t->sig_mask;
+    nt->altstack.ss_sp = 0;
+    nt->altstack.ss_flags = SS_DISABLE;
+    nt->altstack.ss_size = 0;
+    memcpy(nt->comm, cur_t->comm, sizeof(nt->comm));
     nt->init_regs = *regs;
     nt->init_regs.rax = 0;
     if (child_stack) nt->init_regs.rsp = child_stack;
@@ -952,6 +977,10 @@ int64_t posix_sys_execve(posix_regs_t *regs, uint64_t path_va,
     if (posix_ucstr_in(path, sizeof(path), path_va) < 0) {
         serial_printf("[execve] pid=%d EFAULT\n", p->pid);
         return -EFAULT;
+    }
+    if (strcmp(path, "/proc/self/exe") == 0 && p->exe_path[0]) {
+        strncpy(path, p->exe_path, sizeof(path) - 1);
+        path[sizeof(path) - 1] = 0;
     }
 
     uint64_t file_sz = 0, base_off = 0, elf_sz = 0;
@@ -1103,9 +1132,24 @@ int64_t posix_sys_execve(posix_regs_t *regs, uint64_t path_va,
     p->is_system = new_is_sys;
     memcpy(p->app_name, new_app_name, sizeof(p->app_name));
     p->sec_cache_n = 0;
+    for (int i = 0; i < 64; i++) {
+        if (p->sig_actions[i].sa_handler != 1ull /* SIG_IGN */)
+            memset(&p->sig_actions[i], 0, sizeof(p->sig_actions[i]));
+    }
     cur_t->fs_base = 0;
+    cur_t->gs_base = 0;
     cur_t->clear_child_tid = 0;
+    cur_t->altstack.ss_sp = 0;
+    cur_t->altstack.ss_flags = SS_DISABLE;
+    cur_t->altstack.ss_size = 0;
+    if (p->app_name[0]) {
+        size_t cn = strlen(p->app_name);
+        if (cn > 15u) cn = 15u;
+        memcpy(cur_t->comm, p->app_name, cn);
+        cur_t->comm[cn] = 0;
+    }
     sched_set_fs_base(0);
+    sched_set_gs_base(0);
 
     /* Kullanici yazmaclarini yeni ELF girisine ayarla */
     memset(regs, 0, sizeof(*regs));
@@ -1242,6 +1286,7 @@ void posix_sys_exit(int code, int group) {
     for (int i = 0; i < wn; i++) sched_wake(wake_list[i]);
     sched_set_posix_thr(sched_current(), 0);
     sched_set_fs_base(0);
+    sched_set_gs_base(0);
     sched_exit();
     for (;;) __asm__ volatile("hlt");
 }
@@ -1261,7 +1306,131 @@ int64_t posix_sys_arch_prctl(int code, uint64_t addr) {
         if (posix_ucopy_out(addr, &cur, 8) < 0) return -EFAULT;
         return 0;
     }
+    if (code == ARCH_SET_GS) {
+        if (addr >= VMM_USER_TOP) return -EINVAL;
+        t->gs_base = addr;
+        sched_set_gs_base(addr);
+        return 0;
+    }
+    if (code == ARCH_GET_GS) {
+        uint64_t cur = t->gs_base;
+        if (posix_ucopy_out(addr, &cur, 8) < 0) return -EFAULT;
+        return 0;
+    }
     return -EINVAL;
+}
+
+/* ---- prctl() & sinyaller ---- */
+int64_t posix_sys_prctl(posix_proc_t *p, posix_thr_t *t, int option,
+                        uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+    switch (option) {
+    case PR_SET_NAME: {
+        if (!t) return -ESRCH;
+        if (!a2) return -EFAULT;
+        char buf[16];
+        memset(buf, 0, sizeof(buf));
+        for (int i = 0; i < 15; i++) {
+            char c = 0;
+            if (posix_ucopy_in(&c, a2 + (uint64_t)i, 1) < 0) return -EFAULT;
+            buf[i] = c;
+            if (c == 0) break;
+        }
+        memcpy(t->comm, buf, sizeof(t->comm));
+        return 0;
+    }
+    case PR_GET_NAME:
+        if (!t) return -ESRCH;
+        if (!a2 || posix_ucopy_out(a2, t->comm, 16) < 0) return -EFAULT;
+        return 0;
+    case PR_GET_DUMPABLE:
+        return p ? (int64_t)p->dumpable : 1;
+    case PR_SET_DUMPABLE:
+        if (!p) return -ESRCH;
+        if (a2 != 0 && a2 != 1) return -EINVAL;
+        p->dumpable = (uint8_t)a2;
+        return 0;
+    case PR_SET_NO_NEW_PRIVS:
+        if (!p) return -ESRCH;
+        if (a2 != 1 || a3 || a4 || a5) return -EINVAL;
+        p->no_new_privs = 1;
+        return 0;
+    case PR_GET_NO_NEW_PRIVS:
+        return p ? (int64_t)p->no_new_privs : 0;
+    default:
+        return 0;
+    }
+}
+
+int64_t posix_sys_rt_sigaction(posix_proc_t *p, int sig, uint64_t act_va,
+                               uint64_t oldact_va, uint64_t sigsetsize) {
+    if (!p || sig < 1 || sig > 64 || sigsetsize != 8) return -EINVAL;
+    if (act_va && (sig == 9 || sig == 19)) return -EINVAL;
+
+    posix_sigaction_t next_act;
+    if (act_va && posix_ucopy_in(&next_act, act_va, sizeof(next_act)) < 0)
+        return -EFAULT;
+
+    uint64_t fl = sched_irq_save();
+    spin_lock(&p->lock);
+    posix_sigaction_t prev_act = p->sig_actions[sig - 1];
+    if (act_va) p->sig_actions[sig - 1] = next_act;
+    spin_unlock(&p->lock);
+    sched_irq_restore(fl);
+
+    if (oldact_va && posix_ucopy_out(oldact_va, &prev_act, sizeof(prev_act)) < 0)
+        return -EFAULT;
+    return 0;
+}
+
+int64_t posix_sys_rt_sigprocmask(posix_thr_t *t, int how, uint64_t set_va,
+                                 uint64_t oldset_va, uint64_t sigsetsize) {
+    if (!t) return -ESRCH;
+    if (sigsetsize != 8) return -EINVAL;
+
+    uint64_t new_set = 0;
+    if (set_va) {
+        if (how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK)
+            return -EINVAL;
+        if (posix_ucopy_in(&new_set, set_va, 8) < 0) return -EFAULT;
+        new_set &= ~((1ull << 8) | (1ull << 18)); /* SIGKILL / SIGSTOP maskelenemez */
+    }
+
+    uint64_t old_set = t->sig_mask;
+    if (set_va) {
+        if (how == SIG_BLOCK) t->sig_mask |= new_set;
+        else if (how == SIG_UNBLOCK) t->sig_mask &= ~new_set;
+        else t->sig_mask = new_set;
+    }
+
+    if (oldset_va && posix_ucopy_out(oldset_va, &old_set, 8) < 0)
+        return -EFAULT;
+    return 0;
+}
+
+int64_t posix_sys_sigaltstack(posix_thr_t *t, uint64_t ss_va, uint64_t old_ss_va) {
+    if (!t) return -ESRCH;
+
+    posix_stack_t next_ss;
+    if (ss_va) {
+        if (posix_ucopy_in(&next_ss, ss_va, sizeof(next_ss)) < 0) return -EFAULT;
+        if (!(next_ss.ss_flags & SS_DISABLE) && next_ss.ss_size < 2048ull)
+            return -ENOMEM;
+    }
+
+    posix_stack_t prev_ss = t->altstack;
+    if (ss_va) {
+        if (next_ss.ss_flags & SS_DISABLE) {
+            t->altstack.ss_sp = 0;
+            t->altstack.ss_flags = SS_DISABLE;
+            t->altstack.ss_size = 0;
+        } else {
+            t->altstack = next_ss;
+        }
+    }
+
+    if (old_ss_va && posix_ucopy_out(old_ss_va, &prev_ss, sizeof(prev_ss)) < 0)
+        return -EFAULT;
+    return 0;
 }
 
 /* ---- futex() ---- */

@@ -39,8 +39,11 @@ typedef struct {
     int           state;       /* 0=open, 1=bound, 2=listen, 3=connected, 4=closed */
     spinlock_t    lock;
     char          path[108];
+    char          peer_path[108];
     int           peer_id;     /* bagli karsi AF_UNIX yuvasi (-1 = yok) */
     int           peer_closed;
+    int32_t       owner_pid;
+    int32_t       peer_pid;
     uint8_t      *rx_buf;
     uint32_t      rx_head;
     uint32_t      rx_tail;
@@ -441,6 +444,38 @@ uint32_t posix_sock_poll_mask(int kind, int obj_id) {
     return POLLNVAL;
 }
 
+static int usock_rx_avail(int id) {
+    if (id < 0 || id >= POSIX_MAX_USOCKS) return 0;
+    usock_t *u = &s_usocks[id];
+    uint64_t fl = sched_irq_save();
+    spin_lock(&u->lock);
+    int n = u->used ? (int)u->rx_count : 0;
+    spin_unlock(&u->lock);
+    sched_irq_restore(fl);
+    return n;
+}
+
+int posix_sock_rx_avail(int kind, int obj_id) {
+    if (kind == PFD_SOCK_UNIX) return usock_rx_avail(obj_id);
+    if (kind == PFD_SOCK_INET) {
+        if (obj_id < 0 || obj_id >= POSIX_MAX_ISOCKS || !s_isocks[obj_id].used) return 0;
+        isock_t *s = &s_isocks[obj_id];
+        if (s->loop_usock >= 0) return usock_rx_avail(s->loop_usock);
+        ensure_cpu0_for_net();
+        ipv4_poll();
+        if (s->type == SOCK_DGRAM) {
+            uint64_t fl = sched_irq_save();
+            spin_lock(&s->udp_lock);
+            int n = (s->u_count > 0) ? (int)s->u_len[s->u_head] : 0;
+            spin_unlock(&s->udp_lock);
+            sched_irq_restore(fl);
+            return n;
+        }
+        if (s->tcp_id >= 0) return (int)tcp_rx_avail(s->tcp_id);
+    }
+    return 0;
+}
+
 /* ---- Genel read / write girisi ---- */
 int64_t posix_sock_read(posix_file_t *f, uint8_t *buf, uint64_t len, int flags) {
     int nb = ((f->flags & O_NONBLOCK) || (flags & MSG_DONTWAIT)) ? 1 : 0;
@@ -545,12 +580,15 @@ int64_t posix_sock_write(posix_file_t *f, const uint8_t *buf, uint64_t len, int 
 int64_t posix_sys_socket(posix_proc_t *p, int domain, int type, int proto) {
     (void)proto;
     int stype = type & 0xF;
-    if (stype != SOCK_STREAM && stype != SOCK_DGRAM) return -EPROTONOSUPPORT;
+    if (stype != SOCK_STREAM && stype != SOCK_DGRAM &&
+        !(domain == AF_UNIX && stype == SOCK_SEQPACKET))
+        return -EPROTONOSUPPORT;
 
     int kind, oid;
     if (domain == AF_UNIX) {
         kind = PFD_SOCK_UNIX;
         oid = usock_alloc(stype);
+        if (oid >= 0) s_usocks[oid].owner_pid = p ? p->pid : 0;
     } else if (domain == AF_INET) {
         kind = PFD_SOCK_INET;
         oid = isock_alloc(stype);
@@ -573,7 +611,8 @@ int64_t posix_sys_socketpair(posix_proc_t *p, int domain, int type, int proto, u
     (void)proto;
     if (domain != AF_UNIX) return -EAFNOSUPPORT;
     int stype = type & 0xF;
-    if (stype != SOCK_STREAM && stype != SOCK_DGRAM) return -EPROTONOSUPPORT;
+    if (stype != SOCK_STREAM && stype != SOCK_DGRAM && stype != SOCK_SEQPACKET)
+        return -EPROTONOSUPPORT;
 
     int a = usock_alloc(stype);
     int b = (a >= 0) ? usock_alloc(stype) : -ENFILE;
@@ -581,8 +620,11 @@ int64_t posix_sys_socketpair(posix_proc_t *p, int domain, int type, int proto, u
         if (a >= 0) usock_close(a);
         return -ENFILE;
     }
+    int32_t pid = p ? p->pid : 0;
     s_usocks[a].peer_id = b; s_usocks[a].state = 3;
+    s_usocks[a].owner_pid = pid; s_usocks[a].peer_pid = pid;
     s_usocks[b].peer_id = a; s_usocks[b].state = 3;
+    s_usocks[b].owner_pid = pid; s_usocks[b].peer_pid = pid;
 
     posix_file_t *fa = posix_file_alloc(PFD_SOCK_UNIX);
     posix_file_t *fb = posix_file_alloc(PFD_SOCK_UNIX);
@@ -696,7 +738,20 @@ int64_t posix_sys_accept4(posix_proc_t *p, int fd, uint64_t addr_va, uint64_t le
                 nf->obj_id = cid;
                 nf->flags = O_RDWR | ((flags & SOCK_NONBLOCK) ? O_NONBLOCK : 0);
                 int nfd = posix_fd_install(p, nf, (flags & SOCK_CLOEXEC) ? FD_CLOEXEC : 0);
-                if (nfd < 0) posix_file_unref(nf);
+                if (nfd < 0) { posix_file_unref(nf); return nfd; }
+                if (addr_va && len_va) {
+                    posix_sockaddr_un_t sun;
+                    memset(&sun, 0, sizeof(sun));
+                    sun.sun_family = AF_UNIX;
+                    strncpy(sun.sun_path, s_usocks[cid].peer_path, sizeof(sun.sun_path) - 1);
+                    uint32_t sl = sun.sun_path[0] ? (uint32_t)(2u + strlen(sun.sun_path) + 1u) : 2u;
+                    uint32_t cap = sizeof(sun);
+                    if (posix_ucopy_in(&cap, len_va, 4) == 0) {
+                        uint32_t cp = (cap < sl) ? cap : sl;
+                        if (cp > 0) posix_ucopy_out(addr_va, &sun, cp);
+                        posix_ucopy_out(len_va, &sl, 4);
+                    }
+                }
                 return nfd;
             }
             if (nb) {
@@ -812,10 +867,25 @@ int64_t posix_sys_connect(posix_proc_t *p, int fd, uint64_t addr_va, uint32_t ad
         int srv_end = usock_alloc(s_usocks[f->obj_id].type);
         if (srv_end < 0) return srv_end;
 
+        int32_t cli_pid = s_usocks[f->obj_id].owner_pid;
+        if (!cli_pid && p) cli_pid = p->pid;
+        int32_t srv_pid = s_usocks[lid].owner_pid;
+
+        s_usocks[f->obj_id].owner_pid = cli_pid;
+        s_usocks[f->obj_id].peer_pid = srv_pid;
         s_usocks[f->obj_id].peer_id = srv_end;
         s_usocks[f->obj_id].state = 3;
+        strncpy(s_usocks[f->obj_id].peer_path, s_usocks[lid].path,
+                sizeof(s_usocks[f->obj_id].peer_path) - 1);
+
+        s_usocks[srv_end].owner_pid = srv_pid;
+        s_usocks[srv_end].peer_pid = cli_pid;
         s_usocks[srv_end].peer_id = f->obj_id;
         s_usocks[srv_end].state = 3;
+        strncpy(s_usocks[srv_end].path, s_usocks[lid].path,
+                sizeof(s_usocks[srv_end].path) - 1);
+        strncpy(s_usocks[srv_end].peer_path, s_usocks[f->obj_id].path,
+                sizeof(s_usocks[srv_end].peer_path) - 1);
 
         usock_t *l = &s_usocks[lid];
         uint64_t fl = sched_irq_save();
@@ -1329,6 +1399,21 @@ int64_t posix_sys_getsockopt(posix_proc_t *p, int fd, int level, int optname,
     posix_file_t *f = posix_fd_get(p, fd);
     if (!f) return -EBADF;
     if (f->kind != PFD_SOCK_INET && f->kind != PFD_SOCK_UNIX) return -ENOTSOCK;
+    if (level == SOL_SOCKET && optname == SO_PEERCRED) {
+        if (f->kind != PFD_SOCK_UNIX) return -ENOPROTOOPT;
+        uint32_t ulen = 0;
+        if (!optlen_va || posix_ucopy_in(&ulen, optlen_va, 4) < 0) return -EFAULT;
+        if (ulen < sizeof(posix_ucred_t)) return -ERANGE;
+        posix_ucred_t cred;
+        int32_t ppid = s_usocks[f->obj_id].peer_pid;
+        cred.pid = ppid ? ppid : (p ? p->pid : 1);
+        cred.uid = 1000u;
+        cred.gid = 1000u;
+        uint32_t clen = (uint32_t)sizeof(cred);
+        if (optval_va && posix_ucopy_out(optval_va, &cred, sizeof(cred)) < 0) return -EFAULT;
+        if (posix_ucopy_out(optlen_va, &clen, 4) < 0) return -EFAULT;
+        return 0;
+    }
     int val = 0;
     if (level == SOL_SOCKET) {
         if (optname == SO_TYPE) {
@@ -1397,13 +1482,28 @@ int64_t posix_sys_getsockname(posix_proc_t *p, int fd, uint64_t addr_va, uint64_
         return 0;
     }
     if (f->kind == PFD_SOCK_UNIX) {
+        usock_t *u = &s_usocks[f->obj_id];
+        if (peer && u->state != 3 && u->peer_id < 0 && !u->peer_closed)
+            return -ENOTCONN;
         posix_sockaddr_un_t sun;
         memset(&sun, 0, sizeof(sun));
         sun.sun_family = AF_UNIX;
-        strncpy(sun.sun_path, s_usocks[f->obj_id].path, sizeof(sun.sun_path) - 1);
-        uint32_t sl = sizeof(sun);
-        if (addr_va) posix_ucopy_out(addr_va, &sun, sizeof(sun));
-        if (len_va)  posix_ucopy_out(len_va, &sl, 4);
+        const char *src_path = u->path;
+        if (peer) {
+            if (u->peer_id >= 0 && u->peer_id < POSIX_MAX_USOCKS && s_usocks[u->peer_id].used)
+                src_path = s_usocks[u->peer_id].path;
+            else
+                src_path = u->peer_path;
+        }
+        strncpy(sun.sun_path, src_path, sizeof(sun.sun_path) - 1);
+        uint32_t sl = sun.sun_path[0] ? (uint32_t)(2u + strlen(sun.sun_path) + 1u) : 2u;
+        uint32_t cap = sizeof(sun);
+        if (len_va) {
+            if (posix_ucopy_in(&cap, len_va, 4) < 0) return -EFAULT;
+        }
+        uint32_t cp = (cap < sl) ? cap : sl;
+        if (addr_va && cp > 0 && posix_ucopy_out(addr_va, &sun, cp) < 0) return -EFAULT;
+        if (len_va && posix_ucopy_out(len_va, &sl, 4) < 0) return -EFAULT;
         return 0;
     }
     return -ENOTSOCK;

@@ -24,9 +24,10 @@
 #define TCP_STATE_LAST_ACK    10
 
 #define TCP_MAX_CONNECTIONS   64
-#define TCP_RETRANSMIT_TIMEOUT 1000
-#define TCP_RTO_MIN           200u
+#define TCP_RETRANSMIT_TIMEOUT 400
+#define TCP_RTO_MIN           100u
 #define TCP_RTO_MAX           30000u
+#define TCP_DELACK_MS         20u
 #define TCP_WINDOW_SIZE       131072u  /* 128 KB dinamik dairesel TX halkasi (2^n) */
 #define TCP_TXBUF_SIZE        TCP_WINDOW_SIZE
 #define TCP_TXBUF_MASK        (TCP_TXBUF_SIZE - 1u)
@@ -34,7 +35,7 @@
 #define TCP_RXBUF_SIZE        (128u * 1024u)  /* F3: kmalloc dairesel halka (2^n) */
 #define TCP_RXBUF_MASK        (TCP_RXBUF_SIZE - 1u)
 #define TCP_WSCALE_SHIFT      3   /* F3: pencere olcegi (x8) */
-#define TCP_OOO_SLOTS         8   /* F2: dinamik OOO yeniden siralama yuvalari */
+#define TCP_OOO_SLOTS         32  /* F2: dinamik OOO yeniden siralama yuvalari */
 #define TCP_LISTEN_BACKLOG    8   /* coklu bekleyen baglanti kuyrugu */
 
 typedef struct {
@@ -78,6 +79,7 @@ typedef struct {
     uint8_t  peer_wscale;     /* F3: karsi tarafin SYN'de bildirdigi olcek */
     uint8_t  ack_pending;     /* F3: birlestirilmis ACK bekliyor */
     uint16_t ack_pkts;        /* F3: son ACK'tan beri alinan sirali paket sayisi */
+    uint32_t ack_ts;          /* gecikmeli ACK baslangic zaman damgasi (ms) */
     uint32_t idle_ms;         /* son aktivite (clock_ms kesiti): bekleme
                                * durumlarinda slot toplama icin */
     /* F2: RFC 6582 NewReno tikaniklik denetimi + dinamik OOO kuyrugu */
@@ -120,6 +122,7 @@ void tcp_set_nodelay(int conn_id, bool enable);
 void tcp_set_keepalive(int conn_id, bool enable);
 void tcp_poll(void);
 void tcp_flush_acks(void);
+int  tcp_activity_state(void);
 bool tcp_receive_packet(const uint8_t *src_ip, const uint8_t *packet, uint16_t length);
 
 #endif

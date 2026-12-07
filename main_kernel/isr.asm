@@ -12,6 +12,11 @@ extern isr_handler
 ; C handler'i cagir, geri yukle, iretq
 ; ============================================
 isr_common_stub:
+    ; Stack: [rsp+0]=int_no, [rsp+8]=err_code, [rsp+16]=RIP, [rsp+24]=CS
+    test qword [rsp + 24], 3
+    jz .from_ring0
+    swapgs
+.from_ring0:
     ; Push in reverse order of registers_t struct
     ; (first push = highest offset after all pushes)
     push rax
@@ -63,6 +68,11 @@ isr_common_stub:
 
     ; Skip int_no and err_code
     add rsp, 16
+    cli
+    test qword [rsp + 8], 3
+    jz .to_ring0
+    swapgs
+.to_ring0:
     iretq
 
 ; ============================================

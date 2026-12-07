@@ -13,6 +13,7 @@ int  net_task_submit(void (*fn)(void *), asi_net_done_t done, void *user);
 int  net_task_busy(void);
 void net_task_service(void);
 void net_task_yield_point(void);
+void net_task_wake(void);
 int  net_task_available(void);
 
 #endif /* ARCTIAN_NET_TASK_H */

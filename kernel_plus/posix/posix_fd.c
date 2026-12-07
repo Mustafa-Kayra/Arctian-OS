@@ -71,6 +71,16 @@ typedef struct {
 static pefd_t     s_efds[POSIX_MAX_EFDS];
 static spinlock_t s_efd_tab_lock;
 
+/* ---- Inotify ornekleri ---- */
+typedef struct {
+    int        used;
+    spinlock_t lock;
+    int32_t    next_wd;
+} pinotify_t;
+
+static pinotify_t s_inotifys[POSIX_MAX_INOTIFYS];
+static spinlock_t s_inotify_tab_lock;
+
 static char s_resolv_buf[128];
 static const char s_hosts_buf[] = "127.0.0.1 localhost\n";
 
@@ -130,11 +140,13 @@ void posix_fd_init_subsys(void) {
     memset(s_pipes, 0, sizeof(s_pipes));
     memset(s_epolls, 0, sizeof(s_epolls));
     memset(s_efds, 0, sizeof(s_efds));
+    memset(s_inotifys, 0, sizeof(s_inotifys));
     memset(&s_dsp, 0, sizeof(s_dsp));
     spin_init(&s_file_lock);
     spin_init(&s_pipe_tab_lock);
     spin_init(&s_epoll_tab_lock);
     spin_init(&s_efd_tab_lock);
+    spin_init(&s_inotify_tab_lock);
     spin_init(&s_dsp_lock);
 }
 
@@ -222,6 +234,8 @@ void posix_file_unref(posix_file_t *f) {
         posix_gfx_close_obj(obj_id);
     else if (kind == PFD_EVENTFD && obj_id >= 0 && obj_id < POSIX_MAX_EFDS)
         s_efds[obj_id].used = 0;
+    else if (kind == PFD_INOTIFY && obj_id >= 0 && obj_id < POSIX_MAX_INOTIFYS)
+        s_inotifys[obj_id].used = 0;
 }
 
 int posix_fd_install(posix_proc_t *p, posix_file_t *f, uint32_t fd_flags) {
@@ -312,76 +326,13 @@ static void resolve_path(posix_proc_t *p, const char *in, char *out, size_t cap)
     resolve_path_at(p, AT_FDCWD, in, out, cap);
 }
 
-/* POSIX yolunu tutarli C:/ AFS yoluna cevir ("/tmp/a" -> "C:/tmp/a", "/" -> "C:/") */
-static void afs_norm_cpath(const char *path, char *out, size_t cap) {
-    if (!path || !path[0] || cap < 5) { if (cap) out[0] = 0; return; }
-    if ((path[0] == 'C' || path[0] == 'c') && path[1] == ':') {
-        strncpy(out, path, cap - 1);
-        out[cap - 1] = 0;
-        return;
-    }
-    const char *p = path;
-    while (*p == '/') p++;
-    out[0] = 'C'; out[1] = ':'; out[2] = '/';
-    size_t n = strlen(p);
-    if (n + 4 > cap) n = cap - 4;
-    memcpy(out + 3, p, n);
-    out[3 + n] = 0;
-}
-
-static uint32_t afs_handle_size(void *h) {
-    if (!h) return 0;
-    asi_stat_t st;
-    memset(&st, 0, sizeof(st));
-    if (afs_stat_handle(h, &st) != 0) return 0;
-    return st.size;
-}
-
-static void *afs_lookup_path(const char *path) {
-    void *h = afs_find_handle(path);
-    if (h) return h;
-    const char *p = (path[0] == '/') ? path + 1 : path;
-    h = afs_find_handle(p);
-    if (h) return h;
-    char cpath[208];
-    cpath[0] = 'C'; cpath[1] = ':'; cpath[2] = '/';
-    size_t n = strlen(p);
-    if (n + 4 > sizeof(cpath)) return 0;
-    memcpy(cpath + 3, p, n + 1);
-    h = afs_find_handle(cpath);
-    if (h) return h;
-    if (n > 0 && cpath[3 + n - 1] != '/' && n + 5 <= sizeof(cpath)) {
-        cpath[3 + n] = '/';
-        cpath[3 + n + 1] = 0;
-        h = afs_find_handle(cpath);
-    }
-    return h;
-}
-
-static void build_resolv_conf(void) {
-    uint8_t *d = ipv4_config.dns_server;
-    int n = 0;
-    const char *pre = "nameserver ";
-    while (*pre) s_resolv_buf[n++] = *pre++;
-    for (int i = 0; i < 4; i++) {
-        uint8_t v = d[i];
-        char tmp[4]; int ti = 0;
-        if (v == 0) tmp[ti++] = '0';
-        else { while (v) { tmp[ti++] = (char)('0' + (v % 10)); v /= 10; } }
-        while (ti--) s_resolv_buf[n++] = tmp[ti];
-        if (i < 3) s_resolv_buf[n++] = '.';
-    }
-    s_resolv_buf[n++] = '\n';
-    s_resolv_buf[n] = 0;
-}
-
 /* Yol normalizasyonu: .. / . cozumler, C: onekini atar, / ile baslatir */
 static void posix_canon_path(const char *in, char *out, size_t cap) {
     if (!out || cap < 2) { if (out && cap) out[0] = 0; return; }
     if (!in || !in[0]) { out[0] = '/'; out[1] = 0; return; }
     const char *s = in;
     if ((s[0] == 'C' || s[0] == 'c') && s[1] == ':') s += 2;
-    char tmp[192];
+    char tmp[256];
     size_t len = 0;
     tmp[len++] = '/';
     while (*s) {
@@ -407,6 +358,282 @@ static void posix_canon_path(const char *in, char *out, size_t cap) {
     out[cap - 1] = 0;
 }
 
+static void cpath_join(char *dst, size_t cap, const char *prefix, const char *suffix) {
+    if (!cap) return;
+    size_t plen = strlen(prefix);
+    size_t slen = strlen(suffix);
+    if (plen >= cap) plen = cap - 1;
+    memcpy(dst, prefix, plen);
+    size_t rem = cap - 1 - plen;
+    if (slen > rem) slen = rem;
+    memcpy(dst + plen, suffix, slen);
+    dst[plen + slen] = 0;
+}
+
+static int afs_path_exists(const char *cpath) {
+    if (afs_find_handle(cpath)) return 1;
+    char dirp[256];
+    size_t n = strlen(cpath);
+    if (n > 0 && cpath[n - 1] != '/' && n + 2 <= sizeof(dirp)) {
+        memcpy(dirp, cpath, n);
+        dirp[n] = '/';
+        dirp[n + 1] = 0;
+        if (afs_find_handle(dirp)) return 1;
+    }
+    return 0;
+}
+
+/* POSIX yolunu tutarli C:/ AFS yoluna cevir ("/tmp/a" -> "C:/tmp/a", "/dev/shm/x" -> "C:/dev_shm/x") */
+void posix_to_afs_path(const char *posix_path, char *out, size_t cap) {
+    if (!posix_path || !posix_path[0] || cap < 5) { if (cap) out[0] = 0; return; }
+    if ((posix_path[0] == 'C' || posix_path[0] == 'c') && posix_path[1] == ':') {
+        strncpy(out, posix_path, cap - 1);
+        out[cap - 1] = 0;
+        return;
+    }
+    char canon[256];
+    posix_canon_path(posix_path, canon, sizeof(canon));
+    if (strcmp(canon, "/dev/shm") == 0) {
+        strncpy(out, "C:/dev_shm", cap - 1);
+        out[cap - 1] = 0;
+        return;
+    }
+    if (strncmp(canon, "/dev/shm/", 9) == 0) {
+        const char *sub = canon + 9;
+        size_t n = strlen(sub);
+        if (n + 12 > cap) n = cap - 12;
+        memcpy(out, "C:/dev_shm/", 11);
+        memcpy(out + 11, sub, n);
+        out[11 + n] = 0;
+        return;
+    }
+    /* Belt-and-suspenders fallback for bundled Firefox XKB/X11 data when /usr/share entries are absent */
+    static const char *const opt_fx_prefixes[] = {
+        "/usr/share/xkeyboard-config-2",
+        "/usr/share/X11/xkb",
+        "/usr/share/X11/locale",
+        "/usr/share/icu",
+        "/usr/libexec/glycin-loaders",
+        "/usr/share/glycin-loaders",
+        "/usr/lib/gdk-pixbuf-2.0",
+        "/usr/share/mime",
+        "/usr/share/icons",
+        "/usr/share/glib-2.0",
+        "/usr/share/fontconfig",
+        "/usr/share/fonts",
+        "/etc/fonts",
+    };
+    for (size_t i = 0; i < sizeof(opt_fx_prefixes) / sizeof(opt_fx_prefixes[0]); i++) {
+        const char *pref = opt_fx_prefixes[i];
+        size_t plen = strlen(pref);
+        if (strncmp(canon, pref, plen) == 0 && (canon[plen] == 0 || canon[plen] == '/')) {
+            char sys_chk[256], fx_chk[256];
+            cpath_join(sys_chk, sizeof(sys_chk), "C:", pref);
+            cpath_join(fx_chk, sizeof(fx_chk), "C:/opt/firefox", pref);
+            if (!afs_path_exists(sys_chk) && afs_path_exists(fx_chk)) {
+                cpath_join(out, cap, "C:/opt/firefox", canon);
+                return;
+            }
+            break;
+        }
+    }
+    const char *p = canon;
+    while (*p == '/') p++;
+    out[0] = 'C'; out[1] = ':'; out[2] = '/';
+    size_t n = strlen(p);
+    if (n + 4 > cap) n = cap - 4;
+    memcpy(out + 3, p, n);
+    out[3 + n] = 0;
+}
+
+static void afs_norm_cpath(const char *path, char *out, size_t cap) {
+    posix_to_afs_path(path, out, cap);
+}
+
+static void posix_ensure_runtime_dir(const char *path) {
+    if (!path || !path[0]) return;
+    char canon[192];
+    posix_canon_path(path, canon, sizeof(canon));
+    if (strcmp(canon, "/tmp") == 0 || strncmp(canon, "/tmp/", 5) == 0) {
+        if (!afs_find_handle("C:/tmp/")) afs_ensure_dir("C:/tmp");
+    } else if (strcmp(canon, "/run") == 0 || strcmp(canon, "/run/user") == 0 ||
+               strcmp(canon, "/run/user/1000") == 0 || strncmp(canon, "/run/", 5) == 0) {
+        if (!afs_find_handle("C:/run/user/1000/")) afs_ensure_dir("C:/run/user/1000");
+    } else if (strcmp(canon, "/dev/shm") == 0 || strncmp(canon, "/dev/shm/", 9) == 0) {
+        if (!afs_find_handle("C:/dev_shm/")) afs_ensure_dir("C:/dev_shm");
+    }
+}
+
+static uint32_t afs_handle_size(void *h) {
+    if (!h) return 0;
+    asi_stat_t st;
+    memset(&st, 0, sizeof(st));
+    if (afs_stat_handle(h, &st) != 0) return 0;
+    return st.size;
+}
+
+static void *afs_lookup_raw(const char *path) {
+    char cpath[256];
+    posix_to_afs_path(path, cpath, sizeof(cpath));
+    void *h = afs_find_handle(cpath);
+    if (h) return h;
+    size_t cn = strlen(cpath);
+    if (cn > 0 && cpath[cn - 1] != '/' && cn + 2 <= sizeof(cpath)) {
+        cpath[cn] = '/';
+        cpath[cn + 1] = 0;
+        h = afs_find_handle(cpath);
+        if (h) return h;
+    }
+    h = afs_find_handle(path);
+    if (h) return h;
+    const char *p = (path[0] == '/') ? path + 1 : path;
+    return afs_find_handle(p);
+}
+
+static int afs_apply_symlink(void *lh, const char *link_canon, const asi_stat_t *lst,
+                             const char *suffix, char *out, size_t cap) {
+    char target[256];
+    if (!lh || !lst || lst->size == 0 || lst->size >= sizeof(target)) return -ENOENT;
+    uint32_t got = afs_read_handle(lh, target, lst->size);
+    if (got != lst->size) return -EIO;
+    target[got] = 0;
+
+    char combined[512];
+    if (target[0] == '/') {
+        strncpy(combined, target, sizeof(combined) - 1);
+        combined[sizeof(combined) - 1] = 0;
+    } else {
+        const char *slash = 0;
+        for (const char *q = link_canon; *q; q++) {
+            if (*q == '/') slash = q;
+        }
+        size_t plen = slash ? (size_t)(slash - link_canon) : 0;
+        if (plen == 0) {
+            combined[0] = '/';
+            combined[1] = 0;
+        } else {
+            if (plen >= sizeof(combined) - 2) return -ENAMETOOLONG;
+            memcpy(combined, link_canon, plen);
+            combined[plen] = '/';
+            combined[plen + 1] = 0;
+        }
+        size_t cl = strlen(combined);
+        size_t tl = strlen(target);
+        if (cl + tl >= sizeof(combined)) return -ENAMETOOLONG;
+        memcpy(combined + cl, target, tl + 1);
+    }
+
+    if (suffix && suffix[0]) {
+        size_t cl = strlen(combined);
+        size_t sl = strlen(suffix);
+        if (cl + sl + 2 >= sizeof(combined)) return -ENAMETOOLONG;
+        if (cl > 0 && combined[cl - 1] != '/' && suffix[0] != '/')
+            combined[cl++] = '/';
+        memcpy(combined + cl, suffix, sl + 1);
+    }
+    posix_canon_path(combined, out, cap);
+    return 0;
+}
+
+void *posix_afs_lookup(const char *posix_path, int follow_last,
+                       char *resolved_out, size_t resolved_cap,
+                       asi_stat_t *st_out, int *err_out) {
+    if (err_out) *err_out = -ENOENT;
+    if (!posix_path || !posix_path[0]) return 0;
+
+    char cur[256];
+    posix_canon_path(posix_path, cur, sizeof(cur));
+
+    for (int hop = 0; hop < 16; hop++) {
+        void *h = afs_lookup_raw(cur);
+        if (h) {
+            asi_stat_t ast;
+            memset(&ast, 0, sizeof(ast));
+            if (afs_stat_handle(h, &ast) == 0 && (ast.mode & AFS_MODE_SYMLINK)) {
+                if (!follow_last) {
+                    if (resolved_out && resolved_cap) {
+                        strncpy(resolved_out, cur, resolved_cap - 1);
+                        resolved_out[resolved_cap - 1] = 0;
+                    }
+                    if (st_out) *st_out = ast;
+                    if (err_out) *err_out = 0;
+                    return h;
+                }
+                char next[256];
+                int rc = afs_apply_symlink(h, cur, &ast, 0, next, sizeof(next));
+                if (rc != 0) {
+                    if (err_out) *err_out = rc;
+                    return 0;
+                }
+                memcpy(cur, next, sizeof(cur));
+                continue;
+            }
+            if (resolved_out && resolved_cap) {
+                strncpy(resolved_out, cur, resolved_cap - 1);
+                resolved_out[resolved_cap - 1] = 0;
+            }
+            if (st_out) *st_out = ast;
+            if (err_out) *err_out = 0;
+            return h;
+        }
+
+        int expanded = 0;
+        for (size_t i = 1; cur[i]; i++) {
+            if (cur[i] != '/') continue;
+            char pref[256];
+            memcpy(pref, cur, i);
+            pref[i] = 0;
+            void *ph = afs_lookup_raw(pref);
+            if (!ph) continue;
+            asi_stat_t past;
+            memset(&past, 0, sizeof(past));
+            if (afs_stat_handle(ph, &past) == 0 && (past.mode & AFS_MODE_SYMLINK)) {
+                char next[256];
+                int rc = afs_apply_symlink(ph, pref, &past, cur + i + 1, next, sizeof(next));
+                if (rc != 0) {
+                    if (err_out) *err_out = rc;
+                    return 0;
+                }
+                memcpy(cur, next, sizeof(cur));
+                expanded = 1;
+                break;
+            }
+        }
+        if (!expanded) {
+            if (resolved_out && resolved_cap) {
+                strncpy(resolved_out, cur, resolved_cap - 1);
+                resolved_out[resolved_cap - 1] = 0;
+            }
+            if (err_out) *err_out = -ENOENT;
+            return 0;
+        }
+    }
+
+    if (err_out) *err_out = -ELOOP;
+    return 0;
+}
+
+static void *afs_lookup_path(const char *path) {
+    return posix_afs_lookup(path, 1, 0, 0, 0, 0);
+}
+
+static void build_resolv_conf(void) {
+    uint8_t *d = ipv4_config.dns_server;
+    int n = 0;
+    const char *pre = "nameserver ";
+    while (*pre) s_resolv_buf[n++] = *pre++;
+    for (int i = 0; i < 4; i++) {
+        uint8_t v = d[i];
+        char tmp[4]; int ti = 0;
+        if (v == 0) tmp[ti++] = '0';
+        else { while (v) { tmp[ti++] = (char)('0' + (v % 10)); v /= 10; } }
+        while (ti--) s_resolv_buf[n++] = tmp[ti];
+        if (i < 3) s_resolv_buf[n++] = '.';
+    }
+    s_resolv_buf[n++] = '\n';
+    s_resolv_buf[n] = 0;
+}
+
 static int posix_ci_prefix(const char *path, const char *pref) {
     size_t i = 0;
     for (; pref[i]; i++) {
@@ -429,7 +656,36 @@ static int posix_path_is_sensitive(const char *resolved, char *canon_out, size_t
     return 0;
 }
 
+static const char s_meminfo_buf[] =
+    "MemTotal:        4194304 kB\n"
+    "MemFree:         3145728 kB\n"
+    "MemAvailable:    3145728 kB\n"
+    "Buffers:           65536 kB\n"
+    "Cached:           262144 kB\n";
+
 /* ---- openat / close ---- */
+static int parse_proc_self_fd(posix_proc_t *p, const char *path) {
+    const char *rest = 0;
+    if (strncmp(path, "/proc/self/fd/", 14) == 0) {
+        rest = path + 14;
+    } else if (p && strncmp(path, "/proc/", 6) == 0) {
+        const char *q = path + 6;
+        uint32_t pid = 0;
+        if (*q >= '0' && *q <= '9') {
+            while (*q >= '0' && *q <= '9') { pid = pid * 10u + (uint32_t)(*q - '0'); q++; }
+            if ((int)pid == p->pid && strncmp(q, "/fd/", 4) == 0) rest = q + 4;
+        }
+    }
+    if (!rest || *rest < '0' || *rest > '9') return -1;
+    int fd = 0;
+    while (*rest >= '0' && *rest <= '9') {
+        if (fd > 100000) return -1;
+        fd = fd * 10 + (*rest - '0');
+        rest++;
+    }
+    return (*rest == 0) ? fd : -1;
+}
+
 int64_t posix_sys_openat(posix_proc_t *p, int dirfd, uint64_t path_va, int flags, uint32_t mode) {
     (void)mode;
     char raw[192], path[192];
@@ -514,24 +770,94 @@ int64_t posix_sys_openat(posix_proc_t *p, int dirfd, uint64_t path_va, int flags
         if (fd < 0) posix_file_unref(f);
         return fd;
     }
+    if (strcmp(path, "/proc/meminfo") == 0) {
+        posix_file_t *f = posix_file_alloc(PFD_VFILE);
+        if (!f) return -ENFILE;
+        f->flags = (uint32_t)flags;
+        f->vdata = s_meminfo_buf;
+        f->vlen  = (uint32_t)(sizeof(s_meminfo_buf) - 1);
+        strncpy(f->path, path, sizeof(f->path) - 1);
+        int fd = posix_fd_install(p, f, fd_flags);
+        if (fd < 0) posix_file_unref(f);
+        return fd;
+    }
+    {
+        int pfd = parse_proc_self_fd(p, path);
+        if (pfd >= 0) {
+            posix_file_t *orig = posix_fd_get(p, pfd);
+            if (!orig) return -ENOENT;
+            int acc = flags & O_ACCMODE;
+            if (orig->kind == PFD_SHM) {
+                if (acc == O_WRONLY || acc == O_RDWR) {
+                    if ((orig->flags & O_ACCMODE) == O_RDONLY) return -EACCES;
+                    uint32_t seals = 0;
+                    if (posix_shm_get_seals(orig->obj_id, &seals) == 0 && (seals & F_SEAL_WRITE))
+                        return -EPERM;
+                }
+                posix_file_t *f = posix_file_alloc(PFD_SHM);
+                if (!f) return -ENFILE;
+                if (posix_shm_ref(orig->obj_id) != 0) { posix_file_unref(f); return -EBADF; }
+                f->obj_id = orig->obj_id;
+                f->flags = (uint32_t)flags;
+                if (orig->path[0]) strncpy(f->path, orig->path, sizeof(f->path) - 1);
+                int fd = posix_fd_install(p, f, fd_flags);
+                if (fd < 0) posix_file_unref(f);
+                return fd;
+            }
+            if (orig->kind == PFD_DEVNULL || orig->kind == PFD_URANDOM) {
+                posix_file_t *f = posix_file_alloc(orig->kind);
+                if (!f) return -ENFILE;
+                f->flags = (uint32_t)flags;
+                int fd = posix_fd_install(p, f, fd_flags);
+                if (fd < 0) posix_file_unref(f);
+                return fd;
+            }
+            if (orig->kind == PFD_AFS && orig->path[0]) {
+                strncpy(path, orig->path, sizeof(path) - 1);
+                path[sizeof(path) - 1] = 0;
+            } else {
+                posix_file_ref(orig);
+                int fd = posix_fd_install(p, orig, fd_flags);
+                if (fd < 0) posix_file_unref(orig);
+                return fd;
+            }
+        }
+    }
 
-    void *h = afs_lookup_path(path);
-    if (h && (flags & O_CREAT) && (flags & O_EXCL)) {
+    posix_ensure_runtime_dir(path);
+
+    char resolved[256];
+    asi_stat_t ast;
+    int lerr = 0;
+    void *h_nf = posix_afs_lookup(path, 0, resolved, sizeof(resolved), &ast, &lerr);
+    if (lerr == -ELOOP) return -ELOOP;
+    if (h_nf && (flags & O_CREAT) && (flags & O_EXCL)) {
         return -EEXIST;
     }
+    if (h_nf && (ast.mode & AFS_MODE_SYMLINK) && (flags & O_NOFOLLOW)) {
+        return -ELOOP;
+    }
+
+    void *h = (h_nf && !(ast.mode & AFS_MODE_SYMLINK))
+              ? h_nf
+              : posix_afs_lookup(path, 1, resolved, sizeof(resolved), &ast, &lerr);
+    if (lerr == -ELOOP) return -ELOOP;
     if (h) {
         int acc = flags & O_ACCMODE;
         if (acc == O_WRONLY || acc == O_RDWR || (flags & O_TRUNC)) {
-            asi_stat_t pst;
-            memset(&pst, 0, sizeof(pst));
-            if (afs_stat_handle(h, &pst) == 0 && (pst.mode & AFS_MODE_PROTECTED))
+            if (ast.mode & AFS_MODE_PROTECTED)
                 return -EPERM;
         }
     }
     if (!h && (flags & O_CREAT)) {
-        char cpath[208];
-        afs_norm_cpath(path, cpath, sizeof(cpath));
+        char cpath[256];
+        afs_norm_cpath(resolved[0] ? resolved : path, cpath, sizeof(cpath));
         h = afs_create_handle(cpath);
+        if (h) {
+            afs_write_handle(h, "", 0);
+            memset(&ast, 0, sizeof(ast));
+            afs_stat_handle(h, &ast);
+        }
     }
     if (!h) return -ENOENT;
     if ((flags & O_TRUNC) && ((flags & O_ACCMODE) != O_RDONLY)) {
@@ -540,14 +866,11 @@ int64_t posix_sys_openat(posix_proc_t *p, int dirfd, uint64_t path_va, int flags
 
     posix_file_t *f = posix_file_alloc(PFD_AFS);
     if (!f) return -ENFILE;
-    asi_stat_t ast;
-    memset(&ast, 0, sizeof(ast));
-    if (afs_stat_handle(h, &ast) == 0)
-        f->is_dir = ast.is_dir ? 1 : 0;
+    f->is_dir = ast.is_dir ? 1 : 0;
     f->flags = (uint32_t)flags;
     f->afs_handle = h;
     f->offset = (flags & O_APPEND) ? afs_handle_size(h) : 0;
-    strncpy(f->path, path, sizeof(f->path) - 1);
+    strncpy(f->path, resolved[0] ? resolved : path, sizeof(f->path) - 1);
 
     int fd = posix_fd_install(p, f, fd_flags);
     if (fd < 0) posix_file_unref(f);
@@ -736,6 +1059,10 @@ static int64_t file_read_kbuf(posix_file_t *f, uint8_t *kbuf, uint64_t len) {
             sched_irq_restore(fl);
         }
     }
+    case PFD_INOTIFY:
+        if (f->flags & O_NONBLOCK) return -EAGAIN;
+        sched_sleep_ms(50);
+        return -EINTR;
     default:
         return -EBADF;
     }
@@ -788,6 +1115,11 @@ static int64_t file_write_kbuf(posix_file_t *f, const uint8_t *kbuf, uint64_t le
     case PFD_SOCK_UNIX:
         return posix_sock_write(f, kbuf, len, 0);
     case PFD_SHM: {
+        if ((f->flags & O_ACCMODE) == O_RDONLY)
+            return -EBADF;
+        uint32_t seals = 0;
+        if (posix_shm_get_seals(f->obj_id, &seals) == 0 && (seals & F_SEAL_WRITE))
+            return -EPERM;
         uint64_t end = f->offset + len;
         if (end > posix_shm_size(f->obj_id)) {
             int rc = posix_shm_resize(f->obj_id, end);
@@ -878,7 +1210,8 @@ static int file_is_nonseekable(posix_file_t *f) {
            f->kind == PFD_PIPE_R || f->kind == PFD_PIPE_W ||
            f->kind == PFD_SOCK_INET || f->kind == PFD_SOCK_UNIX ||
            f->kind == PFD_CONSOLE || f->kind == PFD_EPOLL ||
-           f->kind == PFD_EVENTFD || f->kind == PFD_GFX;
+           f->kind == PFD_EVENTFD || f->kind == PFD_GFX ||
+           f->kind == PFD_INOTIFY;
 }
 
 int64_t posix_sys_pread64(posix_proc_t *p, int fd, uint64_t buf_va, uint64_t len, int64_t off) {
@@ -988,6 +1321,15 @@ int64_t posix_sys_pwrite64(posix_proc_t *p, int fd, uint64_t buf_va, uint64_t le
         }
         break;
     case PFD_SHM: {
+        if ((f->flags & O_ACCMODE) == O_RDONLY) {
+            n = -EBADF;
+            break;
+        }
+        uint32_t seals = 0;
+        if (posix_shm_get_seals(f->obj_id, &seals) == 0 && (seals & F_SEAL_WRITE)) {
+            n = -EPERM;
+            break;
+        }
         uint64_t end = uoff + len;
         if (end > posix_shm_size(f->obj_id)) {
             int rc = posix_shm_resize(f->obj_id, end);
@@ -1048,6 +1390,109 @@ int64_t posix_sys_writev(posix_proc_t *p, int fd, uint64_t iov_va, int iovcnt) {
     return total;
 }
 
+int64_t posix_sys_preadv(posix_proc_t *p, int fd, uint64_t iov_va, int iovcnt, int64_t off) {
+    if (off < 0) return -EINVAL;
+    if (iovcnt <= 0 || iovcnt > 64) return -EINVAL;
+    int64_t total = 0;
+    int64_t cur = off;
+    for (int i = 0; i < iovcnt; i++) {
+        posix_iovec_t iov;
+        if (posix_ucopy_in(&iov, iov_va + (uint64_t)i * sizeof(iov), sizeof(iov)) < 0)
+            return total ? total : -EFAULT;
+        if (iov.iov_len == 0) continue;
+        int64_t n = posix_sys_pread64(p, fd, (uint64_t)(uintptr_t)iov.iov_base, iov.iov_len, cur);
+        if (n < 0) return total ? total : n;
+        total += n;
+        cur += n;
+        if ((uint64_t)n < iov.iov_len) break;
+    }
+    return total;
+}
+
+int64_t posix_sys_pwritev(posix_proc_t *p, int fd, uint64_t iov_va, int iovcnt, int64_t off) {
+    if (off < 0) return -EINVAL;
+    if (iovcnt <= 0 || iovcnt > 64) return -EINVAL;
+    int64_t total = 0;
+    int64_t cur = off;
+    for (int i = 0; i < iovcnt; i++) {
+        posix_iovec_t iov;
+        if (posix_ucopy_in(&iov, iov_va + (uint64_t)i * sizeof(iov), sizeof(iov)) < 0)
+            return total ? total : -EFAULT;
+        if (iov.iov_len == 0) continue;
+        int64_t n = posix_sys_pwrite64(p, fd, (uint64_t)(uintptr_t)iov.iov_base, iov.iov_len, cur);
+        if (n < 0) return total ? total : n;
+        total += n;
+        cur += n;
+        if ((uint64_t)n < iov.iov_len) break;
+    }
+    return total;
+}
+
+int64_t posix_sys_sendfile(posix_proc_t *p, int out_fd, int in_fd, uint64_t off_va, uint64_t count) {
+    posix_file_t *in_f = posix_fd_get(p, in_fd);
+    posix_file_t *out_f = posix_fd_get(p, out_fd);
+    if (!in_f || !out_f) return -EBADF;
+    if (count == 0) return 0;
+    int64_t off = 0;
+    if (off_va) {
+        if (posix_ucopy_in(&off, off_va, sizeof(off)) < 0) return -EFAULT;
+        if (off < 0) return -EINVAL;
+    }
+    uint8_t *kbuf = (uint8_t *)kmalloc(16384);
+    if (!kbuf) return -ENOMEM;
+    uint64_t done = 0;
+    int64_t res = 0;
+    while (done < count) {
+        uint64_t ch = count - done;
+        if (ch > 16384ull) ch = 16384ull;
+        int64_t nr;
+        if (off_va) {
+            if (in_f->kind == PFD_AFS && in_f->afs_handle) {
+                if ((uint64_t)off > 0xFFFFFFFFull) { nr = 0; }
+                else {
+                    int r = afs_read_at(in_f->afs_handle, kbuf, (uint32_t)ch, (uint32_t)off);
+                    nr = r < 0 ? -EIO : (int64_t)r;
+                }
+            } else if (in_f->kind == PFD_SHM) {
+                uint64_t sz = posix_shm_size(in_f->obj_id);
+                if ((uint64_t)off >= sz) nr = 0;
+                else {
+                    uint64_t avail = sz - (uint64_t)off;
+                    if (avail > ch) avail = ch;
+                    uint64_t d = 0;
+                    while (d < avail) {
+                        uint64_t pos = (uint64_t)off + d;
+                        uint64_t pa = posix_shm_frame(in_f->obj_id, pos >> 12);
+                        if (!pa) break;
+                        uint64_t poff = pos & 0xFFFull;
+                        uint64_t c2 = 0x1000ull - poff;
+                        if (c2 > avail - d) c2 = avail - d;
+                        memcpy(kbuf + d, (const void *)(uintptr_t)(pa + poff), (size_t)c2);
+                        d += c2;
+                    }
+                    nr = (int64_t)d;
+                }
+            } else {
+                nr = file_read_kbuf(in_f, kbuf, ch);
+            }
+        } else {
+            nr = file_read_kbuf(in_f, kbuf, ch);
+        }
+        if (nr < 0) { res = done ? (int64_t)done : nr; break; }
+        if (nr == 0) break;
+        int64_t nw = file_write_kbuf(out_f, kbuf, (uint64_t)nr);
+        if (nw < 0) { res = done ? (int64_t)done : nw; break; }
+        done += (uint64_t)nw;
+        if (off_va) off += nw;
+        if (nw < nr) break;
+    }
+    kfree(kbuf);
+    if (off_va && done > 0) {
+        if (posix_ucopy_out(off_va, &off, sizeof(off)) < 0) return -EFAULT;
+    }
+    return res < 0 ? res : (int64_t)done;
+}
+
 /* ---- lseek / stat / fstat ---- */
 int64_t posix_sys_lseek(posix_proc_t *p, int fd, int64_t off, int whence) {
     posix_file_t *f = posix_fd_get(p, fd);
@@ -1094,6 +1539,7 @@ static void fill_stat_for_file(posix_file_t *f, posix_stat_t *st) {
         int sid = (f->kind == PFD_GFX) ? posix_gfx_shm_id(f->obj_id) : f->obj_id;
         st->st_size = (int64_t)posix_shm_size(sid);
     } else if (f->kind == PFD_AFS && f->afs_handle) {
+        st->st_ino = (uint64_t)(uintptr_t)f->afs_handle;
         asi_stat_t ast;
         memset(&ast, 0, sizeof(ast));
         if (afs_stat_handle(f->afs_handle, &ast) == 0) {
@@ -1132,7 +1578,14 @@ int64_t posix_sys_newfstatat(posix_proc_t *p, int dirfd, uint64_t path_va, uint6
     memset(&st, 0, sizeof(st));
     st.st_dev = 1; st.st_nlink = 1; st.st_blksize = 4096;
 
-    if (strcmp(path, "/") == 0 || strcmp(path, "/etc") == 0 || strcmp(path, "/dev") == 0) {
+    posix_ensure_runtime_dir(path);
+    char canon[192];
+    posix_canon_path(path, canon, sizeof(canon));
+
+    if (strcmp(canon, "/") == 0 || strcmp(canon, "/etc") == 0 || strcmp(canon, "/dev") == 0 ||
+        strcmp(canon, "/tmp") == 0 || strcmp(canon, "/run") == 0 ||
+        strcmp(canon, "/run/user") == 0 || strcmp(canon, "/run/user/1000") == 0 ||
+        strcmp(canon, "/dev/shm") == 0) {
         st.st_mode = S_IFDIR | 0755u;
     } else if (strcmp(path, "/etc/resolv.conf") == 0) {
         build_resolv_conf();
@@ -1145,14 +1598,18 @@ int64_t posix_sys_newfstatat(posix_proc_t *p, int dirfd, uint64_t path_va, uint6
                dsp_is_path(path)) {
         st.st_mode = S_IFCHR | 0666u;
     } else {
-        void *h = afs_lookup_path(path);
-        if (!h) return -ENOENT;
+        int follow = (flags & AT_SYMLINK_NOFOLLOW) ? 0 : 1;
         asi_stat_t ast;
-        memset(&ast, 0, sizeof(ast));
-        int ok = (afs_stat_handle(h, &ast) == 0);
-        int is_dir = (ok && ast.is_dir);
-        uint32_t perm = (ok && (ast.mode & 07777u)) ? (ast.mode & 07777u) : (is_dir ? 0755u : 0644u);
-        st.st_mode = (is_dir ? S_IFDIR : S_IFREG) | perm;
+        int lerr = 0;
+        void *h = posix_afs_lookup(path, follow, 0, 0, &ast, &lerr);
+        if (!h) return (lerr < 0) ? lerr : -ENOENT;
+        if (ast.mode & AFS_MODE_SYMLINK) {
+            st.st_mode = S_IFLNK | 0777u;
+        } else {
+            int is_dir = ast.is_dir ? 1 : 0;
+            uint32_t perm = (ast.mode & 07777u) ? (ast.mode & 07777u) : (is_dir ? 0755u : 0644u);
+            st.st_mode = (is_dir ? S_IFDIR : S_IFREG) | perm;
+        }
         st.st_uid  = ast.uid;
         st.st_gid  = ast.gid;
         st.st_size = (int64_t)ast.size;
@@ -1276,6 +1733,25 @@ int64_t posix_sys_fcntl(posix_proc_t *p, int fd, int cmd, uint64_t arg) {
     case F_SETFL:
         f->flags = (f->flags & O_ACCMODE) | ((uint32_t)arg & (O_NONBLOCK | O_APPEND));
         return 0;
+    case F_GETLK: {
+        posix_flock_t flk;
+        if (!arg || posix_ucopy_in(&flk, arg, sizeof(flk)) < 0) return -EFAULT;
+        flk.l_type = F_UNLCK;
+        if (posix_ucopy_out(arg, &flk, sizeof(flk)) < 0) return -EFAULT;
+        return 0;
+    }
+    case F_SETLK:
+    case F_SETLKW:
+        return 0;
+    case F_ADD_SEALS:
+        if (f->kind != PFD_SHM) return -EINVAL;
+        return posix_shm_add_seals(f->obj_id, (uint32_t)arg);
+    case F_GET_SEALS: {
+        if (f->kind != PFD_SHM) return -EINVAL;
+        uint32_t seals = 0;
+        int rc = posix_shm_get_seals(f->obj_id, &seals);
+        return (rc < 0) ? rc : (int64_t)seals;
+    }
     default:
         return 0;
     }
@@ -1321,6 +1797,8 @@ uint32_t posix_file_poll_mask(posix_file_t *f) {
         if (s_efds[f->obj_id].counter < (~0ull - 1ull)) m |= POLLOUT;
         return m;
     }
+    case PFD_INOTIFY:
+        return 0;
     default:
         return POLLNVAL;
     }
@@ -1563,13 +2041,15 @@ int64_t posix_sys_getrandom(uint64_t buf_va, uint64_t len, uint32_t flags) {
 int64_t posix_sys_memfd_create(posix_proc_t *p, uint64_t name_va, uint32_t flags) {
     char name[64];
     if (name_va) posix_ucstr_in(name, sizeof(name), name_va);
+    if (flags & ~(MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL | MFD_EXEC)) return -EINVAL;
     int sid = posix_shm_create(0);
     if (sid < 0) return sid;
+    posix_shm_init_sealing(sid, (flags & MFD_ALLOW_SEALING) ? 1 : 0);
     posix_file_t *f = posix_file_alloc(PFD_SHM);
     if (!f) { posix_shm_unref(sid); return -ENFILE; }
     f->obj_id = sid;
     f->flags = O_RDWR;
-    int fd = posix_fd_install(p, f, (flags & 1u) ? FD_CLOEXEC : 0);
+    int fd = posix_fd_install(p, f, (flags & MFD_CLOEXEC) ? FD_CLOEXEC : 0);
     if (fd < 0) posix_file_unref(f);
     return fd;
 }
@@ -1584,6 +2064,32 @@ int64_t posix_sys_ftruncate(posix_proc_t *p, int fd, int64_t len) {
         return afs_truncate_handle(f->afs_handle, (uint32_t)len) == 0 ? 0 : -EIO;
     }
     return -EINVAL;
+}
+
+int64_t posix_sys_fallocate(posix_proc_t *p, int fd, int mode, int64_t offset, int64_t len) {
+    if (offset < 0 || len <= 0) return -EINVAL;
+    if ((uint64_t)offset > 0x7FFFFFFFFFFFFFFFull - (uint64_t)len) return -EINVAL;
+    if (mode != 0) return -EOPNOTSUPP;
+    posix_file_t *f = posix_fd_get(p, fd);
+    if (!f) return -EBADF;
+    uint64_t end = (uint64_t)offset + (uint64_t)len;
+    if (f->kind == PFD_SHM) {
+        int rc = posix_shm_ref(f->obj_id);
+        if (rc < 0) return rc;
+        uint64_t cur = posix_shm_size(f->obj_id);
+        int64_t res = (end > cur) ? posix_shm_resize(f->obj_id, end) : 0;
+        posix_shm_unref(f->obj_id);
+        return res;
+    }
+    if (f->kind == PFD_AFS && f->afs_handle) {
+        uint64_t cur = afs_handle_size(f->afs_handle);
+        if (end > cur) {
+            if (end > 0xFFFFFFFFull) return -ENOSPC;
+            return afs_truncate_handle(f->afs_handle, (uint32_t)end) == 0 ? 0 : -EIO;
+        }
+        return 0;
+    }
+    return -EOPNOTSUPP;
 }
 
 int64_t posix_sys_getcwd(posix_proc_t *p, uint64_t buf_va, uint64_t size) {
@@ -1614,6 +2120,7 @@ int64_t posix_sys_mkdirat(posix_proc_t *p, int dirfd, uint64_t path_va, uint32_t
                 return -EACCES;
         }
     }
+    posix_ensure_runtime_dir(path);
     afs_norm_cpath(path, cpath, sizeof(cpath));
     afs_ensure_dir(cpath);
     return 0;
@@ -1621,7 +2128,7 @@ int64_t posix_sys_mkdirat(posix_proc_t *p, int dirfd, uint64_t path_va, uint32_t
 
 int64_t posix_sys_unlinkat(posix_proc_t *p, int dirfd, uint64_t path_va, int flags) {
     (void)flags;
-    char raw[192], path[192], cpath[208];
+    char raw[192], path[192], resolved[256], cpath[256];
     if (posix_ucstr_in(raw, sizeof(raw), path_va) < 0) return -EFAULT;
     resolve_path_at(p, dirfd, raw, path, sizeof(path));
     if (p && !p->is_system && sec_strict_is_enabled()) {
@@ -1631,9 +2138,12 @@ int64_t posix_sys_unlinkat(posix_proc_t *p, int dirfd, uint64_t path_va, int fla
                 return -EACCES;
         }
     }
-    afs_norm_cpath(path, cpath, sizeof(cpath));
-    const char *ap = (path[0] == '/') ? path + 1 : path;
-    if (afs_is_protected(cpath) || afs_is_protected(ap) || afs_is_protected(path))
+    int lerr = 0;
+    (void)posix_afs_lookup(path, 0, resolved, sizeof(resolved), 0, &lerr);
+    const char *use_p = resolved[0] ? resolved : path;
+    afs_norm_cpath(use_p, cpath, sizeof(cpath));
+    const char *ap = (use_p[0] == '/') ? use_p + 1 : use_p;
+    if (afs_is_protected(cpath) || afs_is_protected(ap) || afs_is_protected(use_p))
         return -EPERM;
     if (afs_remove(cpath) == 0) return 0;
     return afs_remove(ap) == 0 ? 0 : -ENOENT;
@@ -1709,7 +2219,20 @@ int64_t posix_sys_getdents64(posix_proc_t *p, int fd, uint64_t dirp_va, uint64_t
         d->d_ino    = (uint64_t)(idx + 2);
         d->d_off    = (int64_t)(idx + 1);
         d->d_reclen = reclen;
-        d->d_type   = is_dir ? 4u /* DT_DIR */ : 8u /* DT_REG */;
+        uint8_t dtype = is_dir ? 4u /* DT_DIR */ : 8u /* DT_REG */;
+        if (!is_dir) {
+            char ep[256];
+            size_t dl = strlen(dir_arg);
+            if (dl + 1 + nlen < sizeof(ep)) {
+                memcpy(ep, dir_arg, dl);
+                if (dl > 0 && ep[dl - 1] != '/') ep[dl++] = '/';
+                memcpy(ep + dl, name, nlen + 1);
+                asi_stat_t est;
+                if (afs_stat(ep, &est) == 0 && (est.mode & AFS_MODE_SYMLINK))
+                    dtype = 10u; /* DT_LNK */
+            }
+        }
+        d->d_type   = dtype;
         memcpy(d->d_name, name, nlen + 1);
 
         if (posix_ucopy_out(dirp_va + written, ent, reclen) < 0)
@@ -1723,15 +2246,128 @@ int64_t posix_sys_getdents64(posix_proc_t *p, int fd, uint64_t dirp_va, uint64_t
 
 int64_t posix_sys_access(posix_proc_t *p, int dirfd, uint64_t path_va, int mode) {
     (void)mode;
-    char raw[192], path[192];
+    char raw[192], path[192], canon[192];
     if (posix_ucstr_in(raw, sizeof(raw), path_va) < 0) return -EFAULT;
     resolve_path_at(p, dirfd, raw, path, sizeof(path));
-    if (strcmp(path, "/") == 0 || strcmp(path, "/etc") == 0 || strcmp(path, "/dev") == 0 ||
+    posix_ensure_runtime_dir(path);
+    posix_canon_path(path, canon, sizeof(canon));
+    if (strcmp(canon, "/") == 0 || strcmp(canon, "/etc") == 0 || strcmp(canon, "/dev") == 0 ||
+        strcmp(canon, "/tmp") == 0 || strcmp(canon, "/run") == 0 ||
+        strcmp(canon, "/run/user") == 0 || strcmp(canon, "/run/user/1000") == 0 ||
+        strcmp(canon, "/dev/shm") == 0 ||
         strcmp(path, "/etc/resolv.conf") == 0 ||
         strcmp(path, "/etc/hosts") == 0 || strcmp(path, "/dev/null") == 0 ||
+        strcmp(path, "/proc/meminfo") == 0 ||
         dsp_is_path(path))
         return 0;
     return afs_lookup_path(path) ? 0 : -ENOENT;
+}
+
+int64_t posix_sys_symlinkat(posix_proc_t *p, uint64_t target_va, int dirfd, uint64_t linkpath_va) {
+    char target[256], raw[192], path[192], resolved[256], cpath[256];
+    if (posix_ucstr_in(target, sizeof(target), target_va) < 0) return -EFAULT;
+    if (posix_ucstr_in(raw, sizeof(raw), linkpath_va) < 0) return -EFAULT;
+    if (!target[0] || !raw[0]) return -ENOENT;
+    resolve_path_at(p, dirfd, raw, path, sizeof(path));
+
+    if (p && !p->is_system && sec_strict_is_enabled()) {
+        char canon[192];
+        if (posix_path_is_sensitive(path, canon, sizeof(canon))) {
+            if (sec_consent_gate_proc(p, SEC_T_PATH, canon) != 0)
+                return -EACCES;
+        }
+    }
+
+    posix_ensure_runtime_dir(path);
+    int lerr = 0;
+    void *existing = posix_afs_lookup(path, 0, resolved, sizeof(resolved), 0, &lerr);
+    if (lerr == -ELOOP) return -ELOOP;
+    if (existing) return -EEXIST;
+
+    afs_norm_cpath(resolved[0] ? resolved : path, cpath, sizeof(cpath));
+    void *h = afs_create_handle(cpath);
+    if (!h) return -EIO;
+    uint32_t tlen = (uint32_t)strlen(target);
+    if (afs_write_handle(h, target, tlen) != 0) {
+        afs_remove(cpath);
+        return -EIO;
+    }
+    if (afs_set_symlink_handle(h, 1) != 0) {
+        afs_remove(cpath);
+        return -EIO;
+    }
+    return 0;
+}
+
+int64_t posix_sys_linkat(posix_proc_t *p, int olddirfd, uint64_t oldpath_va,
+                         int newdirfd, uint64_t newpath_va, int flags) {
+    char raw_old[192], raw_new[192], oldpath[192], newpath[192];
+    char old_res[256], new_res[256], new_cpath[256];
+    if (posix_ucstr_in(raw_old, sizeof(raw_old), oldpath_va) < 0) return -EFAULT;
+    if (posix_ucstr_in(raw_new, sizeof(raw_new), newpath_va) < 0) return -EFAULT;
+    if (!raw_old[0] || !raw_new[0]) return -ENOENT;
+    resolve_path_at(p, olddirfd, raw_old, oldpath, sizeof(oldpath));
+    resolve_path_at(p, newdirfd, raw_new, newpath, sizeof(newpath));
+
+    if (p && !p->is_system && sec_strict_is_enabled()) {
+        char canon[192];
+        if (posix_path_is_sensitive(newpath, canon, sizeof(canon))) {
+            if (sec_consent_gate_proc(p, SEC_T_PATH, canon) != 0)
+                return -EACCES;
+        }
+    }
+
+    int follow = (flags & 0x400 /* AT_SYMLINK_FOLLOW */) ? 1 : 0;
+    asi_stat_t old_ast;
+    int lerr = 0;
+    void *h_old = posix_afs_lookup(oldpath, follow, old_res, sizeof(old_res), &old_ast, &lerr);
+    if (!h_old) return (lerr < 0) ? lerr : -ENOENT;
+    if (old_ast.is_dir) return -EPERM;
+
+    posix_ensure_runtime_dir(newpath);
+    lerr = 0;
+    void *existing = posix_afs_lookup(newpath, 0, new_res, sizeof(new_res), 0, &lerr);
+    if (lerr == -ELOOP) return -ELOOP;
+    if (existing) return -EEXIST;
+
+    afs_norm_cpath(new_res[0] ? new_res : newpath, new_cpath, sizeof(new_cpath));
+    void *h_new = afs_create_handle(new_cpath);
+    if (!h_new) return -EIO;
+
+    if (old_ast.mode & AFS_MODE_SYMLINK) {
+        char target[256];
+        uint32_t tlen = old_ast.size;
+        if (tlen >= sizeof(target)) tlen = (uint32_t)(sizeof(target) - 1);
+        uint32_t got = tlen ? afs_read_handle(h_old, target, tlen) : 0;
+        if (afs_write_handle(h_new, target, got) != 0 || afs_set_symlink_handle(h_new, 1) != 0) {
+            afs_remove(new_cpath);
+            return -EIO;
+        }
+        return 0;
+    }
+
+    if (afs_write_handle(h_new, "", 0) != 0) {
+        afs_remove(new_cpath);
+        return -EIO;
+    }
+    if (old_ast.size > 0) {
+        uint8_t *buf = (uint8_t *)kmalloc(16384);
+        if (!buf) { afs_remove(new_cpath); return -ENOMEM; }
+        uint32_t off = 0;
+        while (off < old_ast.size) {
+            uint32_t ch = old_ast.size - off;
+            if (ch > 16384u) ch = 16384u;
+            int r = afs_read_at(h_old, buf, ch, off);
+            if (r <= 0 || afs_write_at(h_new, buf, (uint32_t)r, off) != 0) {
+                kfree(buf);
+                afs_remove(new_cpath);
+                return -EIO;
+            }
+            off += (uint32_t)r;
+        }
+        kfree(buf);
+    }
+    return 0;
 }
 
 int64_t posix_sys_readlinkat(posix_proc_t *p, int dirfd, uint64_t path_va,
@@ -1747,7 +2383,30 @@ int64_t posix_sys_readlinkat(posix_proc_t *p, int dirfd, uint64_t path_va,
         if (posix_ucopy_out(buf_va, exe, n) < 0) return -EFAULT;
         return (int64_t)n;
     }
-    return -EINVAL;
+    {
+        int pfd = parse_proc_self_fd(p, path);
+        if (pfd >= 0) {
+            posix_file_t *f = posix_fd_get(p, pfd);
+            if (!f) return -ENOENT;
+            const char *target = f->path[0] ? f->path : (f->kind == PFD_SHM ? "/memfd:shm" : "/anon_inode:fd");
+            size_t n = strlen(target);
+            if (n > bufsiz) n = (size_t)bufsiz;
+            if (posix_ucopy_out(buf_va, target, n) < 0) return -EFAULT;
+            return (int64_t)n;
+        }
+    }
+    asi_stat_t ast;
+    int lerr = 0;
+    void *h = posix_afs_lookup(path, 0, 0, 0, &ast, &lerr);
+    if (!h) return (lerr < 0) ? lerr : -ENOENT;
+    if (!(ast.mode & AFS_MODE_SYMLINK)) return -EINVAL;
+    char target[256];
+    uint32_t n = ast.size;
+    if (n >= sizeof(target)) n = (uint32_t)(sizeof(target) - 1);
+    uint32_t got = (n > 0) ? afs_read_handle(h, target, n) : 0;
+    if (got > bufsiz) got = (uint32_t)bufsiz;
+    if (got > 0 && posix_ucopy_out(buf_va, target, got) < 0) return -EFAULT;
+    return (int64_t)got;
 }
 
 int64_t posix_sys_eventfd2(posix_proc_t *p, uint32_t initval, int flags) {
@@ -1778,6 +2437,58 @@ int64_t posix_sys_eventfd2(posix_proc_t *p, uint32_t initval, int flags) {
     int fd = posix_fd_install(p, f, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0);
     if (fd < 0) posix_file_unref(f);
     return fd;
+}
+
+int64_t posix_sys_inotify_init1(posix_proc_t *p, int flags) {
+    uint64_t fl = sched_irq_save();
+    spin_lock(&s_inotify_tab_lock);
+    int id = -1;
+    for (int i = 0; i < POSIX_MAX_INOTIFYS; i++) {
+        if (!s_inotifys[i].used) {
+            memset(&s_inotifys[i], 0, sizeof(s_inotifys[i]));
+            s_inotifys[i].used = 1;
+            s_inotifys[i].next_wd = 1;
+            spin_init(&s_inotifys[i].lock);
+            id = i;
+            break;
+        }
+    }
+    spin_unlock(&s_inotify_tab_lock);
+    sched_irq_restore(fl);
+    if (id < 0) return -ENFILE;
+
+    posix_file_t *f = posix_file_alloc(PFD_INOTIFY);
+    if (!f) { s_inotifys[id].used = 0; return -ENFILE; }
+    f->obj_id = id;
+    f->flags = O_RDONLY | ((flags & O_NONBLOCK) ? O_NONBLOCK : 0);
+    int fd = posix_fd_install(p, f, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0);
+    if (fd < 0) posix_file_unref(f);
+    return fd;
+}
+
+int64_t posix_sys_inotify_add_watch(posix_proc_t *p, int fd, uint64_t path_va, uint32_t mask) {
+    (void)mask;
+    posix_file_t *f = posix_fd_get(p, fd);
+    if (!f) return -EBADF;
+    if (f->kind != PFD_INOTIFY || f->obj_id < 0 || f->obj_id >= POSIX_MAX_INOTIFYS)
+        return -EINVAL;
+    char path[192];
+    if (posix_ucstr_in(path, sizeof(path), path_va) < 0) return -EFAULT;
+    pinotify_t *ino = &s_inotifys[f->obj_id];
+    uint64_t fl = sched_irq_save();
+    spin_lock(&ino->lock);
+    int32_t wd = ino->next_wd++;
+    if (ino->next_wd <= 0) ino->next_wd = 1;
+    spin_unlock(&ino->lock);
+    sched_irq_restore(fl);
+    return (int64_t)wd;
+}
+
+int64_t posix_sys_inotify_rm_watch(posix_proc_t *p, int fd, int32_t wd) {
+    posix_file_t *f = posix_fd_get(p, fd);
+    if (!f) return -EBADF;
+    if (f->kind != PFD_INOTIFY || wd < 1) return -EINVAL;
+    return 0;
 }
 
 int64_t posix_sys_statfs(uint64_t buf_va) {
@@ -1905,14 +2616,55 @@ int posix_dsp_selftest(void) {
 int64_t posix_sys_ioctl(posix_proc_t *p, int fd, uint64_t req, uint64_t arg) {
     posix_file_t *f = posix_fd_get(p, fd);
     if (!f) return -EBADF;
-    if (req == 0x5421u /* FIONBIO */) {
+    uint32_t req32 = (uint32_t)req;
+    if (req32 == 0x5421u /* FIONBIO */) {
         int val = 0;
-        if (posix_ucopy_in(&val, arg, 4) < 0) return -EFAULT;
+        if (!arg || posix_ucopy_in(&val, arg, 4) < 0) return -EFAULT;
         if (val) f->flags |= O_NONBLOCK;
         else f->flags &= ~O_NONBLOCK;
         return 0;
     }
-    if (req == 0x5413u /* TIOCGWINSZ */ && f->kind == PFD_CONSOLE) {
+    if (req32 == 0x541Bu /* FIONREAD */) {
+        int avail = 0;
+        switch (f->kind) {
+        case PFD_PIPE_R:
+        case PFD_PIPE_W: {
+            if (f->obj_id < 0 || f->obj_id >= POSIX_MAX_PIPES) return -EBADF;
+            ppipe_t *pp = &s_pipes[f->obj_id];
+            uint64_t fl = sched_irq_save();
+            spin_lock(&pp->lock);
+            avail = pp->used ? (int)pp->count : 0;
+            spin_unlock(&pp->lock);
+            sched_irq_restore(fl);
+            break;
+        }
+        case PFD_SOCK_UNIX:
+        case PFD_SOCK_INET:
+            avail = posix_sock_rx_avail(f->kind, f->obj_id);
+            break;
+        case PFD_AFS: {
+            uint32_t sz = f->afs_handle ? afs_handle_size(f->afs_handle) : 0;
+            avail = (f->offset < sz) ? (int)(sz - f->offset) : 0;
+            break;
+        }
+        case PFD_VFILE:
+            avail = (f->vdata && f->offset < f->vlen) ? (int)(f->vlen - f->offset) : 0;
+            break;
+        case PFD_SHM: {
+            uint64_t sz = posix_shm_size(f->obj_id);
+            if (f->offset < sz) {
+                uint64_t rem = sz - f->offset;
+                avail = (rem > 0x7FFFFFFFull) ? 0x7FFFFFFF : (int)rem;
+            }
+            break;
+        }
+        default:
+            return -ENOTTY;
+        }
+        if (!arg || posix_ucopy_out(arg, &avail, sizeof(avail)) < 0) return -EFAULT;
+        return 0;
+    }
+    if (req32 == 0x5413u /* TIOCGWINSZ */ && f->kind == PFD_CONSOLE) {
         uint16_t ws[4] = { 25, 80, 0, 0 };
         posix_ucopy_out(arg, ws, sizeof(ws));
         return 0;

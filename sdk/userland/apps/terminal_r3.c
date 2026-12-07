@@ -104,6 +104,12 @@ typedef struct {
     int         in_fd;          /* Pipe write end */
     char        child_name[64];
 
+    /* Built-in 'wf' async install state */
+    int         wf_state;       /* 0=none, 1=catalog, 2=package */
+    int         wf_cancelled;
+    char        wf_name[64];
+    char        wf_dest[128];
+
     /* UTF-8 partial sequence buffer for pipe output */
     uint8_t     u8_buf[4];
     size_t      u8_len;
@@ -829,6 +835,7 @@ static void cmd_help(term_tab_t *t) {
     term_write_utf8_col(t, "  cat <dosya...>   Dosya icerigini yazdir\n", TERM_COL_DIM);
     term_write_utf8_col(t, "  uname [-a]       Sistem bilgisini goster\n", TERM_COL_DIM);
     term_write_utf8_col(t, "  echo [...]       Metin yazdir\n", TERM_COL_DIM);
+    term_write_utf8_col(t, "  wf <komut>       Paket yonetimi (list, install, remove)\n", TERM_COL_DIM);
     term_write_utf8_col(t, "  clear            Ekrani temizle (Ctrl+L)\n", TERM_COL_DIM);
     term_write_utf8_col(t, "  exit             Sekmeyi/terminali kapat\n", TERM_COL_DIM);
     term_write_utf8_col(t, "Harici uygulamalar: /apps/*.wlf (python, lua, sqlite3, make, nano, fetch, tcc, busybox)\n", AUI_COL_CYAN);
@@ -954,6 +961,277 @@ static void cmd_uname(term_tab_t *t, int argc, char *argv[]) {
     }
 }
 
+/* ---- Built-in Package Manager: wf ---- */
+#define WF_NONE          0
+#define WF_PHASE_CATALOG 1
+#define WF_PHASE_PKG     2
+#define WF_CATALOG_URL \
+    "https://github.com/withermen/Arctian-OS/releases/download/apps-v1/catalog.txt"
+#define WF_APPS_BASE_URL \
+    "https://github.com/withermen/Arctian-OS/releases/download/apps-v1"
+#define WF_CATALOG_TMP   "/tmp/wf_catalog.txt"
+
+static int wf_ends_with_ci(const char *s, const char *suf) {
+    size_t sl = strlen(s);
+    size_t fl = strlen(suf);
+    if (sl < fl) return 0;
+    for (size_t i = 0; i < fl; i++) {
+        if (tolower((unsigned char)s[sl - fl + i]) != tolower((unsigned char)suf[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int wf_is_url(const char *s) {
+    return strncmp(s, "http://", 7) == 0 || strncmp(s, "https://", 8) == 0;
+}
+
+static int wf_sanitize_name(const char *raw, char *out, size_t cap) {
+    if (!raw || !raw[0] || strchr(raw, '/') || strstr(raw, "..")) return -1;
+    size_t len = strlen(raw);
+    if (len > 4 && wf_ends_with_ci(raw, ".wlf")) {
+        len -= 4;
+    }
+    if (len == 0 || len >= cap) return -1;
+    memcpy(out, raw, len);
+    out[len] = '\0';
+    return 0;
+}
+
+static int wf_url_to_dest(const char *url, char *dest, size_t cap) {
+    const char *p = strstr(url, "://");
+    if (!p) return -1;
+    p += 3;
+    const char *slash = strrchr(p, '/');
+    if (!slash || !slash[1]) return -1;
+    const char *base = slash + 1;
+    size_t blen = strcspn(base, "?#");
+    if (blen == 0 || blen >= 64) return -1;
+    char clean[64];
+    memcpy(clean, base, blen);
+    clean[blen] = '\0';
+    if (strchr(clean, '/') || strstr(clean, "..")) return -1;
+    if (wf_ends_with_ci(clean, ".wlf")) {
+        snprintf(dest, cap, "/apps/%s", clean);
+    } else {
+        snprintf(dest, cap, "/apps/%s.wlf", clean);
+    }
+    return 0;
+}
+
+static int wf_parse_catalog(const char *cat_path, const char *name,
+                            char *url_out, size_t url_cap) {
+    int fd = open(cat_path, O_RDONLY);
+    if (fd < 0) return -1;
+
+    char *buf = (char *)malloc(65536);
+    if (!buf) {
+        close(fd);
+        return -1;
+    }
+    size_t total = 0;
+    while (total + 1 < 65536) {
+        ssize_t n = read(fd, buf + total, 65535 - total);
+        if (n <= 0) break;
+        total += (size_t)n;
+    }
+    close(fd);
+    buf[total] = '\0';
+
+    int found = 0;
+    int in_dsf = 0;
+    int match_dsf = 0;
+    size_t i = 0;
+    while (i < total && !found) {
+        size_t s = i;
+        while (i < total && buf[i] != '\n' && buf[i] != '\r') i++;
+        size_t e = i;
+        while (i < total && (buf[i] == '\n' || buf[i] == '\r')) i++;
+
+        while (s < e && (buf[s] == ' ' || buf[s] == '\t')) s++;
+        while (e > s && (buf[e - 1] == ' ' || buf[e - 1] == '\t')) e--;
+        if (e <= s || buf[s] == '#') continue;
+
+        if (e - s == 4 && memcmp(buf + s, "@app", 4) == 0) {
+            in_dsf = 1;
+            match_dsf = 0;
+            continue;
+        }
+
+        const char *eq = (const char *)memchr(buf + s, '=', e - s);
+        if (!eq) continue;
+        size_t ks = s, ke = (size_t)(eq - buf);
+        while (ke > ks && (buf[ke - 1] == ' ' || buf[ke - 1] == '\t')) ke--;
+        size_t vs = (size_t)(eq - buf) + 1, ve = e;
+        while (vs < ve && (buf[vs] == ' ' || buf[vs] == '\t')) vs++;
+        size_t kl = ke - ks;
+        size_t vl = ve - vs;
+
+        if (in_dsf) {
+            if (kl == 2 && memcmp(buf + ks, "id", 2) == 0) {
+                match_dsf = (vl == strlen(name) && memcmp(buf + vs, name, vl) == 0);
+            } else if (match_dsf && kl == 7 && memcmp(buf + ks, "package", 7) == 0) {
+                if (vl > 0 && vl < url_cap) {
+                    memcpy(url_out, buf + vs, vl);
+                    url_out[vl] = '\0';
+                    found = 1;
+                }
+            }
+            continue;
+        }
+
+        if (kl == strlen(name) && memcmp(buf + ks, name, kl) == 0) {
+            if (vl > 0 && vl < url_cap) {
+                memcpy(url_out, buf + vs, vl);
+                url_out[vl] = '\0';
+                found = 1;
+            }
+        }
+    }
+
+    free(buf);
+    return found ? 0 : -1;
+}
+
+static void wf_start_fetch(term_tab_t *t, aui_win_t *win,
+                           const char *url, const char *dest, const char *label) {
+    char *f_argv[5];
+    f_argv[0] = "fetch";
+    f_argv[1] = "-o";
+    f_argv[2] = (char *)dest;
+    f_argv[3] = (char *)url;
+    f_argv[4] = NULL;
+    spawn_external(t, win, "/apps/fetch.wlf", f_argv, label);
+}
+
+static void wf_verify_installed(term_tab_t *t, const char *dest) {
+    struct stat st;
+    if (stat(dest, &st) != 0) {
+        term_printf(t, AUI_COL_RED, "[wf] Dosya olusturulamadi: %s\n", dest);
+        return;
+    }
+    int fd = open(dest, O_RDONLY);
+    uint8_t mag[4] = { 0, 0, 0, 0 };
+    ssize_t rn = (fd >= 0) ? read(fd, mag, sizeof(mag)) : 0;
+    if (fd >= 0) close(fd);
+    if (rn == 4 && mag[0] == 'W' && mag[1] == 'L' && mag[2] == 'F' && mag[3] == '1') {
+        term_printf(t, AUI_COL_GREEN, "[wf] Kuruldu: %s (%llu bayt)\n",
+                    dest, (unsigned long long)st.st_size);
+    } else {
+        term_printf(t, AUI_COL_YELLOW,
+                    "[wf] Uyari: %s indirildi (%llu bayt) ancak WLF1 imzasi dogrulanamadi\n",
+                    dest, (unsigned long long)st.st_size);
+    }
+}
+
+static void cmd_wf(term_tab_t *t, aui_win_t *win, int argc, char *argv[]) {
+    if (argc < 2) {
+        term_write_utf8_col(t, "Kullanim:\n", TERM_COL_TEXT);
+        term_write_utf8_col(t, "  wf list\n", TERM_COL_DIM);
+        term_write_utf8_col(t, "  wf install <ad|url>\n", TERM_COL_DIM);
+        term_write_utf8_col(t, "  wf remove <ad>\n", TERM_COL_DIM);
+        return;
+    }
+
+    const char *sub = argv[1];
+    if (strcmp(sub, "list") == 0) {
+        DIR *d = opendir("/apps");
+        if (!d) {
+            term_printf(t, AUI_COL_RED, "wf list: /apps acilamadi: %s\n", strerror(errno));
+            return;
+        }
+        int count = 0;
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            if (!wf_ends_with_ci(de->d_name, ".wlf")) continue;
+            char full[320];
+            snprintf(full, sizeof(full), "/apps/%s", de->d_name);
+            struct stat st;
+            unsigned long long sz = (stat(full, &st) == 0) ? (unsigned long long)st.st_size : 0ull;
+            term_printf(t, AUI_COL_GREEN, "  %-24s", de->d_name);
+            term_printf(t, TERM_COL_DIM, " %10llu bayt\n", sz);
+            count++;
+        }
+        closedir(d);
+        if (count == 0) {
+            term_write_utf8_col(t, "(kurulu .wlf uygulamasi yok)\n", TERM_COL_DIM);
+        } else {
+            term_printf(t, TERM_COL_DIM, "Toplam %d uygulama (/apps/)\n", count);
+        }
+        return;
+    }
+
+    if (strcmp(sub, "remove") == 0) {
+        if (argc < 3 || !argv[2][0]) {
+            term_write_utf8_col(t, "wf remove: uygulama adi belirtin\n", AUI_COL_YELLOW);
+            return;
+        }
+        char name[64];
+        if (wf_sanitize_name(argv[2], name, sizeof(name)) != 0) {
+            term_printf(t, AUI_COL_RED, "wf remove: gecersiz uygulama adi: %s\n", argv[2]);
+            return;
+        }
+        char path[128];
+        snprintf(path, sizeof(path), "/apps/%s.wlf", name);
+        if (unlink(path) == 0) {
+            term_printf(t, AUI_COL_GREEN, "[wf] Kaldirildi: %s\n", path);
+        } else if (errno == EPERM) {
+            term_write_utf8_col(t, "Sistem uygulamasi silinemez (korumali)\n", AUI_COL_RED);
+        } else if (errno == ENOENT) {
+            term_printf(t, AUI_COL_YELLOW, "[wf] Bulunamadi: %s\n", path);
+        } else {
+            term_printf(t, AUI_COL_RED, "wf remove hatasi (%s): %s\n", path, strerror(errno));
+        }
+        return;
+    }
+
+    if (strcmp(sub, "install") == 0) {
+        if (argc < 3 || !argv[2][0]) {
+            term_write_utf8_col(t, "wf install: uygulama adi veya URL belirtin\n", AUI_COL_YELLOW);
+            return;
+        }
+        if (!file_exists_regular("/apps/fetch.wlf")) {
+            term_write_utf8_col(t, "wf install: /apps/fetch.wlf bulunamadi\n", AUI_COL_RED);
+            return;
+        }
+        mkdir("/apps", 0755);
+        mkdir("/tmp", 0755);
+
+        const char *target = argv[2];
+        t->wf_cancelled = 0;
+        if (wf_is_url(target)) {
+            if (wf_url_to_dest(target, t->wf_dest, sizeof(t->wf_dest)) != 0) {
+                term_printf(t, AUI_COL_RED, "wf install: gecersiz URL: %s\n", target);
+                return;
+            }
+            t->wf_name[0] = '\0';
+            t->wf_state = WF_PHASE_PKG;
+            term_printf(t, AUI_COL_CYAN, "[wf] Indiriliyor: %s -> %s\n", target, t->wf_dest);
+            wf_start_fetch(t, win, target, t->wf_dest, "wf-fetch");
+            if (t->child_pid <= 0) t->wf_state = WF_NONE;
+            return;
+        }
+
+        char clean_name[64];
+        if (wf_sanitize_name(target, clean_name, sizeof(clean_name)) != 0) {
+            term_printf(t, AUI_COL_RED, "wf install: gecersiz uygulama adi: %s\n", target);
+            return;
+        }
+        copy_cstr(t->wf_name, sizeof(t->wf_name), clean_name);
+        snprintf(t->wf_dest, sizeof(t->wf_dest), "/apps/%s.wlf", clean_name);
+        t->wf_state = WF_PHASE_CATALOG;
+        unlink(WF_CATALOG_TMP);
+        term_printf(t, AUI_COL_CYAN, "[wf] Katalog aliniyor (%s)...\n", t->wf_name);
+        wf_start_fetch(t, win, WF_CATALOG_URL, WF_CATALOG_TMP, "wf-catalog");
+        if (t->child_pid <= 0) t->wf_state = WF_NONE;
+        return;
+    }
+
+    term_printf(t, AUI_COL_YELLOW, "wf: bilinmeyen alt komut '%s' (list | install | remove)\n", sub);
+}
+
 static void execute_command_line(term_app_t *app, int tab_idx, aui_win_t *win, const char *raw) {
     term_tab_t *t = &app->tabs[tab_idx];
     if (t->cwd[0] && chdir(t->cwd) < 0) {
@@ -1034,6 +1312,9 @@ static void execute_command_line(term_app_t *app, int tab_idx, aui_win_t *win, c
     } else if (strcmp(cmd, "uname") == 0) {
         cmd_uname(t, argc, argv);
         term_emit_prompt(t);
+    } else if (strcmp(cmd, "wf") == 0) {
+        cmd_wf(t, win, argc, argv);
+        if (t->child_pid <= 0) term_emit_prompt(t);
     } else if (strcmp(cmd, "echo") == 0) {
         for (int i = 1; i < argc; i++) {
             if (i > 1) term_write_utf8_col(t, " ", TERM_COL_TEXT);
@@ -1068,7 +1349,7 @@ static void execute_command_line(term_app_t *app, int tab_idx, aui_win_t *win, c
 }
 
 /* ---- Child Process Polling & Output Drain ---- */
-static int pump_child(term_tab_t *t) {
+static int pump_child(term_tab_t *t, aui_win_t *win) {
     if (t->child_pid <= 0) return 0;
     int got_data = 0;
 
@@ -1120,6 +1401,39 @@ static int pump_child(term_tab_t *t) {
         t->child_name[0] = '\0';
         t->cur_fg = TERM_COL_TEXT;
         t->bold = 0;
+
+        if (t->wf_state == WF_PHASE_CATALOG) {
+            int aborted = (t->wf_cancelled || WIFSIGNALED(st));
+            char url[512];
+            int parsed = 0;
+            if (!aborted && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+                parsed = (wf_parse_catalog(WF_CATALOG_TMP, t->wf_name, url, sizeof(url)) == 0);
+            }
+            unlink(WF_CATALOG_TMP);
+            if (!aborted) {
+                if (!parsed) {
+                    snprintf(url, sizeof(url), "%s/%s.wlf", WF_APPS_BASE_URL, t->wf_name);
+                    term_printf(t, TERM_COL_DIM, "[wf] Yedek adres: %s\n", url);
+                } else {
+                    term_printf(t, AUI_COL_CYAN, "[wf] Indiriliyor: %s -> %s\n", url, t->wf_dest);
+                }
+                t->wf_state = WF_PHASE_PKG;
+                wf_start_fetch(t, win, url, t->wf_dest, "wf-fetch");
+                if (t->child_pid > 0) {
+                    return 1;
+                }
+            }
+            t->wf_state = WF_NONE;
+            t->wf_cancelled = 0;
+        } else if (t->wf_state == WF_PHASE_PKG) {
+            int ok = (!t->wf_cancelled && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+            t->wf_state = WF_NONE;
+            t->wf_cancelled = 0;
+            if (ok) {
+                wf_verify_installed(t, t->wf_dest);
+            }
+        }
+
         term_emit_prompt(t);
         got_data = 1;
     }
@@ -1438,6 +1752,7 @@ static void handle_key(term_app_t *app, aui_win_t *win, uint32_t key, uint32_t m
     if (ctrl || key == 3u || key == 12u || key == 22u) {
         if (low == 'c' || key == 3u) {
             if (t->child_pid > 0) {
+                t->wf_cancelled = 1;
                 kill(t->child_pid, SIGINT);
                 term_write_utf8_col(t, "^C\n", AUI_COL_YELLOW);
             } else {
@@ -1722,7 +2037,7 @@ int main(void) {
         }
 
         for (int i = 0; i < app->tab_count; i++) {
-            if (pump_child(&app->tabs[i]) && i == app->active_tab) {
+            if (pump_child(&app->tabs[i], &win) && i == app->active_tab) {
                 need_redraw = 1;
             }
         }

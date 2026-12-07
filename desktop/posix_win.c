@@ -24,6 +24,7 @@ typedef struct {
     uint32_t  flags;
     int       grab_released;
     int       dirty_pending;
+    int       shm_dirty;
     int32_t   dirty_x0;
     int32_t   dirty_y0;
     int32_t   dirty_x1;
@@ -43,6 +44,79 @@ static int      s_clip_synced = 0;
 
 static posix_win_t *s_grab_pw = 0;
 static int          s_cursor_hidden = 0;
+static lv_obj_t    *s_grab_toast = 0;
+static lv_timer_t  *s_grab_toast_timer = 0;
+
+static void pw_grab_toast_del_cb(lv_event_t *e) {
+    (void)e;
+    s_grab_toast = 0;
+    if (s_grab_toast_timer) {
+        lv_timer_delete(s_grab_toast_timer);
+        s_grab_toast_timer = 0;
+    }
+}
+
+static void pw_grab_toast_hide(void) {
+    if (s_grab_toast_timer) {
+        lv_timer_delete(s_grab_toast_timer);
+        s_grab_toast_timer = 0;
+    }
+    if (s_grab_toast) {
+        lv_obj_t *o = s_grab_toast;
+        s_grab_toast = 0;
+        lv_obj_delete(o);
+    }
+}
+
+static void pw_grab_toast_timer_cb(lv_timer_t *t) {
+    (void)t;
+    pw_grab_toast_hide();
+}
+
+static void pw_grab_toast_show(void) {
+    pw_grab_toast_hide();
+    lv_obj_t *top = lv_layer_top();
+    if (!top) return;
+
+    int sw = (g_asi && g_asi->gfx && g_asi->gfx->width) ? g_asi->gfx->width() : 1280;
+    lv_obj_t *pill = lv_obj_create(top);
+    if (!pill) return;
+
+    lv_obj_remove_style_all(pill);
+    lv_obj_remove_flag(pill, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(pill, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(pill, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_style_max_width(pill, sw - ui_s(32), 0);
+    lv_obj_set_style_bg_color(pill, lv_color_hex(0x11151F), 0);
+    lv_obj_set_style_bg_opa(pill, 232, 0);
+    lv_obj_set_style_radius(pill, ui_s(22), 0);
+    lv_obj_set_style_border_width(pill, 1, 0);
+    lv_obj_set_style_border_color(pill, lv_color_hex(0x3B82F6), 0);
+    lv_obj_set_style_border_opa(pill, LV_OPA_50, 0);
+    lv_obj_set_style_shadow_width(pill, 16, 0);
+    lv_obj_set_style_shadow_opa(pill, LV_OPA_40, 0);
+    lv_obj_set_style_shadow_color(pill, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_pad_left(pill, ui_s(20), 0);
+    lv_obj_set_style_pad_right(pill, ui_s(20), 0);
+    lv_obj_set_style_pad_top(pill, ui_s(10), 0);
+    lv_obj_set_style_pad_bottom(pill, ui_s(10), 0);
+
+    lv_obj_t *lbl = lv_label_create(pill);
+    if (lbl) {
+        lv_obj_remove_flag(lbl, LV_OBJ_FLAG_CLICKABLE);
+        lv_label_set_text(lbl, "Fare imleci gizlendi — Z tuşuna basarak geri getirebilirsiniz");
+        lv_obj_set_style_text_color(lbl, lv_color_hex(0xF1F5F9), 0);
+        lv_obj_set_style_text_font(lbl, adl_font(), 0);
+        lv_obj_center(lbl);
+    }
+
+    lv_obj_align(pill, LV_ALIGN_BOTTOM_MID, 0, -ui_s(28));
+    lv_obj_move_foreground(pill);
+    lv_obj_add_event_cb(pill, pw_grab_toast_del_cb, LV_EVENT_DELETE, 0);
+
+    s_grab_toast = pill;
+    s_grab_toast_timer = lv_timer_create(pw_grab_toast_timer_cb, 2000, 0);
+}
 
 static void pw_set_cursor_hidden(int hide) {
     lv_indev_t *ptr = lv_port_get_indev();
@@ -51,11 +125,13 @@ static void pw_set_cursor_hidden(int hide) {
         if (!s_cursor_hidden) {
             if (cur) lv_obj_add_flag(cur, LV_OBJ_FLAG_HIDDEN);
             s_cursor_hidden = 1;
+            pw_grab_toast_show();
         }
     } else {
         if (cur && lv_obj_has_flag(cur, LV_OBJ_FLAG_HIDDEN))
             lv_obj_remove_flag(cur, LV_OBJ_FLAG_HIDDEN);
         s_cursor_hidden = 0;
+        pw_grab_toast_hide();
     }
 }
 
@@ -211,7 +287,9 @@ static void pw_relayout(lv_obj_t *obj) {
     pw->w = new_w;
     pw->h = new_h;
     pw->dirty_pending = 0;
+    pw->shm_dirty = 0;
     if (old_buf && g_asi->mem->free) g_asi->mem->free(old_buf);
+    lv_obj_update_layout(pw->cv);
     lv_obj_invalidate(pw->cv);
 
     if (g_asi->posix && g_asi->posix->gfx_resize)
@@ -274,6 +352,7 @@ static void pw_win_del_cb(lv_event_t *e) {
     pw->flags = 0;
     pw->grab_released = 0;
     pw->dirty_pending = 0;
+    pw->shm_dirty = 0;
     pw->last_blit_ms = 0;
     if (b && g_asi && g_asi->mem && g_asi->mem->free)
         g_asi->mem->free(b);
@@ -334,9 +413,16 @@ static void *pw_on_open(int win_id, const char *title, uint32_t w, uint32_t h) {
         g_asi->mem->free(buf);
         return 0;
     }
+    lv_obj_remove_style_all(cv);
+    lv_obj_remove_flag(cv, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(cv, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_bg_color(cv, lv_color_hex(ADL_SURFACE), 0);
+    lv_obj_set_style_bg_opa(cv, LV_OPA_COVER, 0);
+    lv_obj_set_style_image_opa(cv, LV_OPA_COVER, 0);
     lv_obj_set_pos(cv, 0, 0);
     lv_obj_set_size(cv, (int32_t)cw, (int32_t)ch);
     lv_canvas_set_buffer(cv, buf, (int32_t)cw, (int32_t)ch, LV_COLOR_FORMAT_XRGB8888);
+    lv_obj_update_layout(win);
 
     memset(pw, 0, sizeof(*pw));
     pw->used = 1;
@@ -378,36 +464,44 @@ static int pw_flush_one(posix_win_t *pw, uint64_t now_ms) {
     int32_t y0 = pw->dirty_y0;
     int32_t x1 = pw->dirty_x1;
     int32_t y1 = pw->dirty_y1;
-    pw->dirty_pending = 0;
 
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 >= (int32_t)pw->w) x1 = (int32_t)pw->w - 1;
     if (y1 >= (int32_t)pw->h) y1 = (int32_t)pw->h - 1;
-    if (x0 > x1 || y0 > y1) return 0;
-
-    int32_t w = x1 - x0 + 1;
-    int32_t h = y1 - y0 + 1;
-    if (g_asi->posix->gfx_copy_rect(pw->win_id, pw->buf, pw->w, x0, y0, w, h) == 0) {
-        pw->last_blit_ms = now_ms;
-        lv_area_t a;
-        lv_obj_get_coords(pw->cv, &a);
-        lv_area_t dirty;
-        dirty.x1 = a.x1 + x0;
-        dirty.y1 = a.y1 + y0;
-        dirty.x2 = a.x1 + x1;
-        dirty.y2 = a.y1 + y1;
-        int sw = (g_asi->gfx && g_asi->gfx->width) ? g_asi->gfx->width() : 3840;
-        int sh = (g_asi->gfx && g_asi->gfx->height) ? g_asi->gfx->height() : 2160;
-        if (dirty.x1 < 0) dirty.x1 = 0;
-        if (dirty.y1 < 0) dirty.y1 = 0;
-        if (dirty.x2 >= sw) dirty.x2 = sw - 1;
-        if (dirty.y2 >= sh) dirty.y2 = sh - 1;
-        if (dirty.x1 <= dirty.x2 && dirty.y1 <= dirty.y2)
-            lv_obj_invalidate_area(pw->cv, &dirty);
-        return 1;
+    if (x0 > x1 || y0 > y1) {
+        pw->dirty_pending = 0;
+        pw->shm_dirty = 0;
+        return 0;
     }
-    return 0;
+
+    if (pw->shm_dirty) {
+        int32_t w = x1 - x0 + 1;
+        int32_t h = y1 - y0 + 1;
+        if (g_asi->posix->gfx_copy_rect(pw->win_id, pw->buf, pw->w, x0, y0, w, h) != 0)
+            return 0;
+        pw->shm_dirty = 0;
+    }
+
+    pw->dirty_pending = 0;
+    pw->last_blit_ms = now_ms;
+
+    lv_area_t a;
+    lv_obj_get_coords(pw->cv, &a);
+    lv_area_t dirty;
+    dirty.x1 = a.x1 + x0;
+    dirty.y1 = a.y1 + y0;
+    dirty.x2 = a.x1 + x1;
+    dirty.y2 = a.y1 + y1;
+    int sw = (g_asi->gfx && g_asi->gfx->width) ? g_asi->gfx->width() : 3840;
+    int sh = (g_asi->gfx && g_asi->gfx->height) ? g_asi->gfx->height() : 2160;
+    if (dirty.x1 < 0) dirty.x1 = 0;
+    if (dirty.y1 < 0) dirty.y1 = 0;
+    if (dirty.x2 >= sw) dirty.x2 = sw - 1;
+    if (dirty.y2 >= sh) dirty.y2 = sh - 1;
+    if (dirty.x1 <= dirty.x2 && dirty.y1 <= dirty.y2)
+        lv_obj_invalidate_area(pw->cv, &dirty);
+    return 1;
 }
 
 static void pw_on_blit(void *handle, int win_id, int32_t x, int32_t y, int32_t w, int32_t h) {
@@ -437,14 +531,17 @@ static void pw_on_blit(void *handle, int win_id, int32_t x, int32_t y, int32_t w
         if (y1 > pw->dirty_y1) pw->dirty_y1 = y1;
     }
 
-    if (pw->win && lv_obj_has_flag(pw->win, LV_OBJ_FLAG_HIDDEN)) return;
-
-    uint64_t now_ms = (g_asi->time && g_asi->time->ticks_ms) ? g_asi->time->ticks_ms() : 0;
-    /* 1000 FPS Ring-3 ureticisi LVGL 60 Hz tazeleme hizini asip her 1 ms'de
-     * tam tampon kopyalamasin; ara kareler kirli dikdortgende birlesir. */
-    if (!now_ms || pw->last_blit_ms == 0 || (now_ms - pw->last_blit_ms) >= 15u) {
-        pw_flush_one(pw, now_ms);
+    if (pw->win && lv_obj_has_flag(pw->win, LV_OBJ_FLAG_HIDDEN)) {
+        pw->shm_dirty = 1;
+        return;
     }
+
+    /* Sunulan dikdortgeni hemen yerel canvas tamponuna kopyala (Ring-3 bir
+     * sonraki kareyi SHM'ye yazmaya baslamadan once tutarli goruntu alinir);
+     * LVGL invalidasyonu ise posix_win_flush_dirty() icinde kare basina tek
+     * seferde yapilir. */
+    if (g_asi->posix->gfx_copy_rect(pw->win_id, pw->buf, pw->w, x, y, w, h) != 0)
+        pw->shm_dirty = 1;
 }
 
 void posix_win_flush_dirty(void) {
@@ -514,6 +611,7 @@ static void pw_on_close(void *handle) {
     pw->flags = 0;
     pw->grab_released = 0;
     pw->dirty_pending = 0;
+    pw->shm_dirty = 0;
     pw->last_blit_ms = 0;
     if (b && g_asi && g_asi->mem && g_asi->mem->free)
         g_asi->mem->free(b);
@@ -770,6 +868,12 @@ void posix_win_poll_input(void) {
                 int ch = g_asi->input->key_pop();
                 if (ch < 0) break;
                 cp = (uint32_t)ch;
+            }
+            if (posix_win_is_grabbed() &&
+                !(mods & (ARCTIAN_MOD_CTRL | ARCTIAN_MOD_ALT)) &&
+                (cp == 'z' || cp == 'Z')) {
+                posix_win_ungrab();
+                continue;
             }
             arctian_gfx_event_t ev;
             memset(&ev, 0, sizeof(ev));

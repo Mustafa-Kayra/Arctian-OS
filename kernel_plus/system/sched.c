@@ -10,12 +10,19 @@
 #include "clock.h"
 #include "alloc.h"        /* C4: gorev yiginlari heap'ten */
 
-#define MSR_FS_BASE 0xC0000100u
+#define MSR_FS_BASE        0xC0000100u
+#define MSR_KERNEL_GS_BASE 0xC0000102u
 
 static inline void sched_wrmsr_fs(uint64_t val) {
     uint32_t lo = (uint32_t)val;
     uint32_t hi = (uint32_t)(val >> 32);
     __asm__ volatile("wrmsr" :: "c"(MSR_FS_BASE), "a"(lo), "d"(hi) : "memory");
+}
+
+static inline void sched_wrmsr_kernel_gs(uint64_t val) {
+    uint32_t lo = (uint32_t)val;
+    uint32_t hi = (uint32_t)(val >> 32);
+    __asm__ volatile("wrmsr" :: "c"(MSR_KERNEL_GS_BASE), "a"(lo), "d"(hi) : "memory");
 }
 
 #define SCHED_STACK_SIZE   (32u * 1024u)
@@ -37,6 +44,7 @@ typedef struct sched_task {
     uint64_t cr3;
     uint64_t kstack_top;          /* TSS.rsp0 & SYSCALL kernel stack */
     uint64_t fs_base;             /* x86-64 TLS MSR_FS_BASE */
+    uint64_t gs_base;             /* x86-64 Ring-3 MSR_KERNEL_GS_BASE */
     void *owner;
     void *posix_thr;              /* POSIX ring-3 thread baglami */
     uint64_t ticks;
@@ -109,6 +117,7 @@ static void init_task_slot(sched_task_t *t, int id) {
     t->cr3 = 0;
     t->kstack_top = 0;
     t->fs_base = 0;
+    t->gs_base = 0;
     t->owner = 0;
     t->posix_thr = 0;
     t->ticks = 0;
@@ -322,6 +331,8 @@ static void sched_switch_to(sched_task_t *from, sched_task_t *to) {
         }
         if (to->fs_base != from->fs_base)
             sched_wrmsr_fs(to->fs_base);
+        if (to->gs_base != from->gs_base)
+            sched_wrmsr_kernel_gs(to->gs_base);
     }
     volatile uint8_t *rel = sched_task_ptr_valid(from) ? &from->on_cpu : 0;
     if (to->cr3 && to->cr3 != from->cr3) vmm_switch(to->cr3);
@@ -578,6 +589,7 @@ static sched_tid_t sched_alloc_task(const char *name, void (*fn)(void *), void *
     t->rsp = (uint64_t)(uintptr_t)fr;
     t->kstack_top = (uint64_t)top;
     t->fs_base = 0;
+    t->gs_base = 0;
     t->posix_thr = 0;
     t->name = name;
     t->stack_base = (uint8_t *)base;
@@ -790,6 +802,22 @@ uint64_t sched_get_fs_base(void) {
 void sched_set_task_fs_base(sched_tid_t tid, uint64_t fs_base) {
     sched_task_t *t = task_at(tid);
     if (t) t->fs_base = fs_base;
+}
+
+void sched_set_gs_base(uint64_t gs_base) {
+    sched_task_t *me = sched_self_current();
+    if (me) me->gs_base = gs_base;
+    sched_wrmsr_kernel_gs(gs_base);
+}
+
+uint64_t sched_get_gs_base(void) {
+    sched_task_t *me = sched_self_current();
+    return me ? me->gs_base : 0;
+}
+
+void sched_set_task_gs_base(sched_tid_t tid, uint64_t gs_base) {
+    sched_task_t *t = task_at(tid);
+    if (t) t->gs_base = gs_base;
 }
 
 void sched_set_posix_thr(sched_tid_t tid, void *thr) {

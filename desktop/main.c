@@ -438,6 +438,17 @@ static void dsk_keypad_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
         return;
     }
 
+    if (posix_win_is_grabbed() && (cp == 'z' || cp == 'Z')) {
+        int ctrl_d = (g_asi->input->ctrl_down && g_asi->input->ctrl_down()) ? 1 : 0;
+        int alt_d  = (g_asi->input->alt_down && g_asi->input->alt_down()) ? 1 : 0;
+        if (!ctrl_d && !alt_d) {
+            posix_win_ungrab();
+            s_burst = 0;
+            data->state = LV_INDEV_STATE_RELEASED;
+            return;
+        }
+    }
+
     if (cp >= 0x80u) {
         lv_group_t *g = lv_indev_get_group(indev);
         lv_obj_t *focused = g ? lv_group_get_focused(g) : NULL;
@@ -898,39 +909,91 @@ void desktop_main(void *arg) {
             int n = lv_port_take_dirty_list(rects, LV_PORT_MAX_DIRTY);
             if (n > 0) {
                 presented = 1;
-                uint64_t dirty_area = 0;
-                int min_x = rects[0].x, min_y = rects[0].y;
-                int max_x = rects[0].x + rects[0].w, max_y = rects[0].y + rects[0].h;
-                for (int i = 0; i < n; i++) {
-                    if (rects[i].w > 0 && rects[i].h > 0) {
-                        dirty_area += (uint64_t)rects[i].w * (uint64_t)rects[i].h;
-                        if (rects[i].x < min_x) min_x = rects[i].x;
-                        if (rects[i].y < min_y) min_y = rects[i].y;
-                        if (rects[i].x + rects[i].w > max_x) max_x = rects[i].x + rects[i].w;
-                        if (rects[i].y + rects[i].h > max_y) max_y = rects[i].y + rects[i].h;
-                    }
-                }
                 if (!g_asi->gfx->present_rect) {
                     if (g_asi->gfx->flip)
                         g_asi->gfx->flip();
                     else
                         g_asi->gfx->present();
                 } else {
-                    uint64_t bbox_area = (max_x > min_x && max_y > min_y)
-                                         ? (uint64_t)(max_x - min_x) * (uint64_t)(max_y - min_y)
-                                         : 0ull;
-                    if (n == 1) {
-                        if (rects[0].w > 0 && rects[0].h > 0)
+                    int sw = (g_asi->gfx->width) ? g_asi->gfx->width() : 3840;
+                    int sh = (g_asi->gfx->height) ? g_asi->gfx->height() : 2160;
+                    int m = 0;
+                    for (int i = 0; i < n; i++) {
+                        int x0 = rects[i].x, y0 = rects[i].y;
+                        int x1 = x0 + rects[i].w, y1 = y0 + rects[i].h;
+                        if (x0 < 0) x0 = 0;
+                        if (y0 < 0) y0 = 0;
+                        if (x1 > sw) x1 = sw;
+                        if (y1 > sh) y1 = sh;
+                        if (x1 > x0 && y1 > y0) {
+                            rects[m].x = x0;
+                            rects[m].y = y0;
+                            rects[m].w = x1 - x0;
+                            rects[m].h = y1 - y0;
+                            m++;
+                        }
+                    }
+                    n = m;
+                    /* Ortuşen veya birbirine yakin dikdortgenleri birlestir ki
+                     * ayni karede cift flush / WebKit tarama titremesi olmasin. */
+                    for (int merged = 1; merged && n > 1; ) {
+                        merged = 0;
+                        for (int i = 0; i < n && !merged; i++) {
+                            int ax0 = rects[i].x, ay0 = rects[i].y;
+                            int ax1 = ax0 + rects[i].w, ay1 = ay0 + rects[i].h;
+                            uint64_t aa = (uint64_t)rects[i].w * (uint64_t)rects[i].h;
+                            for (int j = i + 1; j < n; j++) {
+                                int bx0 = rects[j].x, by0 = rects[j].y;
+                                int bx1 = bx0 + rects[j].w, by1 = by0 + rects[j].h;
+                                uint64_t ba = (uint64_t)rects[j].w * (uint64_t)rects[j].h;
+                                int ux0 = (ax0 < bx0) ? ax0 : bx0;
+                                int uy0 = (ay0 < by0) ? ay0 : by0;
+                                int ux1 = (ax1 > bx1) ? ax1 : bx1;
+                                int uy1 = (ay1 > by1) ? ay1 : by1;
+                                uint64_t ua = (uint64_t)(ux1 - ux0) * (uint64_t)(uy1 - uy0);
+                                uint64_t min_a = (aa < ba) ? aa : ba;
+                                int touches = (ax0 <= bx1 && bx0 <= ax1 && ay0 <= by1 && by0 <= ay1);
+                                if (touches || ua <= aa + ba + (min_a >> 1)) {
+                                    rects[i].x = ux0;
+                                    rects[i].y = uy0;
+                                    rects[i].w = ux1 - ux0;
+                                    rects[i].h = uy1 - uy0;
+                                    rects[j] = rects[n - 1];
+                                    n--;
+                                    merged = 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (n > 0) {
+                        uint64_t dirty_area = 0;
+                        int min_x = rects[0].x, min_y = rects[0].y;
+                        int max_x = rects[0].x + rects[0].w, max_y = rects[0].y + rects[0].h;
+                        for (int i = 0; i < n; i++) {
+                            dirty_area += (uint64_t)rects[i].w * (uint64_t)rects[i].h;
+                            if (rects[i].x < min_x) min_x = rects[i].x;
+                            if (rects[i].y < min_y) min_y = rects[i].y;
+                            if (rects[i].x + rects[i].w > max_x) max_x = rects[i].x + rects[i].w;
+                            if (rects[i].y + rects[i].h > max_y) max_y = rects[i].y + rects[i].h;
+                        }
+                        uint64_t bbox_area = (max_x > min_x && max_y > min_y)
+                                             ? (uint64_t)(max_x - min_x) * (uint64_t)(max_y - min_y)
+                                             : 0ull;
+                        uint64_t coalesce_limit = posix_win_has_visible()
+                                                  ? (dirty_area * 2ull)
+                                                  : (dirty_area + (dirty_area >> 1));
+                        if (n == 1) {
                             g_asi->gfx->present_rect(rects[0].x, rects[0].y,
                                                      rects[0].w, rects[0].h);
-                    } else if ((n > 4 || (bbox_area > 0 && bbox_area <= dirty_area + (dirty_area >> 1))) &&
-                               max_x > min_x && max_y > min_y) {
-                        g_asi->gfx->present_rect(min_x, min_y, max_x - min_x, max_y - min_y);
-                    } else {
-                        for (int i = 0; i < n; i++) {
-                            if (rects[i].w > 0 && rects[i].h > 0)
+                        } else if ((n > 4 || (bbox_area > 0 && bbox_area <= coalesce_limit)) &&
+                                   max_x > min_x && max_y > min_y) {
+                            g_asi->gfx->present_rect(min_x, min_y, max_x - min_x, max_y - min_y);
+                        } else {
+                            for (int i = 0; i < n; i++) {
                                 g_asi->gfx->present_rect(rects[i].x, rects[i].y,
                                                          rects[i].w, rects[i].h);
+                            }
                         }
                     }
                 }

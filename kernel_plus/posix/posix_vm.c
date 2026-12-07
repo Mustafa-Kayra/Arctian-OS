@@ -50,6 +50,8 @@ typedef struct {
     uint64_t  size;
     uint64_t  npages;
     uint64_t *frames;
+    uint32_t  seals;
+    uint8_t   allow_sealing;
 } posix_shm_t;
 
 static posix_shm_t s_shms[POSIX_MAX_SHMS];
@@ -83,6 +85,8 @@ int posix_shm_create(uint64_t size) {
             s_shms[i].size = size;
             s_shms[i].npages = npages;
             s_shms[i].frames = frames;
+            s_shms[i].seals = F_SEAL_SEAL;
+            s_shms[i].allow_sealing = 0;
             id = i;
             break;
         }
@@ -123,6 +127,8 @@ void posix_shm_unref(int shm_id) {
         s_shms[shm_id].size = 0;
         s_shms[shm_id].npages = 0;
         s_shms[shm_id].frames = 0;
+        s_shms[shm_id].seals = 0;
+        s_shms[shm_id].allow_sealing = 0;
     }
     spin_unlock(&s_shm_lock);
     sched_irq_restore(f);
@@ -151,6 +157,18 @@ int posix_shm_resize(int shm_id, uint64_t new_size) {
     uint64_t f = sched_irq_save();
     spin_lock(&s_shm_lock);
     if (!s_shms[shm_id].used) { spin_unlock(&s_shm_lock); sched_irq_restore(f); return -ENOENT; }
+    uint64_t old_sz = s_shms[shm_id].size;
+    uint32_t seals  = s_shms[shm_id].seals;
+    if ((seals & F_SEAL_SHRINK) && new_size < old_sz) {
+        spin_unlock(&s_shm_lock);
+        sched_irq_restore(f);
+        return -EPERM;
+    }
+    if ((seals & F_SEAL_GROW) && new_size > old_sz) {
+        spin_unlock(&s_shm_lock);
+        sched_irq_restore(f);
+        return -EPERM;
+    }
     uint64_t old_n = s_shms[shm_id].npages;
     uint64_t *old_f = s_shms[shm_id].frames;
     if (need <= old_n) {
@@ -189,6 +207,47 @@ int posix_shm_resize(int shm_id, uint64_t new_size) {
     spin_unlock(&s_shm_lock);
     sched_irq_restore(f);
     if (old_f) kfree(old_f);
+    return 0;
+}
+
+int posix_shm_init_sealing(int shm_id, int allow_sealing) {
+    if (shm_id < 0 || shm_id >= POSIX_MAX_SHMS) return -EINVAL;
+    uint64_t f = sched_irq_save();
+    spin_lock(&s_shm_lock);
+    if (!s_shms[shm_id].used) { spin_unlock(&s_shm_lock); sched_irq_restore(f); return -ENOENT; }
+    s_shms[shm_id].allow_sealing = allow_sealing ? 1u : 0u;
+    s_shms[shm_id].seals = allow_sealing ? 0u : F_SEAL_SEAL;
+    spin_unlock(&s_shm_lock);
+    sched_irq_restore(f);
+    return 0;
+}
+
+int posix_shm_add_seals(int shm_id, uint32_t seals) {
+    if (shm_id < 0 || shm_id >= POSIX_MAX_SHMS) return -EINVAL;
+    if (seals & ~(F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE))
+        return -EINVAL;
+    uint64_t f = sched_irq_save();
+    spin_lock(&s_shm_lock);
+    if (!s_shms[shm_id].used) { spin_unlock(&s_shm_lock); sched_irq_restore(f); return -ENOENT; }
+    if (!s_shms[shm_id].allow_sealing || (s_shms[shm_id].seals & F_SEAL_SEAL)) {
+        spin_unlock(&s_shm_lock);
+        sched_irq_restore(f);
+        return -EPERM;
+    }
+    s_shms[shm_id].seals |= seals;
+    spin_unlock(&s_shm_lock);
+    sched_irq_restore(f);
+    return 0;
+}
+
+int posix_shm_get_seals(int shm_id, uint32_t *seals_out) {
+    if (shm_id < 0 || shm_id >= POSIX_MAX_SHMS) return -EINVAL;
+    uint64_t f = sched_irq_save();
+    spin_lock(&s_shm_lock);
+    if (!s_shms[shm_id].used) { spin_unlock(&s_shm_lock); sched_irq_restore(f); return -ENOENT; }
+    if (seals_out) *seals_out = s_shms[shm_id].seals;
+    spin_unlock(&s_shm_lock);
+    sched_irq_restore(f);
     return 0;
 }
 
@@ -542,14 +601,37 @@ int64_t posix_sys_mmap(posix_proc_t *p, uint64_t addr, uint64_t len,
 
     posix_file_t *file = 0;
     int shm_id = -1;
+    uint64_t afs_fsize = 0;
+    uint8_t *afs_bounce = 0;
+    uint64_t afs_bounce_sz = 0;
     if (!is_anon) {
         file = posix_fd_get(p, fd);
         if (!file) return -EBADF;
         if (file->kind == PFD_SHM) {
             shm_id = file->obj_id;
+            if (is_shared && (prot & PROT_WRITE)) {
+                if ((file->flags & O_ACCMODE) == O_RDONLY)
+                    return -EACCES;
+                uint32_t seals = 0;
+                if (posix_shm_get_seals(shm_id, &seals) == 0 &&
+                    (seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)))
+                    return -EPERM;
+            }
         } else if (file->kind == PFD_GFX) {
             shm_id = posix_gfx_shm_id(file->obj_id);
-        } else if (file->kind != PFD_AFS && file->kind != PFD_VFILE) {
+        } else if (file->kind == PFD_AFS) {
+            if (file->afs_handle) {
+                asi_stat_t ast;
+                memset(&ast, 0, sizeof(ast));
+                if (afs_stat_handle(file->afs_handle, &ast) == 0)
+                    afs_fsize = ast.size;
+                uint64_t npages_est = alen >> 12;
+                if (npages_est > 1 && off < afs_fsize) {
+                    afs_bounce_sz = (npages_est >= 16) ? (64ull * 1024ull) : (npages_est * PAGE_SZ);
+                    afs_bounce = (uint8_t *)kmalloc((size_t)afs_bounce_sz);
+                }
+            }
+        } else if (file->kind != PFD_VFILE) {
             return -ENODEV;
         }
     }
@@ -570,12 +652,14 @@ int64_t posix_sys_mmap(posix_proc_t *p, uint64_t addr, uint64_t len,
         if ((addr & (PAGE_SZ - 1ull)) || !vmm_space_user_range(addr, alen)) {
             spin_unlock(&p->lock);
             sched_irq_restore(fl);
+            if (afs_bounce) kfree(afs_bounce);
             if (own_shm && shm_id >= 0) posix_shm_unref(shm_id);
             return -EINVAL;
         }
         if (is_norepl && vma_overlaps(p, addr, addr + alen)) {
             spin_unlock(&p->lock);
             sched_irq_restore(fl);
+            if (afs_bounce) kfree(afs_bounce);
             if (own_shm && shm_id >= 0) posix_shm_unref(shm_id);
             return -EEXIST;
         }
@@ -589,6 +673,7 @@ int64_t posix_sys_mmap(posix_proc_t *p, uint64_t addr, uint64_t len,
         if (!va) {
             spin_unlock(&p->lock);
             sched_irq_restore(fl);
+            if (afs_bounce) kfree(afs_bounce);
             if (own_shm && shm_id >= 0) posix_shm_unref(shm_id);
             return -ENOMEM;
         }
@@ -645,39 +730,81 @@ int64_t posix_sys_mmap(posix_proc_t *p, uint64_t addr, uint64_t len,
         if (own_shm && shm_id >= 0) posix_shm_unref(shm_id);
         spin_unlock(&p->lock);
         sched_irq_restore(fl);
+        if (afs_bounce) kfree(afs_bounce);
         return -ENOMEM;
     }
 
-    /* Dosya destekli mmap: AFS / VFILE icerigini eslenen cercevelere kopyala. */
+    /* Dosya destekli mmap: AFS / VFILE icerigini eslenen cercevelere kopyala (EOF sonrasi sifir). */
     if (!is_anon && shm_id < 0 && file) {
-        for (uint64_t i = 0; i < npages; i++) {
-            uint64_t pte = vmm_space_get_user_pte(p->space, va + i * PAGE_SZ);
-            uint64_t pa = pte & VMM_ADDR_MASK;
-            uint64_t foff = off + i * PAGE_SZ;
-            if (file->kind == PFD_AFS && file->afs_handle) {
-                afs_read_at(file->afs_handle, (void *)(uintptr_t)pa,
-                            (uint32_t)PAGE_SZ, (uint32_t)foff);
-            } else if (file->kind == PFD_VFILE && file->vdata && foff < file->vlen) {
+        if (file->kind == PFD_AFS && file->afs_handle && off < afs_fsize && off <= 0xFFFFFFFFull) {
+            uint64_t avail = afs_fsize - off;
+            if (avail > alen) avail = alen;
+            if (afs_bounce && afs_bounce_sz >= PAGE_SZ) {
+                uint64_t done = 0;
+                while (done < avail) {
+                    uint64_t chunk = avail - done;
+                    if (chunk > afs_bounce_sz) chunk = afs_bounce_sz;
+                    uint32_t got = afs_read_at(file->afs_handle, afs_bounce,
+                                               (uint32_t)chunk, (uint32_t)(off + done));
+                    if (got == 0) break;
+                    for (uint64_t boff = 0; boff < got; boff += PAGE_SZ) {
+                        uint64_t pg_idx = (done + boff) >> 12;
+                        uint64_t pte = vmm_space_get_user_pte(p->space, va + pg_idx * PAGE_SZ);
+                        uint64_t pa = pte & VMM_ADDR_MASK;
+                        uint64_t cp = got - boff;
+                        if (cp > PAGE_SZ) cp = PAGE_SZ;
+                        memcpy((void *)(uintptr_t)pa, afs_bounce + boff, (size_t)cp);
+                        if (cp < PAGE_SZ)
+                            memset((uint8_t *)(uintptr_t)pa + cp, 0, (size_t)(PAGE_SZ - cp));
+                    }
+                    done += got;
+                    if (got < chunk) break;
+                }
+            } else {
+                for (uint64_t i = 0; i < npages; i++) {
+                    uint64_t foff = off + i * PAGE_SZ;
+                    if (foff >= afs_fsize || foff > 0xFFFFFFFFull) break;
+                    uint64_t pte = vmm_space_get_user_pte(p->space, va + i * PAGE_SZ);
+                    uint64_t pa = pte & VMM_ADDR_MASK;
+                    uint32_t got = afs_read_at(file->afs_handle, (void *)(uintptr_t)pa,
+                                               (uint32_t)PAGE_SZ, (uint32_t)foff);
+                    if (got < PAGE_SZ)
+                        memset((uint8_t *)(uintptr_t)pa + got, 0, (size_t)(PAGE_SZ - got));
+                }
+            }
+        } else if (file->kind == PFD_VFILE && file->vdata) {
+            for (uint64_t i = 0; i < npages; i++) {
+                uint64_t foff = off + i * PAGE_SZ;
+                if (foff >= file->vlen) break;
+                uint64_t pte = vmm_space_get_user_pte(p->space, va + i * PAGE_SZ);
+                uint64_t pa = pte & VMM_ADDR_MASK;
                 uint64_t n = file->vlen - foff;
                 if (n > PAGE_SZ) n = PAGE_SZ;
                 memcpy((void *)(uintptr_t)pa, file->vdata + foff, (size_t)n);
+                if (n < PAGE_SZ)
+                    memset((uint8_t *)(uintptr_t)pa + n, 0, (size_t)(PAGE_SZ - n));
             }
         }
     }
 
     if (posix_vm_add_vma(p, va, va + alen, prot, flags, shm_id) < 0) {
-        for (uint64_t i = 0; i < npages; i++) {
-            uint64_t pte = vmm_space_get_user_pte(p->space, va + i * PAGE_SZ);
-            vmm_space_unmap_user(p->space, va + i * PAGE_SZ);
-            if (pte & VMM_PTE_P) vmm_free_frame(pte & VMM_ADDR_MASK);
+        vma_coalesce_locked(p);
+        if (posix_vm_add_vma(p, va, va + alen, prot, flags, shm_id) < 0) {
+            for (uint64_t i = 0; i < npages; i++) {
+                uint64_t pte = vmm_space_get_user_pte(p->space, va + i * PAGE_SZ);
+                vmm_space_unmap_user(p->space, va + i * PAGE_SZ);
+                if (pte & VMM_PTE_P) vmm_free_frame(pte & VMM_ADDR_MASK);
+            }
+            if (own_shm && shm_id >= 0) posix_shm_unref(shm_id);
+            spin_unlock(&p->lock);
+            sched_irq_restore(fl);
+            if (afs_bounce) kfree(afs_bounce);
+            return -ENOMEM;
         }
-        if (own_shm && shm_id >= 0) posix_shm_unref(shm_id);
-        spin_unlock(&p->lock);
-        sched_irq_restore(fl);
-        return -ENOMEM;
     }
     spin_unlock(&p->lock);
     sched_irq_restore(fl);
+    if (afs_bounce) kfree(afs_bounce);
     return (int64_t)va;
 }
 

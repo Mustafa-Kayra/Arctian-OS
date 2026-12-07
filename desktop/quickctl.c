@@ -24,6 +24,7 @@ static int  s_unread = 0;
 static lv_obj_t *s_qs;          /* hizli ayarlar paneli */
 static lv_obj_t *s_nc;          /* bildirim merkezi */
 static lv_obj_t *s_nc_list;     /* bildirim listesi govdesi */
+static lv_obj_t *s_nc_badge;    /* bildirim sayisi rozeti */
 static lv_obj_t *s_osd;         /* OSD kutusu */
 static lv_obj_t *s_osd_lbl;
 static lv_obj_t *s_osd_bar;
@@ -31,9 +32,69 @@ static lv_timer_t *s_osd_t;
 static lv_obj_t *s_dim;         /* parlaklik karartma perdesi */
 static lv_obj_t *s_night;       /* gece (amber) perdesi */
 
-/* Panel ici etiketler (durum yazilari) */
+/* Panel ici etiketler ve dugme haplari */
 static lv_obj_t *s_wifi_lbl, *s_air_lbl, *s_night_lbl, *s_ses_lbl, *s_par_lbl;
+static lv_obj_t *s_wifi_pill, *s_wifi_knob;
+static lv_obj_t *s_air_pill, *s_air_knob;
+static lv_obj_t *s_night_pill, *s_night_knob;
 static lv_obj_t *s_ses_sl, *s_par_sl;
+static int       s_qs_from_top = -1;
+static int       s_nc_from_top = -1;
+
+static uint32_t qc_col(uint32_t dark_hex, uint32_t theme_val) {
+    return (adl_light() || adl_contrast()) ? theme_val : dark_hex;
+}
+
+#define QC_PANEL_BG   qc_col(0x111520u, ADL_SURFACE)
+#define QC_CARD_BG    qc_col(0x1B2233u, ADL_SURFACE_2)
+#define QC_CARD_HOV   qc_col(0x252F46u, ADL_BORDER)
+#define QC_CARD_PRS   qc_col(0x2D3852u, ADL_BORDER)
+#define QC_BORDER     qc_col(0xFFFFFFu, ADL_BORDER)
+#define QC_BORDER_HOV qc_col(0xFFFFFFu, ADL_ACCENT)
+#define QC_TEXT       qc_col(0xEEF0F6u, ADL_TEXT)
+#define QC_MUTED      qc_col(0x94A3B8u, ADL_TEXT_DIM)
+#define QC_PILL_OFF   qc_col(0x2A3244u, ADL_BORDER)
+
+static const char SVG_QC_VOL[] =
+    "<svg viewBox=\"0 0 24 24\">"
+    "<g fill=\"none\" stroke=\"#EEF0F6\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\">"
+    "<path d=\"M4 9L8 9L13 5L13 19L8 15L4 15Z\"/>"
+    "<path d=\"M16.5 8.8Q19 12 16.5 15.2\"/>"
+    "<path d=\"M19 6.2Q22.5 12 19 17.8\"/>"
+    "</g></svg>";
+
+static const char SVG_QC_SUN[] =
+    "<svg viewBox=\"0 0 24 24\">"
+    "<g fill=\"none\" stroke=\"#EEF0F6\" stroke-width=\"1.7\" stroke-linecap=\"round\">"
+    "<circle cx=\"12\" cy=\"12\" r=\"4.2\"/>"
+    "<path d=\"M12 2.5L12 5M12 19L12 21.5M2.5 12L5 12M19 12L21.5 12\"/>"
+    "<path d=\"M5.3 5.3L7.1 7.1M16.9 16.9L18.7 18.7M18.7 5.3L16.9 7.1M7.1 16.9L5.3 18.7\"/>"
+    "</g></svg>";
+
+static const char SVG_QC_AIR[] =
+    "<svg viewBox=\"0 0 24 24\">"
+    "<g fill=\"none\" stroke=\"#EEF0F6\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\">"
+    "<path d=\"M12 3L14.2 9.5L21 12.5L21 14.5L14.2 13L14 18.2L16.8 20L16.8 21.5L12 20.2L7.2 21.5L7.2 20L10 18.2L9.8 13L3 14.5L3 12.5L9.8 9.5Z\"/>"
+    "</g></svg>";
+
+static const char SVG_QC_MOON[] =
+    "<svg viewBox=\"0 0 24 24\">"
+    "<path d=\"M19.5 14.5Q16 16.2 12.6 13.4Q9.4 10.6 10.6 5.2Q5.4 6.2 4.5 11.4Q3.8 16.8 8.8 19.4Q14.8 21.6 19.5 14.5Z\" "
+    "fill=\"none\" stroke=\"#EEF0F6\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>"
+    "</svg>";
+
+static const char SVG_QC_CAM[] =
+    "<svg viewBox=\"0 0 24 24\">"
+    "<g fill=\"none\" stroke=\"#EEF0F6\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\">"
+    "<rect x=\"3\" y=\"6.5\" width=\"18\" height=\"13\" rx=\"3\"/>"
+    "<path d=\"M8 6.5L9.5 4L14.5 4L16 6.5\"/>"
+    "<circle cx=\"12\" cy=\"13\" r=\"3.2\"/>"
+    "</g></svg>";
+
+static lv_font_t *qc_sub_font(void) {
+    lv_font_t *f = adl_font_get(12);
+    return f ? f : adl_font();
+}
 
 static void scpy24(char *d, int cap, const char *s) {
     int i = 0;
@@ -101,20 +162,6 @@ static void qc_apply_overlays_bright(int bright) {
         else lv_obj_add_flag(s_night, LV_OBJ_FLAG_HIDDEN);
     }
 
-    /* Perdeler qc_reinit() icinde lv_obj_move_background() ile DUVAR KAGIDININ
-     * ARKASINA aliniyordu (z-sirasi: arka plan = en alt); parlaklik karartmasi
-     * ve gece modu bu yuzden hic gorunmuyordu. Artik ETKIN perdeler en one
-     * alinir. Tiklama tehlikesi yok: mk_perde() perdeleri LV_OBJ_FLAG_CLICKABLE
-     * disinda birakir, lv_obj_hit_test() tiklanamayan nesneyi false dondurur ve
-     * tiklamalar alttaki masaustu/pencerelere gecer.
-     *
-     * Artik ETKIN perdeler en one alinir. Guvenlik: perdeler mk_perde()
-     * ile LV_OBJ_FLAG_CLICKABLE disi birakilmistir; lv_obj_hit_test()
-     * (lv_obj_pos.c:1236) tıklanamayan nesneyi false donecegi icin
-     * tiklamalar alttaki masaustu/pencerelere gecer.
-     *
-     * Sira onemli: gece (amber) once, karartma (siyah) sonra — boylece
-     * karartma ustte kalir. Gorunur OSD her zaman en ustte tutulur. */
     if (s_night && night) lv_obj_move_foreground(s_night);
     if (s_dim && !hw_ok && bright < 100) lv_obj_move_foreground(s_dim);
     if (s_osd && !lv_obj_has_flag(s_osd, LV_OBJ_FLAG_HIDDEN))
@@ -360,20 +407,22 @@ static void qc_screenshot(void) {
 /* ------------------------------------------------------------------ */
 static void qc_qs_refresh(void);   /* ileri bildirim */
 
+static void qc_set_pct_label(lv_obj_t *lbl, int v) {
+    if (!lbl) return;
+    char b[8]; int k = 0, t = v;
+    if (t == 0) b[k++] = '0';
+    while (t > 0 && k < 4) { b[k++] = (char)('0' + (t % 10)); t /= 10; }
+    char r[8]; int m = 0; r[m++] = '%';
+    while (k > 0 && m < 7) r[m++] = b[--k];
+    r[m] = 0;
+    lv_label_set_text(lbl, r);
+}
+
 static void ses_cb(lv_event_t *e) {
     lv_obj_t *sl = lv_event_get_target(e);
     int v = lv_slider_get_value(sl);
     if (g_asi && g_asi->audio && g_asi->audio->set_volume) g_asi->audio->set_volume(v);
-    if (s_ses_lbl) {
-        char b[8]; int k = 0, t = v;
-        if (t == 0) b[k++] = '0';
-        while (t > 0 && k < 4) { b[k++] = (char)('0' + (t % 10)); t /= 10; }
-        char r[8]; int m = 0;
-        r[m++] = '%';
-        while (k > 0 && m < 7) r[m++] = b[--k];
-        r[m] = 0;
-        lv_label_set_text(s_ses_lbl, r);
-    }
+    qc_set_pct_label(s_ses_lbl, v);
     qc_osd("Ses", v);
 }
 
@@ -392,16 +441,7 @@ static void ses_end_cb(lv_event_t *e) {
 static void parlak_cb(lv_event_t *e) {
     lv_obj_t *sl = lv_event_get_target(e);
     int v = lv_slider_get_value(sl);
-    if (s_par_lbl) {
-        char b[8]; int k = 0, t = v;
-        if (t == 0) b[k++] = '0';
-        while (t > 0 && k < 4) { b[k++] = (char)('0' + (t % 10)); t /= 10; }
-        char r[8]; int m = 0;
-        r[m++] = '%';
-        while (k > 0 && m < 7) r[m++] = b[--k];
-        r[m] = 0;
-        lv_label_set_text(s_par_lbl, r);
-    }
+    qc_set_pct_label(s_par_lbl, v);
     qc_apply_overlays_bright(v);       /* aninda karart */
     qc_osd("Parlaklık", v);
 }
@@ -412,11 +452,6 @@ static void parlak_end_cb(lv_event_t *e) {
     int v = s_par_sl ? lv_slider_get_value(s_par_sl) : 100;
     char b[8]; itoa_buf(v, b, sizeof(b));
     kv_set("bright", b);
-    /* qc_apply_overlays() parlakligi kv_get_int("bright", 100) ile okur; bu geri
-     * cagri ise kv'ye yazar. Ikisi ayri kaldiginda perde daima "bright=100"
-     * ile kapali kaliyordu, bu yuzden deger yazildiktan hemen sonra perde
-     * yeniden uygulanir. Surukleme sirasinda disk yazimindan kacinmak icin deger
-     * yalnizca birakmada kaydedilir; OSD aninda guncellenir. */
     qc_apply_overlays();
 }
 
@@ -459,22 +494,129 @@ static void night_cb(lv_event_t *e) {
 
 static void shot_cb(lv_event_t *e) { (void)e; qc_screenshot(); }
 
-/* Satir: sol etiket + sagdurum yazisi */
-static lv_obj_t *qc_row(lv_obj_t *p, const char *title, lv_obj_t **lbl) {
-    lv_obj_t *r = lv_obj_create(p);
-    lv_obj_remove_style_all(r);
-    lv_obj_set_size(r, LV_PCT(100), 34);
-    lv_obj_remove_flag(r, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_t *l = lv_label_create(r);
-    lv_label_set_text(l, title);
-    lv_obj_set_style_text_color(l, lv_color_hex(ADL_TEXT), 0);
-    lv_obj_align(l, LV_ALIGN_LEFT_MID, 4, 0);
-    lv_obj_t *st = lv_label_create(r);
+static lv_obj_t *qc_make_card(lv_obj_t *p, int h, int radius, int clickable) {
+    int light_ui = adl_light() || adl_contrast();
+    lv_obj_t *c = lv_obj_create(p);
+    lv_obj_remove_style_all(c);
+    lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(c, LV_PCT(100), h);
+    lv_obj_set_style_radius(c, radius, 0);
+    lv_obj_set_style_bg_color(c, lv_color_hex(QC_CARD_BG), 0);
+    lv_obj_set_style_bg_opa(c, light_ui ? LV_OPA_COVER : 210, 0);
+    lv_obj_set_style_border_width(c, 1, 0);
+    lv_obj_set_style_border_color(c, lv_color_hex(QC_BORDER), 0);
+    lv_obj_set_style_border_opa(c, light_ui ? 120 : 18, 0);
+    if (clickable) {
+        lv_obj_add_flag(c, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_bg_color(c, lv_color_hex(QC_CARD_HOV), LV_STATE_HOVERED);
+        lv_obj_set_style_border_color(c, lv_color_hex(QC_BORDER_HOV), LV_STATE_HOVERED);
+        lv_obj_set_style_border_opa(c, light_ui ? LV_OPA_COVER : 48, LV_STATE_HOVERED);
+        lv_obj_set_style_bg_color(c, lv_color_hex(QC_CARD_PRS), LV_STATE_PRESSED);
+        lv_obj_set_style_border_color(c, lv_color_hex(ADL_ACCENT), LV_STATE_PRESSED);
+        lv_obj_set_style_border_opa(c, LV_OPA_COVER, LV_STATE_PRESSED);
+    }
+    return c;
+}
+
+static void qc_style_slider(lv_obj_t *sl) {
+    lv_obj_set_style_bg_color(sl, lv_color_hex(QC_PILL_OFF), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(sl, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(sl, 3, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(sl, lv_color_hex(ADL_ACCENT), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(sl, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(sl, 3, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(sl, lv_color_hex(0xFFFFFF), LV_PART_KNOB);
+    lv_obj_set_style_bg_opa(sl, LV_OPA_COVER, LV_PART_KNOB);
+    lv_obj_set_style_border_width(sl, 2, LV_PART_KNOB);
+    lv_obj_set_style_border_color(sl, lv_color_hex(ADL_ACCENT), LV_PART_KNOB);
+    lv_obj_set_style_pad_all(sl, 4, LV_PART_KNOB);
+    lv_obj_set_style_shadow_width(sl, 0, LV_PART_KNOB);
+}
+
+static lv_obj_t *qc_slider_card(lv_obj_t *p, const char *svg, const char *title,
+                                int minv, int maxv, lv_obj_t **lbl_out,
+                                lv_event_cb_t chg_cb, lv_event_cb_t end_cb) {
+    lv_obj_t *card = qc_make_card(p, 56, dk_s(13), 0);
+    lv_obj_t *ic = make_icon(card, svg, 16);
+    if (ic) {
+        lv_obj_remove_flag(ic, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_pos(ic, 12, 10);
+    }
+    lv_obj_t *t = lv_label_create(card);
+    lv_label_set_text(t, title);
+    lv_obj_set_style_text_color(t, lv_color_hex(QC_TEXT), 0);
+    lv_obj_set_pos(t, 36, 9);
+
+    lv_obj_t *val = lv_label_create(card);
+    lv_label_set_text(val, "%100");
+    lv_obj_set_style_text_color(val, lv_color_hex(ADL_ACCENT), 0);
+    lv_obj_set_style_text_font(val, qc_sub_font(), 0);
+    lv_obj_align(val, LV_ALIGN_TOP_RIGHT, -12, 10);
+    if (lbl_out) *lbl_out = val;
+
+    lv_obj_t *sl = lv_slider_create(card);
+    lv_obj_set_size(sl, 268, 6);
+    lv_obj_set_pos(sl, 12, 37);
+    lv_slider_set_range(sl, minv, maxv);
+    qc_style_slider(sl);
+    lv_obj_add_event_cb(sl, chg_cb, LV_EVENT_VALUE_CHANGED, 0);
+    lv_obj_add_event_cb(sl, end_cb, LV_EVENT_RELEASED, 0);
+    return sl;
+}
+
+static lv_obj_t *qc_toggle_card(lv_obj_t *p, const char *svg, const char *title,
+                                lv_obj_t **sub_out, lv_obj_t **pill_out,
+                                lv_obj_t **knob_out, lv_event_cb_t cb) {
+    lv_obj_t *card = qc_make_card(p, 44, dk_s(13), 1);
+    lv_obj_add_event_cb(card, cb, LV_EVENT_CLICKED, 0);
+
+    lv_obj_t *ic = make_icon(card, svg, 18);
+    if (ic) {
+        lv_obj_remove_flag(ic, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_align(ic, LV_ALIGN_LEFT_MID, 12, 0);
+    }
+
+    lv_obj_t *t = lv_label_create(card);
+    lv_label_set_text(t, title);
+    lv_obj_set_style_text_color(t, lv_color_hex(QC_TEXT), 0);
+    lv_obj_align(t, LV_ALIGN_LEFT_MID, 40, -7);
+
+    lv_obj_t *st = lv_label_create(card);
     lv_label_set_text(st, "");
-    lv_obj_set_style_text_color(st, lv_color_hex(ADL_ACCENT), 0);
-    lv_obj_align(st, LV_ALIGN_RIGHT_MID, -4, 0);
-    if (lbl) *lbl = st;
-    return r;
+    lv_obj_set_style_text_color(st, lv_color_hex(QC_MUTED), 0);
+    lv_obj_set_style_text_font(st, qc_sub_font(), 0);
+    lv_obj_align(st, LV_ALIGN_LEFT_MID, 40, 9);
+    if (sub_out) *sub_out = st;
+
+    lv_obj_t *pill = lv_obj_create(card);
+    lv_obj_remove_style_all(pill);
+    lv_obj_remove_flag(pill, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(pill, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(pill, 38, 20);
+    lv_obj_set_style_radius(pill, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(pill, 1, 0);
+    lv_obj_align(pill, LV_ALIGN_RIGHT_MID, -12, 0);
+
+    lv_obj_t *knob = lv_obj_create(pill);
+    lv_obj_remove_style_all(knob);
+    lv_obj_remove_flag(knob, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(knob, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_size(knob, 14, 14);
+    lv_obj_set_style_radius(knob, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(knob, LV_OPA_COVER, 0);
+
+    if (pill_out) *pill_out = pill;
+    if (knob_out) *knob_out = knob;
+    return card;
+}
+
+static void qc_set_pill(lv_obj_t *pill, lv_obj_t *knob, int on) {
+    if (!pill || !knob) return;
+    lv_obj_set_style_bg_color(pill, lv_color_hex(on ? ADL_ACCENT : QC_PILL_OFF), 0);
+    lv_obj_set_style_border_color(pill, lv_color_hex(on ? ADL_ACCENT : QC_BORDER_HOV), 0);
+    lv_obj_set_style_bg_color(knob, lv_color_hex(on ? 0xFFFFFFu : 0xCBD5E1u), 0);
+    lv_obj_align(knob, on ? LV_ALIGN_RIGHT_MID : LV_ALIGN_LEFT_MID, on ? -3 : 3, 0);
 }
 
 
@@ -492,110 +634,149 @@ static void qc_qs_refresh(void) {
     if (s_night_lbl)
         lv_label_set_text(s_night_lbl, night ? "Açık" : "Kapalı");
 
+    qc_set_pill(s_wifi_pill, s_wifi_knob, wifi);
+    qc_set_pill(s_air_pill, s_air_knob, air);
+    qc_set_pill(s_night_pill, s_night_knob, night);
+
     if (s_ses_sl) {
         int v = (g_asi && g_asi->audio && g_asi->audio->volume)
                 ? g_asi->audio->volume() : kv_get_int("volume", kv_get_int("vol", 50));
         lv_slider_set_value(s_ses_sl, v, LV_ANIM_OFF);
-        if (s_ses_lbl) {
-            char b[8]; int k = 0, t = v;
-            if (t == 0) b[k++] = '0';
-            while (t > 0 && k < 4) { b[k++] = (char)('0' + (t % 10)); t /= 10; }
-            char r[8]; int m = 0; r[m++] = '%';
-            while (k > 0 && m < 7) r[m++] = b[--k];
-            r[m] = 0;
-            lv_label_set_text(s_ses_lbl, r);
-        }
+        qc_set_pct_label(s_ses_lbl, v);
     }
     if (s_par_sl) {
         int v = kv_get_int("bright", 100);
         lv_slider_set_value(s_par_sl, v, LV_ANIM_OFF);
-        if (s_par_lbl) {
-            char b[8]; int k = 0, t = v;
-            if (t == 0) b[k++] = '0';
-            while (t > 0 && k < 4) { b[k++] = (char)('0' + (t % 10)); t /= 10; }
-            char r[8]; int m = 0; r[m++] = '%';
-            while (k > 0 && m < 7) r[m++] = b[--k];
-            r[m] = 0;
-            lv_label_set_text(s_par_lbl, r);
-        }
+        qc_set_pct_label(s_par_lbl, v);
     }
+}
+
+static void qc_anim_y_cb(void *var, int32_t v) {
+    lv_obj_set_y((lv_obj_t *)var, v);
+}
+
+static void qc_anim_opa_cb(void *var, int32_t v) {
+    lv_obj_set_style_opa((lv_obj_t *)var, (lv_opa_t)v, 0);
+}
+
+static void qc_animate_open(lv_obj_t *panel, int from_top, int target_y) {
+    if (!panel) return;
+    lv_anim_delete(panel, NULL);
+    if (g_reduce_motion) {
+        lv_obj_set_y(panel, target_y);
+        lv_obj_set_style_opa(panel, LV_OPA_COVER, 0);
+        return;
+    }
+    int dy = dk_s(18);
+    int start_y = from_top ? (target_y - dy) : (target_y + dy);
+    lv_obj_set_y(panel, start_y);
+    lv_obj_set_style_opa(panel, LV_OPA_TRANSP, 0);
+
+    lv_anim_t ay;
+    lv_anim_init(&ay);
+    lv_anim_set_var(&ay, panel);
+    lv_anim_set_values(&ay, start_y, target_y);
+    lv_anim_set_duration(&ay, 210);
+    lv_anim_set_path_cb(&ay, lv_anim_path_overshoot);
+    lv_anim_set_exec_cb(&ay, qc_anim_y_cb);
+    lv_anim_start(&ay);
+
+    lv_anim_t ao;
+    lv_anim_init(&ao);
+    lv_anim_set_var(&ao, panel);
+    lv_anim_set_values(&ao, LV_OPA_TRANSP, LV_OPA_COVER);
+    lv_anim_set_duration(&ao, 140);
+    lv_anim_set_path_cb(&ao, lv_anim_path_ease_out);
+    lv_anim_set_exec_cb(&ao, qc_anim_opa_cb);
+    lv_anim_start(&ao);
+}
+
+static void qc_hide_panel(lv_obj_t *panel) {
+    if (!panel) return;
+    lv_anim_delete(panel, NULL);
+    lv_obj_set_style_opa(panel, LV_OPA_COVER, 0);
+    lv_obj_add_flag(panel, LV_OBJ_FLAG_HIDDEN);
+}
+
+static int qc_anchor_panel(lv_obj_t *panel, int from_top) {
+    if (!panel) return dk_s(6);
+    lv_obj_update_layout(panel);
+    int sw = (g_asi && g_asi->gfx && g_asi->gfx->width) ? g_asi->gfx->width() : 1280;
+    int sh = (g_asi && g_asi->gfx && g_asi->gfx->height) ? g_asi->gfx->height() : 720;
+    int pw = lv_obj_get_width(panel);
+    int ph = lv_obj_get_height(panel);
+    if (pw <= 0) pw = 320;
+    if (ph <= 0) ph = 360;
+    int x = sw - pw - 14;
+    int y = from_top ? (tb_topbar_height() + dk_s(6)) : (sh - TB_BH - TB_Y_OFF - ph - dk_s(10));
+    if (x < 6) x = 6;
+    if (y < 6) y = 6;
+    lv_obj_set_align(panel, LV_ALIGN_TOP_LEFT);
+    lv_obj_set_pos(panel, x, y);
+    return y;
+}
+
+static void qc_style_panel_shell(lv_obj_t *p, int w, int h, int pad, int row_gap) {
+    int light_ui = adl_light() || adl_contrast();
+    lv_obj_remove_style_all(p);
+    lv_obj_remove_flag(p, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(p, w, h);
+    lv_obj_set_style_radius(p, dk_s(20), 0);
+    lv_obj_set_style_bg_color(p, lv_color_hex(QC_PANEL_BG), 0);
+    lv_obj_set_style_bg_opa(p, light_ui ? 236 : 228, 0);
+    lv_obj_set_style_border_width(p, 1, 0);
+    lv_obj_set_style_border_color(p, lv_color_hex(QC_BORDER), 0);
+    lv_obj_set_style_border_opa(p, light_ui ? 160 : 34, 0);
+    lv_obj_set_style_shadow_width(p, dk_s(22), 0);
+    lv_obj_set_style_shadow_color(p, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_shadow_opa(p, 68, 0);
+    lv_obj_set_style_shadow_ofs_y(p, dk_s(6), 0);
+    lv_obj_set_style_pad_all(p, pad, 0);
+    lv_obj_set_style_pad_row(p, row_gap, 0);
+    lv_obj_set_flex_flow(p, LV_FLEX_FLOW_COLUMN);
 }
 
 
 static void qc_build_qs(void) {
-    int W = 300, H = 356;
+    int W = 320, H = 382;
     s_qs = lv_obj_create(lv_screen_active());
-    lv_obj_remove_style_all(s_qs);
-    lv_obj_set_size(s_qs, W, H);
-    lv_obj_set_style_radius(s_qs, 14, 0);
-    lv_obj_set_style_bg_color(s_qs, lv_color_hex(ADL_SURFACE), 0);
-    lv_obj_set_style_bg_opa(s_qs, 245, 0);
-    lv_obj_set_style_border_width(s_qs, 1, 0);
-    lv_obj_set_style_border_color(s_qs, lv_color_hex(ADL_BORDER), 0);
-    lv_obj_set_style_shadow_width(s_qs, 18, 0);
-    lv_obj_set_style_shadow_color(s_qs, lv_color_hex(0), 0);
-    lv_obj_set_style_shadow_opa(s_qs, 130, 0);
-    lv_obj_set_style_pad_all(s_qs, 14, 0);
-    lv_obj_set_style_pad_row(s_qs, 6, 0);
-    /* LVGL'de varsayilan layout yoktur: flex flow kurulmazsa tum cocuklar
-     * (baslik + 6 satir + 2 slider = 9 oge) (0,0)'a yigilir ve panelde tek bir
-     * metin bandi gorunur. Bu yuzden satirlar dikey akisla dizilir. */
-    lv_obj_set_flex_flow(s_qs, LV_FLEX_FLOW_COLUMN);
-    lv_obj_align(s_qs, LV_ALIGN_BOTTOM_RIGHT, -24, -(TB_BH + TB_Y_OFF + 16));
+    qc_style_panel_shell(s_qs, W, H, 14, 8);
+    qc_anchor_panel(s_qs, 0);
     lv_obj_add_flag(s_qs, LV_OBJ_FLAG_HIDDEN);
 
-    lv_obj_t *hd = lv_label_create(s_qs);
+    lv_obj_t *hdr = lv_obj_create(s_qs);
+    lv_obj_remove_style_all(hdr);
+    lv_obj_remove_flag(hdr, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(hdr, LV_PCT(100), 22);
+    lv_obj_t *hd = lv_label_create(hdr);
     lv_label_set_text(hd, "Hızlı Ayarlar");
-    lv_obj_set_style_text_color(hd, lv_color_hex(ADL_ACCENT), 0);
+    lv_obj_set_style_text_color(hd, lv_color_hex(QC_TEXT), 0);
+    lv_obj_align(hd, LV_ALIGN_LEFT_MID, 2, 0);
 
-    /* Ses */
-    lv_obj_t *r1 = qc_row(s_qs, "Ses", &s_ses_lbl);
-    (void)r1;
-    s_ses_sl = lv_slider_create(s_qs);
-    /* Yukseklik bilincli 26 yapildi: flex flow'dan once slider dogal
-     * yuksekligi kontrolsuzdu ve 6 satir + 2 slider + 8 bosluk panelin
-     * 328px'lik ic alaniyla sigmaya bagliydi. 26 ile toplam 320 (varsayilan
-     * 20px baslik) -> panel tam sigar, tasma olmaz. */
-    lv_obj_set_size(s_ses_sl, LV_PCT(100), 26);
-    lv_slider_set_range(s_ses_sl, 0, 100);
-    lv_obj_add_event_cb(s_ses_sl, ses_cb, LV_EVENT_VALUE_CHANGED, 0);
-    lv_obj_add_event_cb(s_ses_sl, ses_end_cb, LV_EVENT_RELEASED, 0);
+    s_ses_sl = qc_slider_card(s_qs, SVG_QC_VOL, "Ses", 0, 100,
+                              &s_ses_lbl, ses_cb, ses_end_cb);
+    s_par_sl = qc_slider_card(s_qs, SVG_QC_SUN, "Parlaklık", 30, 100,
+                              &s_par_lbl, parlak_cb, parlak_end_cb);
 
-    /* Parlaklik */
-    lv_obj_t *r2 = qc_row(s_qs, "Parlaklık", &s_par_lbl);
-    (void)r2;
-    s_par_sl = lv_slider_create(s_qs);
-    lv_obj_set_size(s_par_sl, LV_PCT(100), 26);
-    lv_slider_set_range(s_par_sl, 30, 100);      /* en koyu %70 karartma */
-    lv_obj_add_event_cb(s_par_sl, parlak_cb, LV_EVENT_VALUE_CHANGED, 0);
-    lv_obj_add_event_cb(s_par_sl, parlak_end_cb, LV_EVENT_RELEASED, 0);
-
-    /* Wi-Fi */
-    lv_obj_t *rw = qc_row(s_qs, "Wi-Fi", &s_wifi_lbl);
-    lv_obj_add_flag(rw, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(rw, wifi_cb, LV_EVENT_CLICKED, 0);
-
-    /* Ucak modu */
-    lv_obj_t *ra = qc_row(s_qs, "Uçak modu", &s_air_lbl);
-    lv_obj_add_flag(ra, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(ra, air_cb, LV_EVENT_CLICKED, 0);
-
-    /* Gece modu */
-    lv_obj_t *rn = qc_row(s_qs, "Gece modu", &s_night_lbl);
-    lv_obj_add_flag(rn, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(rn, night_cb, LV_EVENT_CLICKED, 0);
+    qc_toggle_card(s_qs, SVG_DK_WIFI, "Wi-Fi",
+                   &s_wifi_lbl, &s_wifi_pill, &s_wifi_knob, wifi_cb);
+    qc_toggle_card(s_qs, SVG_QC_AIR, "Uçak modu",
+                   &s_air_lbl, &s_air_pill, &s_air_knob, air_cb);
+    qc_toggle_card(s_qs, SVG_QC_MOON, "Gece modu",
+                   &s_night_lbl, &s_night_pill, &s_night_knob, night_cb);
 
     /* Ekran goruntusu */
-    lv_obj_t *rs = lv_obj_create(s_qs);
-    lv_obj_remove_style_all(rs);
-    lv_obj_set_size(rs, LV_PCT(100), 34);
-    lv_obj_remove_flag(rs, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(rs, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t *rs = qc_make_card(s_qs, 40, dk_s(13), 1);
     lv_obj_add_event_cb(rs, shot_cb, LV_EVENT_CLICKED, 0);
+    lv_obj_t *cam = make_icon(rs, SVG_QC_CAM, 18);
+    if (cam) {
+        lv_obj_remove_flag(cam, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_align(cam, LV_ALIGN_LEFT_MID, 12, 0);
+    }
     lv_obj_t *sl2 = lv_label_create(rs);
     lv_label_set_text(sl2, "Ekran görüntüsü al");
-    lv_obj_set_style_text_color(sl2, lv_color_hex(ADL_TEXT), 0);
-    lv_obj_center(sl2);
+    lv_obj_set_style_text_color(sl2, lv_color_hex(QC_TEXT), 0);
+    lv_obj_align(sl2, LV_ALIGN_LEFT_MID, 40, 0);
 
     qc_qs_refresh();
 }
@@ -607,31 +788,53 @@ static void qc_build_qs(void) {
 void qc_nc_fill(void) {
     if (!s_nc_list) return;
     lv_obj_clean(s_nc_list);
+    if (s_nc_badge) {
+        if (s_n > 0) {
+            char nb[8]; itoa_buf(s_n, nb, sizeof(nb));
+            lv_label_set_text(s_nc_badge, nb);
+            lv_obj_clear_flag(lv_obj_get_parent(s_nc_badge), LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(lv_obj_get_parent(s_nc_badge), LV_OBJ_FLAG_HIDDEN);
+        }
+    }
     if (s_n == 0) {
-        lv_obj_t *e = lv_label_create(s_nc_list);
-        lv_label_set_text(e, "Bildirim yok");
-        lv_obj_set_style_text_color(e, lv_color_hex(ADL_TEXT_DIM), 0);
+        lv_obj_t *empty = lv_obj_create(s_nc_list);
+        lv_obj_remove_style_all(empty);
+        lv_obj_remove_flag(empty, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(empty, LV_PCT(100), 180);
+        lv_obj_t *bi = make_icon(empty, SVG_DK_BELL, 26);
+        if (bi) lv_obj_align(bi, LV_ALIGN_CENTER, 0, -14);
+        lv_obj_t *e = lv_label_create(empty);
+        lv_label_set_text(e, "Yeni bildirim yok");
+        lv_obj_set_style_text_color(e, lv_color_hex(QC_MUTED), 0);
+        lv_obj_align(e, LV_ALIGN_CENTER, 0, 18);
         return;
     }
     for (int i = 0; i < s_n; i++) {
-        lv_obj_t *c = lv_obj_create(s_nc_list);
-        lv_obj_remove_style_all(c);
-        lv_obj_set_size(c, LV_PCT(100), 48);
-        lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_set_style_bg_color(c, lv_color_hex(ADL_SURFACE_2), 0);
-        lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
-        lv_obj_set_style_radius(c, 8, 0);
+        lv_obj_t *c = qc_make_card(s_nc_list, 56, dk_s(13), 0);
+
+        lv_obj_t *bar = lv_obj_create(c);
+        lv_obj_remove_style_all(bar);
+        lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(bar, 3, 32);
+        lv_obj_set_style_radius(bar, 2, 0);
+        lv_obj_set_style_bg_color(bar, lv_color_hex(ADL_ACCENT), 0);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+        lv_obj_align(bar, LV_ALIGN_LEFT_MID, 10, 0);
+
         lv_obj_t *t = lv_label_create(c);
         lv_label_set_text(t, s_nt[i]);
-        lv_obj_set_style_text_color(t, lv_color_hex(ADL_ACCENT), 0);
-        lv_obj_set_pos(t, 8, 4);
-        lv_obj_set_width(t, 250);
+        lv_obj_set_style_text_color(t, lv_color_hex(QC_TEXT), 0);
+        lv_obj_set_pos(t, 22, 8);
+        lv_obj_set_width(t, 256);
         lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
+
         lv_obj_t *m = lv_label_create(c);
         lv_label_set_text(m, s_nm[i]);
-        lv_obj_set_style_text_color(m, lv_color_hex(ADL_TEXT_DIM), 0);
-        lv_obj_set_pos(m, 8, 26);
-        lv_obj_set_width(m, 250);
+        lv_obj_set_style_text_color(m, lv_color_hex(QC_MUTED), 0);
+        lv_obj_set_style_text_font(m, qc_sub_font(), 0);
+        lv_obj_set_pos(m, 22, 31);
+        lv_obj_set_width(m, 256);
         lv_label_set_long_mode(m, LV_LABEL_LONG_DOT);
     }
 }
@@ -645,47 +848,48 @@ static void qc_nc_clear_cb(lv_event_t *e) {
 
 
 static void qc_build_nc(void) {
-    int W = 300, H = 320;
+    int W = 320, H = 340;
     s_nc = lv_obj_create(lv_screen_active());
-    lv_obj_remove_style_all(s_nc);
-    lv_obj_set_size(s_nc, W, H);
-    lv_obj_set_style_radius(s_nc, 14, 0);
-    lv_obj_set_style_bg_color(s_nc, lv_color_hex(ADL_SURFACE), 0);
-    lv_obj_set_style_bg_opa(s_nc, 245, 0);
-    lv_obj_set_style_border_width(s_nc, 1, 0);
-    lv_obj_set_style_border_color(s_nc, lv_color_hex(ADL_BORDER), 0);
-    lv_obj_set_style_shadow_width(s_nc, 18, 0);
-    lv_obj_set_style_shadow_color(s_nc, lv_color_hex(0), 0);
-    lv_obj_set_style_shadow_opa(s_nc, 130, 0);
-    lv_obj_set_style_pad_all(s_nc, 12, 0);
-    lv_obj_set_style_pad_row(s_nc, 8, 0);
-    /* Bildirim govdesi de dikey flex akis kullanir; kurulmazsa baslik, liste ve
-     * "Temizle" dugmesi (0,0)'a yigilir. Icerik 20+8+230+8+34=300 px, 296 px'lik
-     * alani 4 px asar; panelin 12 px'lik alt boslugu bunu karsilar. */
-    lv_obj_set_flex_flow(s_nc, LV_FLEX_FLOW_COLUMN);
-    lv_obj_align(s_nc, LV_ALIGN_BOTTOM_RIGHT, -24, -(TB_BH + TB_Y_OFF + 16));
+    qc_style_panel_shell(s_nc, W, H, 14, 8);
+    qc_anchor_panel(s_nc, 0);
     lv_obj_add_flag(s_nc, LV_OBJ_FLAG_HIDDEN);
 
-    lv_obj_t *hd = lv_label_create(s_nc);
+    lv_obj_t *hdr = lv_obj_create(s_nc);
+    lv_obj_remove_style_all(hdr);
+    lv_obj_remove_flag(hdr, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(hdr, LV_PCT(100), 24);
+    lv_obj_t *hd = lv_label_create(hdr);
     lv_label_set_text(hd, "Bildirimler");
-    lv_obj_set_style_text_color(hd, lv_color_hex(ADL_ACCENT), 0);
+    lv_obj_set_style_text_color(hd, lv_color_hex(QC_TEXT), 0);
+    lv_obj_align(hd, LV_ALIGN_LEFT_MID, 2, 0);
+
+    lv_obj_t *bpill = lv_obj_create(hdr);
+    lv_obj_remove_style_all(bpill);
+    lv_obj_remove_flag(bpill, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(bpill, 24, 18);
+    lv_obj_set_style_radius(bpill, 9, 0);
+    lv_obj_set_style_bg_color(bpill, lv_color_hex(ADL_ACCENT), 0);
+    lv_obj_set_style_bg_opa(bpill, LV_OPA_COVER, 0);
+    lv_obj_align(bpill, LV_ALIGN_RIGHT_MID, -2, 0);
+    s_nc_badge = lv_label_create(bpill);
+    lv_label_set_text(s_nc_badge, "0");
+    lv_obj_set_style_text_color(s_nc_badge, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(s_nc_badge, qc_sub_font(), 0);
+    lv_obj_center(s_nc_badge);
 
     s_nc_list = lv_obj_create(s_nc);
     lv_obj_remove_style_all(s_nc_list);
-    lv_obj_set_size(s_nc_list, LV_PCT(100), 230);
+    lv_obj_set_size(s_nc_list, LV_PCT(100), 236);
     lv_obj_remove_flag(s_nc_list, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_pad_row(s_nc_list, 6, 0);
     lv_obj_set_flex_flow(s_nc_list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_scroll_dir(s_nc_list, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(s_nc_list, LV_SCROLLBAR_MODE_AUTO);
 
-    lv_obj_t *clr = lv_button_create(s_nc);
-    lv_obj_set_size(clr, LV_PCT(100), 34);
-    lv_obj_set_style_radius(clr, 8, 0);
-    lv_obj_set_style_bg_color(clr, lv_color_hex(ADL_SURFACE_2), 0);
+    lv_obj_t *clr = qc_make_card(s_nc, 36, dk_s(13), 1);
     lv_obj_t *cl = lv_label_create(clr);
-    lv_label_set_text(cl, "Temizle");
-    lv_obj_set_style_text_color(cl, lv_color_hex(ADL_TEXT), 0);
+    lv_label_set_text(cl, "Tümünü temizle");
+    lv_obj_set_style_text_color(cl, lv_color_hex(QC_TEXT), 0);
     lv_obj_center(cl);
     lv_obj_add_event_cb(clr, qc_nc_clear_cb, LV_EVENT_CLICKED, 0);
 
@@ -696,29 +900,42 @@ static void qc_build_nc(void) {
 /* ------------------------------------------------------------------ */
 /* Ac/kapa                                                             */
 /* ------------------------------------------------------------------ */
-void qc_show_quick(void) {
-    if (!s_qs) return;
-    if (lv_obj_has_flag(s_qs, LV_OBJ_FLAG_HIDDEN)) {
-        qc_qs_refresh();
-        lv_obj_clear_flag(s_qs, LV_OBJ_FLAG_HIDDEN);
-        if (s_nc) lv_obj_add_flag(s_nc, LV_OBJ_FLAG_HIDDEN);   /* ayni anda tek */
-        lv_obj_move_foreground(s_qs);
+static void qc_toggle_panel(lv_obj_t *panel, lv_obj_t *other,
+                            int *panel_from_top, int *other_from_top,
+                            int from_top, void (*refresh_fn)(void)) {
+    if (!panel) return;
+    from_top = from_top ? 1 : 0;
+    if (lv_obj_has_flag(panel, LV_OBJ_FLAG_HIDDEN) || *panel_from_top != from_top) {
+        net_panel_close();
+        if (refresh_fn) refresh_fn();
+        lv_obj_clear_flag(panel, LV_OBJ_FLAG_HIDDEN);
+        int target_y = qc_anchor_panel(panel, from_top);
+        *panel_from_top = from_top;
+        qc_hide_panel(other);   /* ayni anda tek */
+        if (other_from_top) *other_from_top = -1;
+        lv_obj_move_foreground(panel);
+        qc_animate_open(panel, from_top, target_y);
     } else {
-        lv_obj_add_flag(s_qs, LV_OBJ_FLAG_HIDDEN);
+        qc_hide_panel(panel);
+        *panel_from_top = -1;
     }
 }
 
+void qc_show_quick_at(int from_top) {
+    qc_toggle_panel(s_qs, s_nc, &s_qs_from_top, &s_nc_from_top, from_top, qc_qs_refresh);
+}
+
+void qc_show_quick(void) {
+    qc_show_quick_at(0);
+}
+
+
+void qc_show_notif_at(int from_top) {
+    qc_toggle_panel(s_nc, s_qs, &s_nc_from_top, &s_qs_from_top, from_top, qc_nc_fill);
+}
 
 void qc_show_notif(void) {
-    if (!s_nc) return;
-    if (lv_obj_has_flag(s_nc, LV_OBJ_FLAG_HIDDEN)) {
-        qc_nc_fill();
-        lv_obj_clear_flag(s_nc, LV_OBJ_FLAG_HIDDEN);
-        if (s_qs) lv_obj_add_flag(s_qs, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_move_foreground(s_nc);
-    } else {
-        lv_obj_add_flag(s_nc, LV_OBJ_FLAG_HIDDEN);
-    }
+    qc_show_notif_at(0);
 }
 
 
@@ -737,31 +954,41 @@ static lv_obj_t *mk_perde(uint32_t color) {
 
 
 void qc_close_panels(void) {
-    if (s_qs) lv_obj_add_flag(s_qs, LV_OBJ_FLAG_HIDDEN);
-    if (s_nc) lv_obj_add_flag(s_nc, LV_OBJ_FLAG_HIDDEN);
+    qc_hide_panel(s_qs);
+    qc_hide_panel(s_nc);
+    s_qs_from_top = -1;
+    s_nc_from_top = -1;
 }
 
 void qc_destroy(void) {
     if (s_osd_t) { lv_timer_delete(s_osd_t); s_osd_t = 0; }
-    if (s_qs)    { lv_obj_delete(s_qs); s_qs = 0; }
-    if (s_nc)    { lv_obj_delete(s_nc); s_nc = 0; }
+    if (s_qs)    { lv_anim_delete(s_qs, NULL); lv_obj_delete(s_qs); s_qs = 0; }
+    if (s_nc)    { lv_anim_delete(s_nc, NULL); lv_obj_delete(s_nc); s_nc = 0; }
     if (s_osd)   { lv_obj_delete(s_osd); s_osd = 0; }
     if (s_dim)   { lv_obj_delete(s_dim); s_dim = 0; }
     if (s_night) { lv_obj_delete(s_night); s_night = 0; }
-    s_nc_list = 0;
+    s_nc_list = 0; s_nc_badge = 0;
     s_osd_lbl = 0; s_osd_bar = 0;
     s_wifi_lbl = 0; s_air_lbl = 0; s_night_lbl = 0;
+    s_wifi_pill = 0; s_wifi_knob = 0;
+    s_air_pill = 0; s_air_knob = 0;
+    s_night_pill = 0; s_night_knob = 0;
     s_ses_lbl = 0; s_par_lbl = 0; s_ses_sl = 0; s_par_sl = 0;
+    s_qs_from_top = -1; s_nc_from_top = -1;
 }
 
 void qc_reinit(void) {
     /* eski nesneler kabuk yeniden kurulumunda silinmis olabilir; zamanlayici
      * ekranda degil, o yuzden elle temizlenir */
     if (s_osd_t) { lv_timer_delete(s_osd_t); s_osd_t = 0; }
-    s_qs = 0; s_nc = 0; s_nc_list = 0;
+    s_qs = 0; s_nc = 0; s_nc_list = 0; s_nc_badge = 0;
     s_osd = 0; s_osd_lbl = 0; s_osd_bar = 0;
     s_wifi_lbl = 0; s_air_lbl = 0; s_night_lbl = 0;
+    s_wifi_pill = 0; s_wifi_knob = 0;
+    s_air_pill = 0; s_air_knob = 0;
+    s_night_pill = 0; s_night_knob = 0;
     s_ses_lbl = 0; s_par_lbl = 0; s_ses_sl = 0; s_par_sl = 0;
+    s_qs_from_top = -1; s_nc_from_top = -1;
 
     lv_obj_t *scr = lv_screen_active();
 
@@ -773,27 +1000,33 @@ void qc_reinit(void) {
     qc_apply_overlays();
 
     /* OSD */
+    int light_ui = adl_light() || adl_contrast();
     s_osd = lv_obj_create(scr);
     lv_obj_remove_style_all(s_osd);
-    lv_obj_set_size(s_osd, 280, 60);
-    lv_obj_set_style_radius(s_osd, 12, 0);
-    lv_obj_set_style_bg_color(s_osd, lv_color_hex(ADL_SURFACE), 0);
-    lv_obj_set_style_bg_opa(s_osd, 245, 0);
+    lv_obj_set_size(s_osd, 280, 62);
+    lv_obj_set_style_radius(s_osd, dk_s(20), 0);
+    lv_obj_set_style_bg_color(s_osd, lv_color_hex(QC_PANEL_BG), 0);
+    lv_obj_set_style_bg_opa(s_osd, light_ui ? 236 : 228, 0);
     lv_obj_set_style_border_width(s_osd, 1, 0);
-    lv_obj_set_style_border_color(s_osd, lv_color_hex(ADL_ACCENT), 0);
-    lv_obj_set_style_shadow_width(s_osd, 16, 0);
-    lv_obj_set_style_shadow_color(s_osd, lv_color_hex(0), 0);
-    lv_obj_set_style_shadow_opa(s_osd, 130, 0);
-    lv_obj_align(s_osd, LV_ALIGN_BOTTOM_MID, 0, -(TB_BH + TB_Y_OFF + 24));
+    lv_obj_set_style_border_color(s_osd, lv_color_hex(QC_BORDER), 0);
+    lv_obj_set_style_border_opa(s_osd, light_ui ? 160 : 34, 0);
+    lv_obj_set_style_shadow_width(s_osd, dk_s(22), 0);
+    lv_obj_set_style_shadow_color(s_osd, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_shadow_opa(s_osd, 68, 0);
+    lv_obj_set_style_shadow_ofs_y(s_osd, dk_s(6), 0);
+    lv_obj_align(s_osd, LV_ALIGN_BOTTOM_MID, 0, -(TB_BH + TB_Y_OFF + 20));
     lv_obj_add_flag(s_osd, LV_OBJ_FLAG_HIDDEN);
     s_osd_lbl = lv_label_create(s_osd);
     lv_label_set_text(s_osd_lbl, "Ses %0");
-    lv_obj_set_style_text_color(s_osd_lbl, lv_color_hex(ADL_TEXT), 0);
-    lv_obj_set_pos(s_osd_lbl, 14, 10);
+    lv_obj_set_style_text_color(s_osd_lbl, lv_color_hex(QC_TEXT), 0);
+    lv_obj_set_pos(s_osd_lbl, 14, 12);
     s_osd_bar = lv_slider_create(s_osd);
-    lv_obj_set_size(s_osd_bar, 252, 10);
-    lv_obj_set_pos(s_osd_bar, 14, 36);
+    lv_obj_set_size(s_osd_bar, 252, 6);
+    lv_obj_set_pos(s_osd_bar, 14, 38);
     lv_slider_set_range(s_osd_bar, 0, 100);
+    qc_style_slider(s_osd_bar);
+    lv_obj_set_style_pad_all(s_osd_bar, 0, LV_PART_KNOB);
+    lv_obj_set_style_border_width(s_osd_bar, 0, LV_PART_KNOB);
     lv_obj_clear_flag(s_osd_bar, LV_OBJ_FLAG_CLICKABLE);   /* yalnizca gosterge */
 
     qc_build_qs();

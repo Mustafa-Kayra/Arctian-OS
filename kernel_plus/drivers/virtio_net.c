@@ -38,10 +38,11 @@
 #define VIRTQ_DESC_F_WRITE         2u
 #define VIRTQ_AVAIL_F_NO_INTERRUPT 1u
 
-#define VNET_MAX_QSIZE  64u
-#define VNET_MAX_BUFS   32u
+#define VNET_MAX_QSIZE  256u
+#define VNET_MAX_BUFS   128u
 #define VNET_BUF_STRIDE 2048u
 #define VNET_HDR_STRIDE 16u
+#define VNET_RX_BATCH   32u
 
 typedef struct __attribute__((packed)) {
     uint32_t device_feature_select;
@@ -146,6 +147,7 @@ typedef struct {
     vnet_queue_t txq;
     bool         tx_busy[VNET_MAX_BUFS];
     uint16_t     tx_cursor;
+    uint16_t     rx_notify_pending;
     volatile uint32_t tx_lock;
     volatile uint32_t rx_lock;
 } vnet_state_t;
@@ -260,13 +262,33 @@ static void vnet_post_rx_slot(uint16_t slot) {
 
     uint16_t aidx = q->avail->idx;
     q->avail->ring[aidx % q->qsize] = d0;
-    __asm__ volatile("mfence" ::: "memory");
+    __asm__ volatile("" ::: "memory");
     q->avail->idx = (uint16_t)(aidx + 1u);
+}
+
+static uint64_t vnet_map_bar_va(uint8_t bar_idx, uint64_t baddr, uint64_t bsize) {
+    if (baddr < (uint64_t)VMM_USER_BASE) {
+        if (vmm_map_mmio_range(baddr, bsize) != 0) mmio_map(baddr, bsize);
+        return baddr;
+    }
+    /* High 64-bit PCI BARs (>= VMM_USER_BASE) fall in Ring-3 PML4[1..255],
+     * which vmm_space_create() zeroes; map them in shared kernel PML4[258]. */
+    uint64_t map_sz = bsize ? bsize : 0x1000ull;
+    if (map_sz > 0x1000000ull) map_sz = 0x1000000ull;
+    uint64_t pa0 = baddr & ~0xFFFull;
+    uint64_t pa1 = (baddr + map_sz + 0xFFFull) & ~0xFFFull;
+    uint64_t va_base = 0xFFFF810000000000ull + ((uint64_t)bar_idx << 24);
+    for (uint64_t off = 0; off < (pa1 - pa0); off += 0x1000ull) {
+        vmm_map_kernel_page(va_base + off, pa0 + off, VMM_PTE_W | VMM_PTE_PCD);
+    }
+    return va_base + (baddr & 0xFFFull);
 }
 
 static bool vnet_probe_pci_device(uint8_t bus, uint8_t slot, uint8_t func, uint16_t dev_id) {
     pci_bar_t bars[6];
+    uint64_t bar_va[6];
     memset(bars, 0, sizeof(bars));
+    memset(bar_va, 0, sizeof(bar_va));
     for (int i = 0; i < 6; i++) {
         bars[i] = pci_read_bar(bus, slot, func, i);
         if (bars[i].is_64bit && i < 5) i++;
@@ -293,11 +315,14 @@ static bool vnet_probe_pci_device(uint8_t bus, uint8_t slot, uint8_t func, uint1
             uint32_t length   = pci_config_readl(bus, slot, func, (uint8_t)(cap_ptr + 12u));
 
             if (bar_idx < 6u && !bars[bar_idx].is_io && bars[bar_idx].address != 0) {
-                uint64_t baddr = bars[bar_idx].address;
-                uint64_t bsize = bars[bar_idx].size ? bars[bar_idx].size : (uint64_t)(offset + length);
-                if (vmm_map_mmio_range(baddr, bsize) != 0) mmio_map(baddr, bsize);
+                if (!bar_va[bar_idx]) {
+                    uint64_t baddr = bars[bar_idx].address;
+                    uint64_t min_sz = (uint64_t)offset + (uint64_t)length;
+                    uint64_t bsize = (bars[bar_idx].size > min_sz) ? bars[bar_idx].size : min_sz;
+                    bar_va[bar_idx] = vnet_map_bar_va(bar_idx, baddr, bsize);
+                }
 
-                uint64_t ptr = baddr + (uint64_t)offset;
+                uint64_t ptr = bar_va[bar_idx] + (uint64_t)offset;
                 switch (cfg_type) {
                     case VIRTIO_PCI_CAP_COMMON_CFG:
                         s_vnet.common = (volatile vnet_common_cfg_t *)(uintptr_t)ptr;
@@ -468,8 +493,9 @@ bool virtio_net_has_packet(void) {
 
 static void vnet_reclaim_tx_locked(void) {
     vnet_queue_t *q = &s_vnet.txq;
-    while (q->last_used_idx != q->used->idx) {
-        __asm__ volatile("mfence" ::: "memory");
+    uint16_t used_idx = q->used->idx;
+    __asm__ volatile("" ::: "memory");
+    while (q->last_used_idx != used_idx) {
         uint16_t u = (uint16_t)(q->last_used_idx % q->qsize);
         uint32_t d = q->used->ring[u].id;
         q->last_used_idx++;
@@ -513,16 +539,20 @@ bool virtio_net_send(const void *frame, size_t len) {
             q->desc[d1].flags = 0u;
             q->desc[d1].next  = 0u;
 
-            __asm__ volatile("mfence" ::: "memory");
+            __asm__ volatile("" ::: "memory");
             uint16_t aidx = q->avail->idx;
             q->avail->ring[aidx % q->qsize] = d0;
-            __asm__ volatile("mfence" ::: "memory");
+            __asm__ volatile("" ::: "memory");
             q->avail->idx = (uint16_t)(aidx + 1u);
             __asm__ volatile("mfence" ::: "memory");
             *q->notify = 1u;
 
             vnet_lock_rel(&s_vnet.tx_lock, fl);
             return true;
+        }
+        if (attempt > 0 && (attempt & 0x3FFu) == 0u) {
+            __asm__ volatile("mfence" ::: "memory");
+            *s_vnet.txq.notify = 1u;
         }
         vnet_lock_rel(&s_vnet.tx_lock, fl);
         __asm__ volatile("pause" ::: "memory");
@@ -531,18 +561,98 @@ bool virtio_net_send(const void *frame, size_t len) {
     return false;
 }
 
+int virtio_net_poll(virtio_net_rx_cb_t cb, void *ctx, uint32_t max_pkts) {
+    if (!s_vnet.present || !cb) return 0;
+
+    vnet_queue_t *q = &s_vnet.rxq;
+    uint32_t batch_cap = q->nbufs / 2u;
+    if (batch_cap == 0u) batch_cap = 1u;
+    if (batch_cap > VNET_RX_BATCH) batch_cap = VNET_RX_BATCH;
+
+    uint32_t delivered = 0;
+    const size_t hdr_sz = sizeof(vnet_hdr_v1_t);
+
+    while (delivered < max_pkts) {
+        uint16_t slots[VNET_RX_BATCH];
+        uint16_t lens[VNET_RX_BATCH];
+        uint16_t bad_slots[VNET_RX_BATCH];
+        uint32_t nvalid = 0;
+        uint32_t nbad = 0;
+        uint32_t rem = max_pkts - delivered;
+        uint32_t limit = (rem < batch_cap) ? rem : batch_cap;
+
+        uint64_t fl = vnet_lock_acq(&s_vnet.rx_lock);
+        uint16_t used_idx = q->used->idx;
+        __asm__ volatile("" ::: "memory");
+        while ((nvalid + nbad) < limit && q->last_used_idx != used_idx) {
+            uint16_t u = (uint16_t)(q->last_used_idx % q->qsize);
+            uint32_t head_desc = q->used->ring[u].id;
+            uint32_t total_len = q->used->ring[u].len;
+            q->last_used_idx++;
+
+            uint32_t slot = head_desc / 2u;
+            if (slot >= q->nbufs) continue;
+
+            if (total_len > hdr_sz) {
+                size_t frame_len = (size_t)total_len - hdr_sz;
+                if (frame_len <= NET_PKT_MAX) {
+                    slots[nvalid] = (uint16_t)slot;
+                    lens[nvalid] = (uint16_t)frame_len;
+                    nvalid++;
+                    continue;
+                }
+            }
+            bad_slots[nbad++] = (uint16_t)slot;
+        }
+        for (uint32_t i = 0; i < nbad; i++) {
+            vnet_post_rx_slot(bad_slots[i]);
+        }
+        if (nvalid == 0 && (nbad > 0 || s_vnet.rx_notify_pending > 0)) {
+            s_vnet.rx_notify_pending = 0;
+            __asm__ volatile("mfence" ::: "memory");
+            *q->notify = 0u;
+        }
+        vnet_lock_rel(&s_vnet.rx_lock, fl);
+
+        if (nvalid == 0) break;
+
+        for (uint32_t i = 0; i < nvalid; i++) {
+            cb(vnet_buf_va(q, slots[i]), lens[i], ctx);
+        }
+
+        fl = vnet_lock_acq(&s_vnet.rx_lock);
+        for (uint32_t i = 0; i < nvalid; i++) {
+            vnet_post_rx_slot(slots[i]);
+        }
+        s_vnet.rx_notify_pending = 0;
+        __asm__ volatile("mfence" ::: "memory");
+        *q->notify = 0u;
+        vnet_lock_rel(&s_vnet.rx_lock, fl);
+
+        delivered += nvalid;
+    }
+
+    return (int)delivered;
+}
+
 int virtio_net_recv(void *buf, size_t cap) {
     if (!s_vnet.present) return -1;
 
     uint64_t fl = vnet_lock_acq(&s_vnet.rx_lock);
     vnet_queue_t *q = &s_vnet.rxq;
 
-    if (q->last_used_idx == q->used->idx) {
+    uint16_t used_idx = q->used->idx;
+    if (q->last_used_idx == used_idx) {
+        if (s_vnet.rx_notify_pending > 0) {
+            s_vnet.rx_notify_pending = 0;
+            __asm__ volatile("mfence" ::: "memory");
+            *q->notify = 0u;
+        }
         vnet_lock_rel(&s_vnet.rx_lock, fl);
         return 0;
     }
 
-    __asm__ volatile("mfence" ::: "memory");
+    __asm__ volatile("" ::: "memory");
     uint16_t u = (uint16_t)(q->last_used_idx % q->qsize);
     uint32_t head_desc = q->used->ring[u].id;
     uint32_t total_len = q->used->ring[u].len;
@@ -566,12 +676,14 @@ int virtio_net_recv(void *buf, size_t cap) {
         }
     }
 
-    /* Immediately re-post consumed RX descriptor to keep receiveq full */
+    /* Immediately re-post consumed RX descriptor; batch MMIO doorbell if more frames wait */
     vnet_post_rx_slot((uint16_t)slot);
-    __asm__ volatile("mfence" ::: "memory");
-    *q->notify = 0u;
+    if (++s_vnet.rx_notify_pending >= 8u || q->last_used_idx == q->used->idx) {
+        s_vnet.rx_notify_pending = 0;
+        __asm__ volatile("mfence" ::: "memory");
+        *q->notify = 0u;
+    }
 
-    if (s_vnet.isr_cfg) (void)*s_vnet.isr_cfg;
     vnet_lock_rel(&s_vnet.rx_lock, fl);
     return rc;
 }
@@ -593,4 +705,9 @@ bool virtio_net_drv_recv(void *ctx, uint8_t *buf, uint16_t *length) {
     if (n <= 0) return false;
     *length = (uint16_t)n;
     return true;
+}
+
+int virtio_net_drv_poll(void *ctx, virtio_net_rx_cb_t cb, void *cb_ctx, uint32_t budget) {
+    (void)ctx;
+    return virtio_net_poll(cb, cb_ctx, budget);
 }

@@ -101,16 +101,20 @@ static int wlf_low_map_page(wlf_user_t *out, uint64_t va, uint64_t pa, uint64_t 
     uint32_t i2 = (uint32_t)((va >> 21) & 0x1FFu);
     uint32_t i1 = (uint32_t)((va >> 12) & 0x1FFu);
 
-    if (!(u_pd[i2] & VMM_PTE_P) || (u_pd[i2] & VMM_PTE_HUGE)) {
+    if (!(u_pd[i2] & VMM_PTE_P) || (u_pd[i2] & VMM_PTE_HUGE) || !(u_pd[i2] & VMM_PTE_U)) {
         if (out->pt_frame_count >= WLF_USER_MAX_PT) return WLF_USER_ERR_NO_MEM;
         uint64_t pt_pa = vmm_alloc_frame();
         if (!pt_pa) return WLF_USER_ERR_NO_MEM;
         out->pt_frames[out->pt_frame_count++] = pt_pa;
         uint64_t *pt = (uint64_t *)(uintptr_t)pt_pa;
-        if (u_pd[i2] & VMM_PTE_HUGE) {
+        if ((u_pd[i2] & VMM_PTE_P) && (u_pd[i2] & VMM_PTE_HUGE)) {
             uint64_t base_2m = u_pd[i2] & ~0x1FFFFFull & VMM_ADDR_MASK;
             for (uint32_t k = 0; k < 512u; k++)
                 pt[k] = (base_2m + (uint64_t)k * WLF_PAGE_SIZE) | VMM_PTE_P | VMM_PTE_W;
+        } else if (u_pd[i2] & VMM_PTE_P) {
+            const uint64_t *k_pt = (const uint64_t *)(uintptr_t)(u_pd[i2] & VMM_ADDR_MASK);
+            for (uint32_t k = 0; k < 512u; k++)
+                pt[k] = (k_pt[k] & VMM_PTE_P) ? (k_pt[k] & ~VMM_PTE_U) : 0ull;
         }
         u_pd[i2] = pt_pa | VMM_PTE_P | VMM_PTE_W | VMM_PTE_U;
     }
@@ -232,9 +236,12 @@ uint64_t wlf_user_start(const void *image, uint64_t size, wlf_user_t *out) {
         out->frame_count = i + 1u;
 
         va = base_va + (uint64_t)i * WLF_PAGE_SIZE;
-        /* Kod: yazilamaz (X), veri/yigin: W + NX. B3: tablo+stub ve dongu
-         * sayfalari X (salt okunur calisma), tampon sayfasi W + NX. */
-        if (i < (uint32_t)code_pages) flags = 0ull;
+        /* Duz native .wlf imajinda .text + .rodata + .data ayni image_size
+         * icinde paketlenir ve .bss hemen image_size bitiminden (son kod
+         * sayfasinin icinden) baslar. Ayri .data siniri olmadigindan
+         * goruntu sayfalari W+X eslenir; salt-bss/yigin sayfalari W+NX.
+         * B3: tablo+stub ve dongu sayfalari X, tampon sayfasi W + NX. */
+        if (i < (uint32_t)code_pages) flags = VMM_PTE_W;
         else if (i >= (uint32_t)(code_pages + data_pages + stack_pages))
             flags = (i == (uint32_t)total_pages - 1u) ? flags_data : 0ull;
         else flags = flags_data;

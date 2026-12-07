@@ -43,7 +43,7 @@ void posix_syscall_enable_cpu(void) {
                 : (uint64_t)(uintptr_t)(s_syscall_fallback_stack + sizeof(s_syscall_fallback_stack));
         }
         wrmsr64(MSR_GS_BASE, (uint64_t)(uintptr_t)pc);
-        wrmsr64(MSR_KERNEL_GS_BASE, (uint64_t)(uintptr_t)pc);
+        wrmsr64(MSR_KERNEL_GS_BASE, sched_get_gs_base());
     }
 
     /* EFER.SCE = 1 (SYSCALL/SYSRET etkin) */
@@ -242,27 +242,6 @@ static void statx_resolve_path(posix_proc_t *p, int dirfd, const char *in, char 
     out[pos] = 0;
 }
 
-static void *statx_afs_lookup(const char *path) {
-    void *h = afs_find_handle(path);
-    if (h) return h;
-    const char *p = (path[0] == '/') ? path + 1 : path;
-    h = afs_find_handle(p);
-    if (h) return h;
-    char cpath[208];
-    cpath[0] = 'C'; cpath[1] = ':'; cpath[2] = '/';
-    size_t n = strlen(p);
-    if (n + 4 > sizeof(cpath)) return 0;
-    memcpy(cpath + 3, p, n + 1);
-    h = afs_find_handle(cpath);
-    if (h) return h;
-    if (n > 0 && cpath[3 + n - 1] != '/' && n + 5 <= sizeof(cpath)) {
-        cpath[3 + n] = '/';
-        cpath[3 + n + 1] = 0;
-        h = afs_find_handle(cpath);
-    }
-    return h;
-}
-
 static int64_t posix_sys_statx(posix_proc_t *p, int dirfd, uint64_t path_va,
                                int flags, uint32_t mask, uint64_t statx_va) {
     (void)mask;
@@ -295,6 +274,7 @@ static int64_t posix_sys_statx(posix_proc_t *p, int dirfd, uint64_t path_va,
                 int sid = (f->kind == PFD_GFX) ? posix_gfx_shm_id(f->obj_id) : f->obj_id;
                 stx.stx_size = posix_shm_size(sid);
             } else if (f->kind == PFD_AFS && f->afs_handle) {
+                stx.stx_ino = (uint64_t)(uintptr_t)f->afs_handle;
                 asi_stat_t ast;
                 memset(&ast, 0, sizeof(ast));
                 if (afs_stat_handle(f->afs_handle, &ast) == 0) {
@@ -318,7 +298,16 @@ static int64_t posix_sys_statx(posix_proc_t *p, int dirfd, uint64_t path_va,
     if (posix_ucstr_in(raw, sizeof(raw), path_va) < 0) return -EFAULT;
     statx_resolve_path(p, dirfd, raw, path, sizeof(path));
 
-    if (strcmp(path, "/") == 0 || strcmp(path, "/etc") == 0 || strcmp(path, "/dev") == 0) {
+    if (strcmp(path, "/") == 0 || strcmp(path, "/etc") == 0 || strcmp(path, "/dev") == 0 ||
+        strcmp(path, "/tmp") == 0 || strcmp(path, "/run") == 0 ||
+        strcmp(path, "/run/user") == 0 || strcmp(path, "/run/user/1000") == 0 ||
+        strcmp(path, "/dev/shm") == 0) {
+        if (strcmp(path, "/tmp") == 0 && !afs_find_handle("C:/tmp/")) afs_ensure_dir("C:/tmp");
+        else if ((strcmp(path, "/run") == 0 || strcmp(path, "/run/user") == 0 ||
+                  strcmp(path, "/run/user/1000") == 0) && !afs_find_handle("C:/run/user/1000/"))
+            afs_ensure_dir("C:/run/user/1000");
+        else if (strcmp(path, "/dev/shm") == 0 && !afs_find_handle("C:/dev_shm/"))
+            afs_ensure_dir("C:/dev_shm");
         stx.stx_mode = (uint16_t)(S_IFDIR | 0755u);
     } else if (strcmp(path, "/etc/resolv.conf") == 0) {
         stx.stx_mode = (uint16_t)(S_IFREG | 0444u);
@@ -330,16 +319,20 @@ static int64_t posix_sys_statx(posix_proc_t *p, int dirfd, uint64_t path_va,
                strcmp(path, "/dev/dsp") == 0 || strcmp(path, "/dev/audio") == 0) {
         stx.stx_mode = (uint16_t)(S_IFCHR | 0666u);
     } else {
-        void *h = statx_afs_lookup(path);
-        if (!h) return -ENOENT;
+        int follow = (flags & AT_SYMLINK_NOFOLLOW) ? 0 : 1;
         asi_stat_t ast;
-        memset(&ast, 0, sizeof(ast));
-        int ok = (afs_stat_handle(h, &ast) == 0);
-        int is_dir = (ok && ast.is_dir);
-        uint32_t perm = (ok && (ast.mode & 07777u)) ? (ast.mode & 07777u) : (is_dir ? 0755u : 0644u);
+        int lerr = 0;
+        void *h = posix_afs_lookup(path, follow, 0, 0, &ast, &lerr);
+        if (!h) return (lerr < 0) ? lerr : -ENOENT;
+        if (ast.mode & AFS_MODE_SYMLINK) {
+            stx.stx_mode = (uint16_t)(S_IFLNK | 0777u);
+        } else {
+            int is_dir = ast.is_dir ? 1 : 0;
+            uint32_t perm = (ast.mode & 07777u) ? (ast.mode & 07777u) : (is_dir ? 0755u : 0644u);
+            stx.stx_mode = (uint16_t)((is_dir ? S_IFDIR : S_IFREG) | perm);
+        }
         stx.stx_uid = ast.uid;
         stx.stx_gid = ast.gid;
-        stx.stx_mode = (uint16_t)((is_dir ? S_IFDIR : S_IFREG) | perm);
         stx.stx_size = ast.size;
         stx.stx_ino = (uint64_t)(uintptr_t)h;
     }
@@ -377,8 +370,13 @@ void posix_syscall_dispatch(posix_regs_t *regs) {
     case NR_lseek:      ret = posix_sys_lseek(p, (int)a1, (int64_t)a2, (int)a3); break;
     case NR_readv:      ret = posix_sys_readv(p, (int)a1, a2, (int)a3); break;
     case NR_writev:     ret = posix_sys_writev(p, (int)a1, a2, (int)a3); break;
+    case NR_preadv:     ret = posix_sys_preadv(p, (int)a1, a2, (int)a3, (int64_t)a4); break;
+    case NR_preadv2:    ret = ((int64_t)a4 == -1) ? posix_sys_readv(p, (int)a1, a2, (int)a3) : posix_sys_preadv(p, (int)a1, a2, (int)a3, (int64_t)a4); break;
+    case NR_pwritev:    ret = posix_sys_pwritev(p, (int)a1, a2, (int)a3, (int64_t)a4); break;
+    case NR_pwritev2:   ret = ((int64_t)a4 == -1) ? posix_sys_writev(p, (int)a1, a2, (int)a3) : posix_sys_pwritev(p, (int)a1, a2, (int)a3, (int64_t)a4); break;
     case NR_pread64:    ret = posix_sys_pread64(p, (int)a1, a2, a3, (int64_t)a4); break;
     case NR_pwrite64:   ret = posix_sys_pwrite64(p, (int)a1, a2, a3, (int64_t)a4); break;
+    case NR_sendfile:   ret = posix_sys_sendfile(p, (int)a1, (int)a2, a3, a4); break;
     case NR_poll:       ret = posix_sys_poll(p, a1, a2, (int)a3); break;
     case NR_ppoll: {
         int tmo = -1;
@@ -408,19 +406,25 @@ void posix_syscall_dispatch(posix_regs_t *regs) {
     case NR_fcntl:      ret = posix_sys_fcntl(p, (int)a1, (int)a2, a3); break;
     case NR_flock:
     case NR_fsync:
-    case NR_fdatasync:  ret = 0; break;
+    case NR_fdatasync:
+    case NR_fadvise64:  ret = 0; break;
     case NR_ftruncate:  ret = posix_sys_ftruncate(p, (int)a1, (int64_t)a2); break;
+    case NR_fallocate:  ret = posix_sys_fallocate(p, (int)a1, (int)a2, (int64_t)a3, (int64_t)a4); break;
     case NR_getcwd:     ret = posix_sys_getcwd(p, a1, a2); break;
     case NR_chdir:      ret = posix_sys_chdir(p, a1); break;
     case NR_mkdir:      ret = posix_sys_mkdirat(p, AT_FDCWD, a1, (uint32_t)a2); break;
     case NR_mkdirat:    ret = posix_sys_mkdirat(p, (int)a1, a2, (uint32_t)a3); break;
     case NR_unlink:     ret = posix_sys_unlinkat(p, AT_FDCWD, a1, 0); break;
     case NR_rmdir:      ret = posix_sys_unlinkat(p, AT_FDCWD, a1, 0); break;
+    case NR_link:       ret = posix_sys_linkat(p, AT_FDCWD, a1, AT_FDCWD, a2, 0); break;
+    case NR_linkat:     ret = posix_sys_linkat(p, (int)a1, a2, (int)a3, a4, (int)a5); break;
     case NR_unlinkat:   ret = posix_sys_unlinkat(p, (int)a1, a2, (int)a3); break;
     case NR_rename:     ret = posix_sys_rename(p, a1, a2); break;
     case NR_renameat:
     case NR_renameat2:  ret = posix_sys_rename(p, a2, a4); break;
     case NR_getdents64: ret = posix_sys_getdents64(p, (int)a1, a2, a3); break;
+    case NR_symlink:    ret = posix_sys_symlinkat(p, a1, AT_FDCWD, a2); break;
+    case NR_symlinkat:  ret = posix_sys_symlinkat(p, a1, (int)a2, a3); break;
     case NR_readlink:   ret = posix_sys_readlinkat(p, AT_FDCWD, a1, a2, a3); break;
     case NR_readlinkat: ret = posix_sys_readlinkat(p, (int)a1, a2, a3, a4); break;
     case NR_chmod:
@@ -434,6 +438,17 @@ void posix_syscall_dispatch(posix_regs_t *regs) {
     case NR_umask:      ret = 0022; break;
     case NR_statfs:
     case NR_fstatfs:    ret = posix_sys_statfs(a2); break;
+    case NR_getpriority: ret = 20; break;
+    case NR_setpriority: ret = 0; break;
+    case NR_getrusage: {
+        int who = (int)a1;
+        if (who != 0 && who != -1 && who != 1) { ret = -EINVAL; break; }
+        if (!a2) { ret = -EFAULT; break; }
+        uint8_t ru[144];
+        memset(ru, 0, sizeof(ru));
+        ret = posix_ucopy_out(a2, ru, sizeof(ru));
+        break;
+    }
     case NR_eventfd:    ret = posix_sys_eventfd2(p, (uint32_t)a1, 0); break;
     case NR_eventfd2:   ret = posix_sys_eventfd2(p, (uint32_t)a1, (int)a2); break;
     case NR_sched_yield: sched_yield(); ret = 0; break;
@@ -485,9 +500,36 @@ void posix_syscall_dispatch(posix_regs_t *regs) {
     case NR_geteuid:    ret = p ? (int64_t)p->euid : (int64_t)caps_uid(); break;
     case NR_getgid:     ret = p ? (int64_t)p->gid  : (int64_t)caps_gid(); break;
     case NR_getegid:    ret = p ? (int64_t)p->egid : (int64_t)caps_gid(); break;
+    case NR_getresuid: {
+        uint32_t r = p ? (uint32_t)p->uid  : (uint32_t)caps_uid();
+        uint32_t e = p ? (uint32_t)p->euid : (uint32_t)caps_uid();
+        uint32_t s = e;
+        if ((a1 && posix_ucopy_out(a1, &r, 4) < 0) ||
+            (a2 && posix_ucopy_out(a2, &e, 4) < 0) ||
+            (a3 && posix_ucopy_out(a3, &s, 4) < 0)) {
+            ret = -EFAULT;
+        } else {
+            ret = 0;
+        }
+        break;
+    }
+    case NR_getresgid: {
+        uint32_t r = p ? (uint32_t)p->gid  : (uint32_t)caps_gid();
+        uint32_t e = p ? (uint32_t)p->egid : (uint32_t)caps_gid();
+        uint32_t s = e;
+        if ((a1 && posix_ucopy_out(a1, &r, 4) < 0) ||
+            (a2 && posix_ucopy_out(a2, &e, 4) < 0) ||
+            (a3 && posix_ucopy_out(a3, &s, 4) < 0)) {
+            ret = -EFAULT;
+        } else {
+            ret = 0;
+        }
+        break;
+    }
     case NR_setpgid:
     case NR_getpgrp:
     case NR_setsid:     ret = 0; break;
+    case NR_getsid:     ret = p ? p->pid : 1; break;
     case NR_fork:       ret = posix_sys_fork(regs); break;
     case NR_vfork:      ret = posix_sys_fork_ex(regs, 0, CLONE_VFORK | CLONE_VM, 0, 0); break;
     case NR_clone:      ret = posix_sys_clone(regs, a1, a2, a3, a4, a5); break;
@@ -524,6 +566,10 @@ void posix_syscall_dispatch(posix_regs_t *regs) {
     case NR_epoll_ctl:     ret = posix_sys_epoll_ctl(p, (int)a1, (int)a2, (int)a3, a4); break;
     case NR_epoll_wait:
     case NR_epoll_pwait:   ret = posix_sys_epoll_wait(p, (int)a1, a2, (int)a3, (int)a4); break;
+    case NR_inotify_init:      ret = posix_sys_inotify_init1(p, 0); break;
+    case NR_inotify_init1:     ret = posix_sys_inotify_init1(p, (int)a1); break;
+    case NR_inotify_add_watch: ret = posix_sys_inotify_add_watch(p, (int)a1, a2, (uint32_t)a3); break;
+    case NR_inotify_rm_watch:  ret = posix_sys_inotify_rm_watch(p, (int)a1, (int32_t)a2); break;
     case NR_uname: {
         struct { char sys[65], node[65], rel[65], ver[65], mach[65], dom[65]; } u;
         memset(&u, 0, sizeof(u));
@@ -535,11 +581,11 @@ void posix_syscall_dispatch(posix_regs_t *regs) {
         ret = posix_ucopy_out(a1, &u, sizeof(u));
         break;
     }
-    case NR_rt_sigaction:
-    case NR_rt_sigprocmask:
-    case NR_sigaltstack:
+    case NR_rt_sigaction:   ret = posix_sys_rt_sigaction(p, (int)a1, a2, a3, a4); break;
+    case NR_rt_sigprocmask: ret = posix_sys_rt_sigprocmask(t, (int)a1, a2, a3, a4); break;
+    case NR_sigaltstack:    ret = posix_sys_sigaltstack(t, a1, a2); break;
+    case NR_prctl:          ret = posix_sys_prctl(p, t, (int)a1, a2, a3, a4, a5); break;
     case NR_set_robust_list:
-    case NR_prctl:
     case NR_rseq:
     case NR_kill:
     case NR_tkill:
@@ -596,6 +642,14 @@ void posix_syscall_dispatch(posix_regs_t *regs) {
         break;
     }
     case NR_statx:      ret = posix_sys_statx(p, (int)a1, a2, (int)a3, (uint32_t)a4, a5); break;
+    case NR_membarrier:
+        if ((int)a1 == 0 /* MEMBARRIER_CMD_QUERY */) {
+            ret = 0x1F;
+        } else {
+            __asm__ volatile("mfence" ::: "memory");
+            ret = 0;
+        }
+        break;
     case NR_sched_getaffinity: {
         uint32_t ncpu = percpu_online_count();
         if (ncpu == 0) ncpu = 1;
@@ -635,9 +689,22 @@ void posix_syscall_dispatch(posix_regs_t *regs) {
         ret = posix_sys_clip_set(a1, a2);
         break;
     }
-    default:
+    default: {
+        static uint64_t s_unimpl_seen[8];
+        if (nr < 512ull) {
+            uint64_t bit = 1ull << (nr & 63u);
+            if (!(s_unimpl_seen[nr >> 6] & bit)) {
+                s_unimpl_seen[nr >> 6] |= bit;
+                serial_printf("[posix] unimpl syscall NR=%u (pid=%d)\n",
+                              (unsigned)nr, p ? p->pid : -1);
+            }
+        } else {
+            serial_printf("[posix] unimpl syscall NR=%u (pid=%d)\n",
+                          (unsigned)nr, p ? p->pid : -1);
+        }
         ret = -ENOSYS;
         break;
+    }
     }
     regs->rax = (uint64_t)ret;
 }

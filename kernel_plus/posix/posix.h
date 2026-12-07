@@ -42,6 +42,7 @@
 #define ENAMETOOLONG 36
 #define ENOSYS      38
 #define ENOTEMPTY   39
+#define ELOOP       40
 #define ENOTSOCK    88
 #define EDESTADDRREQ 89
 #define EMSGSIZE    90
@@ -92,6 +93,7 @@
 #define NR_dup2             33
 #define NR_nanosleep        35
 #define NR_getpid           39
+#define NR_sendfile         40
 #define NR_socket           41
 #define NR_connect          42
 #define NR_accept           43
@@ -125,7 +127,9 @@
 #define NR_rename           82
 #define NR_mkdir            83
 #define NR_rmdir            84
+#define NR_link             86
 #define NR_unlink           87
+#define NR_symlink          88
 #define NR_readlink         89
 #define NR_chmod            90
 #define NR_fchmod           91
@@ -135,6 +139,7 @@
 #define NR_umask            95
 #define NR_gettimeofday     96
 #define NR_getrlimit        97
+#define NR_getrusage        98
 #define NR_sysinfo          99
 #define NR_getuid           102
 #define NR_getgid           104
@@ -144,9 +149,14 @@
 #define NR_getppid          110
 #define NR_getpgrp          111
 #define NR_setsid           112
+#define NR_getresuid        118
+#define NR_getresgid        120
 #define NR_sigaltstack      131
 #define NR_statfs           137
 #define NR_fstatfs          138
+#define NR_getpriority      140
+#define NR_setpriority      141
+#define NR_getsid           147
 #define NR_prctl            157
 #define NR_arch_prctl       158
 #define NR_gettid           186
@@ -156,6 +166,7 @@
 #define NR_sched_getaffinity 204
 #define NR_getdents64       217
 #define NR_set_tid_address  218
+#define NR_fadvise64        221
 #define NR_clock_gettime    228
 #define NR_clock_getres     229
 #define NR_clock_nanosleep  230
@@ -163,12 +174,17 @@
 #define NR_epoll_wait       232
 #define NR_epoll_ctl        233
 #define NR_tgkill           234
+#define NR_inotify_init     253
+#define NR_inotify_add_watch 254
+#define NR_inotify_rm_watch 255
 #define NR_openat           257
 #define NR_mkdirat          258
 #define NR_fchownat         260
 #define NR_newfstatat       262
 #define NR_unlinkat         263
 #define NR_renameat         264
+#define NR_linkat           265
+#define NR_symlinkat        266
 #define NR_readlinkat       267
 #define NR_fchmodat         268
 #define NR_faccessat        269
@@ -177,15 +193,22 @@
 #define NR_utimensat        280
 #define NR_epoll_pwait      281
 #define NR_eventfd          284
+#define NR_fallocate        285
 #define NR_accept4          288
 #define NR_eventfd2         290
 #define NR_epoll_create1    291
 #define NR_dup3             292
 #define NR_pipe2            293
+#define NR_inotify_init1    294
+#define NR_preadv           295
+#define NR_pwritev          296
 #define NR_prlimit64        302
 #define NR_renameat2        316
 #define NR_getrandom        318
 #define NR_memfd_create     319
+#define NR_membarrier       324
+#define NR_preadv2          327
+#define NR_pwritev2         328
 #define NR_statx            332
 #define NR_rseq             334
 #define NR_faccessat2       439
@@ -256,6 +279,7 @@
 #define O_APPEND    02000
 #define O_NONBLOCK  04000
 #define O_DIRECTORY 0200000
+#define O_NOFOLLOW  0400000
 #define O_CLOEXEC   02000000
 
 #define F_DUPFD         0
@@ -263,8 +287,41 @@
 #define F_SETFD         2
 #define F_GETFL         3
 #define F_SETFL         4
+#define F_GETLK         5
+#define F_SETLK         6
+#define F_SETLKW        7
 #define F_DUPFD_CLOEXEC 1030
+#define F_ADD_SEALS     1033
+#define F_GET_SEALS     1034
 #define FD_CLOEXEC      1
+
+#define F_RDLCK         0
+#define F_WRLCK         1
+#define F_UNLCK         2
+
+#define MFD_CLOEXEC       0x0001u
+#define MFD_ALLOW_SEALING 0x0002u
+#define MFD_NOEXEC_SEAL   0x0008u
+#define MFD_EXEC          0x0010u
+
+#define F_SEAL_SEAL         0x0001u
+#define F_SEAL_SHRINK       0x0002u
+#define F_SEAL_GROW         0x0004u
+#define F_SEAL_WRITE        0x0008u
+#define F_SEAL_FUTURE_WRITE 0x0010u
+
+#define PR_GET_DUMPABLE     3
+#define PR_SET_DUMPABLE     4
+#define PR_SET_NAME         15
+#define PR_GET_NAME         16
+#define PR_SET_NO_NEW_PRIVS 38
+#define PR_GET_NO_NEW_PRIVS 39
+
+#define SIG_BLOCK           0
+#define SIG_UNBLOCK         1
+#define SIG_SETMASK         2
+#define SS_ONSTACK          1
+#define SS_DISABLE          2
 
 #define SEEK_SET 0
 #define SEEK_CUR 1
@@ -293,6 +350,7 @@
 #define AF_INET   2
 #define SOCK_STREAM    1
 #define SOCK_DGRAM     2
+#define SOCK_SEQPACKET 5
 #define SOCK_NONBLOCK  04000
 #define SOCK_CLOEXEC   02000000
 #define SOL_SOCKET     1
@@ -302,6 +360,7 @@
 #define SO_KEEPALIVE   9
 #define SO_RCVBUF      8
 #define SO_SNDBUF      7
+#define SO_PEERCRED    17
 #define SO_PROTOCOL    38
 #define SO_DOMAIN      39
 #define IPPROTO_TCP    6
@@ -371,6 +430,7 @@ typedef struct {
 #define S_IFCHR  0020000u
 #define S_IFDIR  0040000u
 #define S_IFREG  0100000u
+#define S_IFLNK  0120000u
 #define S_IFSOCK 0140000u
 
 typedef struct {
@@ -403,6 +463,36 @@ typedef struct {
     int32_t  cmsg_type;
 } posix_cmsghdr_t;
 
+typedef struct {
+    int32_t  pid;
+    uint32_t uid;
+    uint32_t gid;
+} posix_ucred_t;
+
+typedef struct {
+    int16_t l_type;
+    int16_t l_whence;
+    int32_t _pad0;
+    int64_t l_start;
+    int64_t l_len;
+    int32_t l_pid;
+    int32_t _pad1;
+} posix_flock_t;
+
+typedef struct {
+    uint64_t sa_handler;
+    uint64_t sa_flags;
+    uint64_t sa_restorer;
+    uint64_t sa_mask;
+} posix_sigaction_t;
+
+typedef struct {
+    uint64_t ss_sp;
+    int32_t  ss_flags;
+    int32_t  _pad;
+    uint64_t ss_size;
+} posix_stack_t;
+
 /* ---- Cekirdek POSIX nesneleri ---- */
 #define POSIX_MAX_PROCS     2048  /* dinamik kmalloc dilimleriyle sinirsiz/RAM-olcekli */
 #define POSIX_MAX_THREADS   8192  /* dinamik kmalloc dilimleriyle sinirsiz/RAM-olcekli */
@@ -414,6 +504,7 @@ typedef struct {
 #define POSIX_MAX_EPOLL_ENT 128
 #define POSIX_MAX_SHMS      256
 #define POSIX_MAX_EFDS      64
+#define POSIX_MAX_INOTIFYS  32
 #define POSIX_MAX_USOCKS    128
 #define POSIX_MAX_ISOCKS    128
 #define POSIX_GFX_MAX_WINS  1024  /* dinamik kmalloc dilimleriyle sinirsiz/RAM-olcekli */
@@ -443,7 +534,8 @@ enum {
     PFD_EPOLL,
     PFD_SHM,
     PFD_GFX,
-    PFD_EVENTFD
+    PFD_EVENTFD,
+    PFD_INOTIFY
 };
 
 typedef struct {
@@ -512,6 +604,9 @@ struct posix_proc {
     char         app_name[48];
     posix_sec_cache_ent_t sec_cache[POSIX_SEC_CACHE_MAX];
     int          sec_cache_n;
+    uint8_t      dumpable;
+    uint8_t      no_new_privs;
+    posix_sigaction_t sig_actions[64];
     waitq_t      wait_wq;    /* wait4 / vfork bekleyen ebeveynler */
 };
 
@@ -522,7 +617,11 @@ struct posix_thr {
     volatile int  start_gate; /* 1 = sched_tid atandi, trampoline baslayabilir */
     posix_proc_t *proc;
     uint64_t      fs_base;
+    uint64_t      gs_base;
     uint64_t      clear_child_tid;  /* CLONE_CHILD_CLEARTID adresi */
+    char          comm[16];         /* PR_SET_NAME / PR_GET_NAME */
+    uint64_t      sig_mask;         /* rt_sigprocmask */
+    posix_stack_t altstack;         /* sigaltstack */
     posix_regs_t  init_regs;        /* fork/clone/exec ilk giris durumu */
 };
 
@@ -563,6 +662,9 @@ void     posix_shm_unref(int shm_id);
 uint64_t posix_shm_size(int shm_id);
 uint64_t posix_shm_frame(int shm_id, uint64_t page_idx);
 int      posix_shm_resize(int shm_id, uint64_t new_size);
+int      posix_shm_init_sealing(int shm_id, int allow_sealing);
+int      posix_shm_add_seals(int shm_id, uint32_t seals);
+int      posix_shm_get_seals(int shm_id, uint32_t *seals_out);
 
 /* ELF64 (posix_elf.c) */
 typedef struct {
@@ -612,6 +714,13 @@ int64_t       posix_sys_arch_prctl(int code, uint64_t addr);
 int64_t       posix_sys_futex(uint64_t uaddr, int op, uint32_t val,
                               uint64_t timeout_va, uint64_t uaddr2, uint32_t val3);
 void          posix_futex_wake_phys(uint64_t phys, int count);
+int64_t       posix_sys_prctl(posix_proc_t *p, posix_thr_t *t, int option,
+                              uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
+int64_t       posix_sys_rt_sigaction(posix_proc_t *p, int sig, uint64_t act_va,
+                                     uint64_t oldact_va, uint64_t sigsetsize);
+int64_t       posix_sys_rt_sigprocmask(posix_thr_t *t, int how, uint64_t set_va,
+                                       uint64_t oldset_va, uint64_t sigsetsize);
+int64_t       posix_sys_sigaltstack(posix_thr_t *t, uint64_t ss_va, uint64_t old_ss_va);
 
 /* FD / VFS / Pipe / Poll / Epoll / Time (posix_fd.c) */
 void          posix_fd_init_subsys(void);
@@ -633,6 +742,9 @@ int64_t posix_sys_pread64(posix_proc_t *p, int fd, uint64_t buf_va, uint64_t len
 int64_t posix_sys_pwrite64(posix_proc_t *p, int fd, uint64_t buf_va, uint64_t len, int64_t off);
 int64_t posix_sys_readv(posix_proc_t *p, int fd, uint64_t iov_va, int iovcnt);
 int64_t posix_sys_writev(posix_proc_t *p, int fd, uint64_t iov_va, int iovcnt);
+int64_t posix_sys_preadv(posix_proc_t *p, int fd, uint64_t iov_va, int iovcnt, int64_t off);
+int64_t posix_sys_pwritev(posix_proc_t *p, int fd, uint64_t iov_va, int iovcnt, int64_t off);
+int64_t posix_sys_sendfile(posix_proc_t *p, int out_fd, int in_fd, uint64_t off_va, uint64_t count);
 int64_t posix_sys_lseek(posix_proc_t *p, int fd, int64_t off, int whence);
 int64_t posix_sys_fstat(posix_proc_t *p, int fd, uint64_t st_va);
 int64_t posix_sys_newfstatat(posix_proc_t *p, int dirfd, uint64_t path_va, uint64_t st_va, int flags);
@@ -650,6 +762,7 @@ int64_t posix_sys_nanosleep(uint64_t req_va, uint64_t rem_va);
 int64_t posix_sys_getrandom(uint64_t buf_va, uint64_t len, uint32_t flags);
 int64_t posix_sys_memfd_create(posix_proc_t *p, uint64_t name_va, uint32_t flags);
 int64_t posix_sys_ftruncate(posix_proc_t *p, int fd, int64_t len);
+int64_t posix_sys_fallocate(posix_proc_t *p, int fd, int mode, int64_t offset, int64_t len);
 int64_t posix_sys_getcwd(posix_proc_t *p, uint64_t buf_va, uint64_t size);
 int64_t posix_sys_chdir(posix_proc_t *p, uint64_t path_va);
 int64_t posix_sys_mkdirat(posix_proc_t *p, int dirfd, uint64_t path_va, uint32_t mode);
@@ -657,8 +770,17 @@ int64_t posix_sys_unlinkat(posix_proc_t *p, int dirfd, uint64_t path_va, int fla
 int64_t posix_sys_rename(posix_proc_t *p, uint64_t old_va, uint64_t new_va);
 int64_t posix_sys_getdents64(posix_proc_t *p, int fd, uint64_t dirp_va, uint64_t count);
 int64_t posix_sys_access(posix_proc_t *p, int dirfd, uint64_t path_va, int mode);
+int64_t posix_sys_symlinkat(posix_proc_t *p, uint64_t target_va, int dirfd, uint64_t linkpath_va);
+int64_t posix_sys_linkat(posix_proc_t *p, int olddirfd, uint64_t oldpath_va, int newdirfd, uint64_t newpath_va, int flags);
 int64_t posix_sys_readlinkat(posix_proc_t *p, int dirfd, uint64_t path_va, uint64_t buf_va, uint64_t bufsiz);
+void   *posix_afs_lookup(const char *posix_path, int follow_last,
+                         char *resolved_out, size_t resolved_cap,
+                         asi_stat_t *st_out, int *err_out);
 int64_t posix_sys_eventfd2(posix_proc_t *p, uint32_t initval, int flags);
+int64_t posix_sys_inotify_init1(posix_proc_t *p, int flags);
+int64_t posix_sys_inotify_add_watch(posix_proc_t *p, int fd, uint64_t path_va, uint32_t mask);
+int64_t posix_sys_inotify_rm_watch(posix_proc_t *p, int fd, int32_t wd);
+void    posix_to_afs_path(const char *posix_path, char *out, size_t cap);
 int64_t posix_sys_statfs(uint64_t buf_va);
 int64_t posix_sys_ioctl(posix_proc_t *p, int fd, uint64_t req, uint64_t arg);
 
@@ -666,6 +788,7 @@ int64_t posix_sys_ioctl(posix_proc_t *p, int fd, uint64_t req, uint64_t arg);
 void     posix_sock_init(void);
 void     posix_sock_close_obj(int kind, int obj_id);
 uint32_t posix_sock_poll_mask(int kind, int obj_id);
+int      posix_sock_rx_avail(int kind, int obj_id);
 int64_t  posix_sock_read(posix_file_t *f, uint8_t *buf, uint64_t len, int flags);
 int64_t  posix_sock_write(posix_file_t *f, const uint8_t *buf, uint64_t len, int flags);
 int64_t  posix_sys_socket(posix_proc_t *p, int domain, int type, int proto);
