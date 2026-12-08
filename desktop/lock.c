@@ -25,7 +25,7 @@ static inline void dsk_wait_irq(void) {
     nanosleep(&ts, 0);
 }
 #else
-static inline void dsk_wait_irq(void) { dsk_wait_irq(); }
+static inline void dsk_wait_irq(void) { __asm__ volatile("hlt"); }
 #endif
 
 

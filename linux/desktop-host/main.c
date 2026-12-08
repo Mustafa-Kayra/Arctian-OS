@@ -121,6 +121,11 @@ static int g_set_mode(int w, int h) {
     G_FB = fb;
     G_W = w;
     G_H = h;
+    if (G_WIN && !G_HEADLESS) {
+        SDL_SetWindowSize(G_WIN, w, h);
+        G_SURF = SDL_GetWindowSurface(G_WIN);
+        if (!G_SURF) return -1;
+    }
     return 0;
 }
 
@@ -152,12 +157,16 @@ static int i_key_pop(void) {
 }
 static int i_mouse_scroll(void) { int v = s_scroll_acc; s_scroll_acc = 0; return v; }
 static void hot_push(int hk) {
-    if (s_hot_tail < (int)(sizeof(s_hotkeys) / sizeof(s_hotkeys[0])))
-        s_hotkeys[s_hot_tail++] = hk;
+    int next = (s_hot_tail + 1) % (int)(sizeof(s_hotkeys) / sizeof(s_hotkeys[0]));
+    if (next == s_hot_head) return;  /* dolu: yoksay */
+    s_hotkeys[s_hot_tail] = hk;
+    s_hot_tail = next;
 }
 static int i_hotkey_pop(void) {
     if (s_hot_head == s_hot_tail) return 0;
-    return s_hotkeys[s_hot_head++];
+    int hk = s_hotkeys[s_hot_head];
+    s_hot_head = (s_hot_head + 1) % (int)(sizeof(s_hotkeys) / sizeof(s_hotkeys[0]));
+    return hk;
 }
 static void i_kbd_layout(int l) { s_kbd_layout_idx = l; (void)l; }
 static int mod_down(int code) {

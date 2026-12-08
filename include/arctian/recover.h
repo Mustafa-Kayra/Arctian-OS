@@ -36,4 +36,17 @@ typedef struct {
 int  arctian_setjmp(arctian_recover_t *ctx);
 void arctian_longjmp(arctian_recover_t *ctx, int code) __attribute__((noreturn));
 
+
+/* ---- Linux host portu (ARCTIAN_HOSTED) ----
+ * Kernel'de lib/recover.asm kaydedicileri kaydeder; host'ta sigsetjmp
+ * kullanılır. KRİTİK: sigsetjmp bir makro olmak zorundadır — sıradan bir
+ * fonksiyon içinde açılırsa siglongjmp, dönülmüş ölü çerçeveye döner.
+ * Makro sayesinde denetim noktası çağıranın çerçevesinde kurulur. */
+#ifdef ARCTIAN_HOSTED
+#include <setjmp.h>
+extern sigjmp_buf arctian_recover_env;
+int  arctian_recover_arm(arctian_recover_t *ctx);
+#define arctian_setjmp(ctx) (arctian_recover_arm(ctx), sigsetjmp(arctian_recover_env, 1))
+#endif
+
 #endif /* ARCTIAN_RECOVER_H */

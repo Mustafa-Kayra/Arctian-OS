@@ -31,30 +31,24 @@
 #include "recover.h"
 
 /* ---- recover (çökme koruma) ----
- * Kernel'de özel asm ile; host'ta sigsetjmp/siglongjmp ile birebir sözdizimi.
- * Tek aktif kurtarma noktası (masaüstü tek ipliklidir). */
+ * Kernel'de özel asm ile; host'ta sigsetjmp/siglongjmp ile eşlenir.
+ * Kritik: sigsetjmp makro olarak ÇAĞIRICI çerçevesinde açılır (bkz.
+ * include/arctian/recover.h); sıradan bir fonksiyona konursa longjmp ölü
+ * çerçeveye döner. */
 static struct {
-    void            *env;      /* sigjmp_buf */
     arctian_recover_t *ctx;
-    volatile int     armed;
+    volatile int       armed;
 } s_recov;
 
-int arctian_setjmp(arctian_recover_t *ctx) {
-    static sigjmp_buf env;
-    if (sigsetjmp(env, 1) == 0) {
-        s_recov.env = &env;
-        s_recov.ctx = ctx;
-        s_recov.armed = 1;
-        return 0;
-    }
-    return ctx ? ctx->code : 1;
+int arctian_recover_arm(arctian_recover_t *ctx) {
+    s_recov.ctx = ctx;
+    s_recov.armed = 1;
+    return 0;
 }
 
-void arctian_longjmp(arctian_recover_t *ctx, int code) __attribute__((noreturn));
 void arctian_longjmp(arctian_recover_t *ctx, int code) {
     if (ctx) ctx->code = code;
-    if (!s_recov.env) _exit(70);
-    siglongjmp(*(sigjmp_buf *)s_recov.env, 1);
+    siglongjmp(arctian_recover_env, code ? code : 1);
 }
 
 /* İstisna sinyalleri: kurtarma noktası varsa oraya dön. */
@@ -63,7 +57,7 @@ static void crash_handler(int sig) {
         s_recov.ctx->code = 1;
         snprintf(s_recov.ctx->reason, sizeof(s_recov.ctx->reason),
                  "host sinyali %d", sig);
-        siglongjmp(*(sigjmp_buf *)s_recov.env, 1);
+        siglongjmp(arctian_recover_env, 1);
     }
     _exit(70 + (sig & 15));
 }
@@ -199,23 +193,78 @@ static void fs_host_path(const char *path, char *out, int cap) {
     while ((p = strstr(out, "//"))) memmove(p, p + 1, strlen(p));
 }
 
-/* Tanıtıcı: dizin için yol dizisi, dosya için FILE*. */
-typedef struct {
+/* Tanıtıcı: dizin için yol, dosya için tembel FILE*. ASI'de close yok;
+ * açık FILE* sayısı FP_MAX'ı aşınca en eski kapatılır (konumu saklanır,
+ * erişimde yeniden açılır). */
+#define FP_MAX 64
+typedef struct fs_handle {
     int is_dir;
     char path[1024];
     FILE *fp;
+    long pos;
+    struct fs_handle *older, *newer;
 } fs_handle_t;
+
+static fs_handle_t *s_fp_lru_newest, *s_fp_lru_oldest;
+static int s_fp_open;
+
+static void fp_lru_unlink(fs_handle_t *h) {
+    if (h->older) h->older->newer = h->newer; else s_fp_lru_oldest = h->newer;
+    if (h->newer) h->newer->older = h->older; else s_fp_lru_newest = h->older;
+    h->older = h->newer = 0;
+}
+
+static void fp_lru_push(fs_handle_t *h) {
+    h->older = 0;
+    h->newer = s_fp_lru_newest;
+    if (s_fp_lru_newest) s_fp_lru_newest->older = h;
+    s_fp_lru_newest = h;
+    if (!s_fp_lru_oldest) s_fp_lru_oldest = h;
+}
+
+static void fp_maybe_close_oldest(void) {
+    while (s_fp_open >= FP_MAX && s_fp_lru_oldest) {
+        fs_handle_t *h = s_fp_lru_oldest;
+        if (h->fp) {
+            h->pos = ftell(h->fp);
+            fclose(h->fp);
+            h->fp = 0;
+            s_fp_open--;
+        }
+        fp_lru_unlink(h);
+    }
+}
+
+/* Erişimde: FILE*'ı aç (gerekirse), LRU başına taşı. */
+static FILE *fp_ensure(fs_handle_t *h, const char *mode) {
+    if (h->is_dir) return 0;
+    if (!h->fp) {
+        h->fp = fopen(h->path, mode);
+        if (!h->fp) return 0;
+        s_fp_open++;
+        fp_lru_push(h);
+        fseek(h->fp, h->pos, SEEK_SET);
+    } else {
+        fp_lru_unlink(h);
+        fp_lru_push(h);
+    }
+    return h->fp;
+}
 
 static void *fs_open_handle(const char *host_path, int is_dir, int create) {
     fs_handle_t *h = calloc(1, sizeof(*h));
     if (!h) return 0;
     h->is_dir = is_dir;
     snprintf(h->path, sizeof(h->path), "%s", host_path);
+    if (!is_dir && create) {
+        /* create istenmişse dosyayı burada kesin oluştur (0 uzunluk). */
+        FILE *fp = fopen(host_path, "wb+");
+        if (!fp) { free(h); return 0; }
+        fclose(fp);
+    }
     if (!is_dir) {
-        h->fp = fopen(host_path, create ? "wb+" : "rb+");
-        if (!h->fp && !create) h->fp = fopen(host_path, "rb");
-        if (!h->fp) { free(h); return 0; }
-        fseek(h->fp, 0, SEEK_SET);
+        struct stat st;
+        if (stat(host_path, &st) != 0) { free(h); return 0; }
     }
     return h;
 }
@@ -244,10 +293,16 @@ static void *f_root(void) {
 }
 
 static void *f_create(void *dir, const char *name, int is_dir) {
-    fs_handle_t *d = dir;
-    if (!d || !d->is_dir || !name || !name[0]) return 0;
     char hp[1100];
-    snprintf(hp, sizeof(hp), "%s/%s", d->path, name);
+    if (!name || !name[0]) return 0;
+    if (!dir) {
+        /* NULL kök: yol tabanlı (lib/afs.c sarmalayıcıları gibi) */
+        fs_host_path(name, hp, sizeof(hp));
+    } else {
+        fs_handle_t *d = dir;
+        if (!d->is_dir) return 0;
+        snprintf(hp, sizeof(hp), "%s/%s", d->path, name);
+    }
     if (is_dir) {
         fs_ensure_dir(hp);
         return fs_open_handle(hp, 1, 0);
@@ -259,10 +314,15 @@ static void *f_create(void *dir, const char *name, int is_dir) {
 }
 
 static void *f_find(void *dir, const char *name) {
-    fs_handle_t *d = dir;
-    if (!d || !d->is_dir || !name || !name[0]) return 0;
     char hp[1100];
-    snprintf(hp, sizeof(hp), "%s/%s", d->path, name);
+    if (!name || !name[0]) return 0;
+    if (!dir) {
+        fs_host_path(name, hp, sizeof(hp));
+    } else {
+        fs_handle_t *d = dir;
+        if (!d->is_dir) return 0;
+        snprintf(hp, sizeof(hp), "%s/%s", d->path, name);
+    }
     struct stat st;
     if (stat(hp, &st) != 0) return 0;
     return fs_open_handle(hp, S_ISDIR(st.st_mode), 0);
@@ -271,19 +331,22 @@ static void *f_find(void *dir, const char *name) {
 static int f_write(void *file, const void *data, uint32_t size) {
     fs_handle_t *h = file;
     if (!h || h->is_dir) return -1;
-    if (h->fp) { fseek(h->fp, 0, SEEK_SET); }
-    FILE *fp = h->fp ? h->fp : fopen(h->path, "wb+");
+    /* ASI sözleşmesi: yazılan veri dosyanın TAMAMI olur (create+write).
+     * Kısa kayıtlar eski kuyruk bırakmamalı → başarıda dosyayı kısalt. */
+    FILE *fp = fopen(h->path, "wb");
     if (!fp) return -1;
     size_t w = fwrite(data, 1, size, fp);
-    fflush(fp);
-    if (!h->fp) fclose(fp);
+    fclose(fp);
+    if (h->fp) { fclose(h->fp); h->fp = 0; h->pos = 0; s_fp_open--; fp_lru_unlink(h); }
     return (w == size) ? 0 : -1;
 }
 
 static uint32_t f_read(void *file, void *buf, uint32_t size) {
     fs_handle_t *h = file;
-    if (!h || h->is_dir || !h->fp) return 0;
-    return (uint32_t)fread(buf, 1, size, h->fp);
+    if (!h || h->is_dir) return 0;
+    FILE *fp = fp_ensure(h, "rb");
+    if (!fp) return 0;
+    return (uint32_t)fread(buf, 1, size, fp);
 }
 
 static int f_count(void) {
@@ -520,9 +583,19 @@ static int n_tcp_connect(const uint8_t ip[4], uint16_t port) {
 }
 
 static int n_tcp_send(int c, const void *d, uint32_t l) {
+    /* ASI sözleşmesi (kernel_plus/init.c uyarınca): 0 = tümü gönderildi. */
     if (c < 0) return -1;
-    ssize_t n = send(c, d, l, MSG_DONTWAIT);
-    return n < 0 ? (errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1) : (int)n;
+    const char *p = d;
+    uint32_t left = l;
+    uint64_t deadline = t_ticks_ms() + 5000;
+    while (left > 0) {
+        ssize_t n = send(c, p, left, MSG_DONTWAIT);
+        if (n > 0) { p += n; left -= (uint32_t)n; continue; }
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return -1;
+        if (t_ticks_ms() > deadline) return -1;
+        t_sleep_ms(1);
+    }
+    return 0;
 }
 
 static int n_tcp_recv(int c, void *b, uint32_t m) {
@@ -894,6 +967,12 @@ static asi_wlf_t s_wlf = {
 /* ================================================================== */
 static int px_spawn_elf_path(const char *path, char *const argv[], int argc) {
     (void)argc;
+    char resolved[1200];
+    if (path && !(path[0] == '/')) {
+        /* ASI yolu (ör. "C:/apps/tool.elf") → host dosya sistemi */
+        fs_host_path(path, resolved, sizeof(resolved));
+        path = resolved;
+    }
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
@@ -1007,6 +1086,8 @@ static asi_system_t s_system = {
 /* ================================================================== */
 /* kurulum                                                             */
 /* ================================================================== */
+sigjmp_buf arctian_recover_env;
+
 asi_t *asi_linux_create(int width, int height) {
     asi_t *asi = calloc(1, sizeof(asi_t));
     if (!asi) return 0;
