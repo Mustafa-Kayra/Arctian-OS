@@ -239,6 +239,7 @@ static void fp_maybe_close_oldest(void) {
 static FILE *fp_ensure(fs_handle_t *h, const char *mode) {
     if (h->is_dir) return 0;
     if (!h->fp) {
+        fp_maybe_close_oldest();
         h->fp = fopen(h->path, mode);
         if (!h->fp) return 0;
         s_fp_open++;
@@ -587,7 +588,9 @@ static int n_tcp_send(int c, const void *d, uint32_t l) {
     if (c < 0) return -1;
     const char *p = d;
     uint32_t left = l;
-    uint64_t deadline = t_ticks_ms() + 5000;
+    /* Tek UI ipliğinde bloklamamak için kısa sınır: tipik istekler send()
+     * tamponuna anında sığar; takılan akışta çağrı hızlıca -1 döner. */
+    uint64_t deadline = t_ticks_ms() + 250;
     while (left > 0) {
         ssize_t n = send(c, p, left, MSG_DONTWAIT);
         if (n > 0) { p += n; left -= (uint32_t)n; continue; }

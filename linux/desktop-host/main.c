@@ -116,16 +116,21 @@ static void g_present_rect(int x, int y, int w, int h) {
 
 static int g_set_mode(int w, int h) {
     if (w < 320 || h < 240 || w > 3840 || h > 2160) return -1;
+    SDL_Surface *ns = 0;
+    if (G_WIN && !G_HEADLESS) {
+        SDL_SetWindowSize(G_WIN, w, h);
+        SDL_PumpEvents();  /* boyut değişiminin yüzeye yansımasını bekle */
+        ns = SDL_GetWindowSurface(G_WIN);
+        /* Yüzey hâlâ eski boyuttaysa durum değiştirme: LVGL eski çözünürlükte
+         * kalır ve boyut uyuşmazlığından boyama durmaz. */
+        if (!ns || ns->w != w || ns->h != h) return -1;
+    }
     uint32_t *fb = realloc(G_FB, (size_t)w * h * 4);
     if (!fb) return -1;
     G_FB = fb;
     G_W = w;
     G_H = h;
-    if (G_WIN && !G_HEADLESS) {
-        SDL_SetWindowSize(G_WIN, w, h);
-        G_SURF = SDL_GetWindowSurface(G_WIN);
-        if (!G_SURF) return -1;
-    }
+    if (ns) G_SURF = ns;
     return 0;
 }
 
