@@ -1,0 +1,44 @@
+#!/bin/sh
+# Arctian OS sistem kimliği: os-release, locale, console klavye.
+# Debian'ın kendi kimliği kullanıcıya gösterilmez; taban Debian Stable'dır.
+set -e
+
+VERSION="1.5-linux"
+CODEBASE="trixie"
+
+# --- /usr/lib/os-release (kanonik; /etc/os-release trixie'de buna symlink'tir) ---
+cat > /usr/lib/os-release <<EOF
+PRETTY_NAME="Arctian OS ${VERSION} (Debian GNU/Linux ${CODEBASE})"
+NAME="Arctian OS"
+VERSION="${VERSION}"
+VERSION_ID="1.5"
+ID=arctian
+ID_LIKE=debian
+VERSION_CODENAME=${CODEBASE}
+HOME_URL="https://github.com/Mustafa-Kayra/Arctian-OS"
+SUPPORT_URL="https://github.com/Mustafa-Kayra/Arctian-OS"
+BUG_REPORT_URL="https://github.com/Mustafa-Kayra/Arctian-OS/issues"
+EOF
+
+# /etc/os-release bağlantısını koru; yoksa yeniden kur.
+if [ ! -L /etc/os-release ]; then
+	rm -f /etc/os-release
+	ln -s ../usr/lib/os-release /etc/os-release
+fi
+
+# --- locale: Türkçe UTF-8 üretilir, varsayılan C.UTF-8 (GUI aşamasında tr_TR) ---
+sed -i 's/^# *tr_TR.UTF-8 UTF-8/tr_TR.UTF-8 UTF-8/' /etc/locale.gen
+sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen
+locale-gen
+printf 'LANG=C.UTF-8\n' > /etc/default/locale
+
+# --- konsol klavye: Türkçe Q düzeni (GUI aşamasında LVGL tablolarıyla eşleşecek) ---
+cat > /etc/default/keyboard <<EOF
+XKBMODEL="pc105"
+XKBLAYOUT="tr"
+XKBVARIANT=""
+XKBOPTIONS=""
+EOF
+
+# --- hostname (live-boot bootappend ile de verilir; kalıcı kurulum için) ---
+echo arctian > /etc/hostname

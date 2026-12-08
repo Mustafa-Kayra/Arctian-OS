@@ -514,3 +514,18 @@ clean:
 	rm -rf $(OUT_DIR)
 
 
+
+# ---- Arctian OS Linux (Debian migrasyonu — docs/migration/) ----
+linux-iso:
+	bash scripts/build-iso.sh
+
+linux-iso-clean:
+	bash scripts/build-iso.sh --clean
+
+linux-test-bios:
+	bash scripts/test-qemu.sh build/linux/arctian-linux-amd64.iso bios
+
+linux-test-uefi:
+	bash scripts/test-qemu.sh build/linux/arctian-linux-amd64.iso uefi
+
+.PHONY: linux-iso linux-iso-clean linux-test-bios linux-test-uefi

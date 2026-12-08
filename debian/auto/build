@@ -1,0 +1,5 @@
+#!/bin/bash
+# lb build sarmalayıcı: log kaydı + hata durumunu kaybetmeden iletir.
+set -eo pipefail
+
+lb build noauto "${@}" 2>&1 | tee build.log

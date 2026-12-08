@@ -1,0 +1,23 @@
+# live-build tarafından üretilen dosyalar (auto/config yeniden üretir)
+/.build/
+/.stage/
+/.lock/
+/build.log
+/binary
+/binary.*
+/chroot/
+/chroot.*
+/cache/
+/local/
+/live-image-*
+/config/common
+/config/bootstrap
+/config/chroot
+/config/binary
+/config/source
+/config/package-lists/live.list.chroot
+/config/hooks/normal/
+/config/hooks/live/0010-*
+/config/hooks/live/0050-*
+# derleme sırasında docs/migration buraya kopyalanır
+/includes.chroot/usr/share/doc/arctian-migration/

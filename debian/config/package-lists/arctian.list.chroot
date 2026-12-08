@@ -1,0 +1,35 @@
+# Arctian OS Linux — çekirdek paket listesi (A1: çalışan Linux altyapısı)
+# GUI/masaüstü paketleri A2'de (Arctian LVGL kabuk) eklenecek; burada normal
+# GNOME/KDE/XFCE masaüstü YOK — sistem kimliği Arctian'dır.
+
+linux-image-amd64
+firmware-linux-free
+firmware-linux-nonfree
+live-boot
+
+# sistem
+systemd
+sudo
+locales
+console-setup
+kbd
+dbus
+
+# ağ
+network-manager
+iputils-ping
+
+# araçlar
+curl
+wget
+less
+nano
+file
+xz-utils
+
+# disk / donanım denetimi
+dosfstools
+e2fsprogs
+parted
+pciutils
+usbutils
