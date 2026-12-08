@@ -127,8 +127,9 @@ static int g_set_mode(int w, int h) {
         SDL_PumpEvents();  /* boyut değişiminin yüzeye yansımasını bekle */
         ns = SDL_GetWindowSurface(G_WIN);
         if (!ns || ns->w != w || ns->h != h) {
-            /* Kabul edilmedi: pencereyi eski moda döndür, yüzeyi tazele —
-             * aksi hâlde G_SURF geçersizleşir ve boyama durur. */
+            /* Eski yüzey SDL tarafından serbest bırakılmış olabilir: önce
+             * G_SURF'i güvenli hâle çek, sonra eski moda döndürüp tazele. */
+            G_SURF = 0;
             SDL_SetWindowSize(G_WIN, G_W, G_H);
             SDL_PumpEvents();
             SDL_Surface *old = SDL_GetWindowSurface(G_WIN);
@@ -139,6 +140,7 @@ static int g_set_mode(int w, int h) {
     uint32_t *fb = realloc(G_FB, (size_t)w * h * 4);
     if (!fb) {
         if (resized && G_WIN && !G_HEADLESS) {
+            G_SURF = 0;
             SDL_SetWindowSize(G_WIN, G_W, G_H);
             SDL_PumpEvents();
             SDL_Surface *old = SDL_GetWindowSurface(G_WIN);
@@ -301,17 +303,21 @@ static void pump_throttled(void) {
 static void pump(void) {
     if (G_TERM_AT >= 0 && G_FRAME == G_TERM_AT) hot_push(2);
     if (G_TYPE_FRAME >= 0 && G_FRAME == G_TYPE_FRAME && G_TYPE[0]) {
-        for (const char *p = G_TYPE; *p; p++) {
-            uint32_t c = (uint8_t)*p;
-            if (c == '\'') {  /* tek tırnak: LV_KEY_ENTER yerine raw \n gönder */
-                key_push('\n');
-            } else if (c == '~') {
-                key_push('\n');
-            } else {
-                key_push(c);
-            }
+        /* '~' ENTER sayılır; metin 64'lik dilimlerle karelere bölünür
+         * (256 girdilik kuyruk taşmasın). */
+        const char *p = G_TYPE;
+        uint32_t pushed = 0;
+        while (*p && pushed < 64) {
+            key_push(*p == '~' ? (uint32_t)'\n' : (uint32_t)(uint8_t)*p);
+            p++;
+            pushed++;
         }
-        G_TYPE_FRAME = -1;
+        if (*p) {
+            memmove(G_TYPE, p, strlen(p) + 1);
+            G_TYPE_FRAME = G_FRAME + 1;
+        } else {
+            G_TYPE_FRAME = -1;
+        }
     }
     if (G_CLICK_X >= 0 && G_FRAME == G_CLICK_FRAME) {
         /* sentetik tık: bas + birkaç kare sonra bırak */

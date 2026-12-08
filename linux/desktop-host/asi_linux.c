@@ -862,7 +862,7 @@ static int fw_count(void) { return 0; }
 static int fw_rule(int i, asi_fw_rule_t *o) { (void)i; (void)o; return -1; }
 static int fw_add(const asi_fw_rule_t *r) { (void)r; return -1; }
 static int fw_remove(int i) { (void)i; return -1; }
-static void fw_clear(void) {}
+static int fw_clear(void) { return 0; }
 static int fw_save(void) { return 0; }
 static int fw_load(void) { return 0; }
 static int fw_selftest(void) { return 0; }
@@ -1011,15 +1011,13 @@ static int px_spawn_elf_mem(const char *name, const uint8_t *elf, uint64_t size,
 
 static int px_wait_pid(int pid, int *code) { return p_wait(pid, code); }
 
-static void *px_gfx_register_desktop(
+static void px_gfx_register_desktop(
         void *(*on_open)(int, const char *, uint32_t, uint32_t),
         void (*on_blit)(void *, int, int32_t, int32_t, int32_t, int32_t),
         void (*on_close)(void *)) {
     /* A3 Wayland köprüsünde gerçeklenecek; şimdilik pencere açılışlarını
-     * sessizce yoksay (NULL dönmek arayüz sözleşmesinde desteklenmiyorsa
-     * kayıt yine de yapılmış sayılır). */
+     * sessizce yoksay (kayıt yapılmış sayılır). */
     (void)on_open; (void)on_blit; (void)on_close;
-    return (void *)1;
 }
 
 static int px_gfx_copy_rect(int win, uint32_t *dst, uint32_t stride, int32_t x,
@@ -1036,22 +1034,56 @@ static int px_clip_get(char *o, uint32_t c) { (void)o; (void)c; return -1; }
 static void px_clip_set(const char *s, uint32_t l, uint32_t *seq) { (void)s; (void)l; if (seq) *seq = 0; }
 static void px_gfx_register_set_flags(void (*fn)(void *, uint32_t)) { (void)fn; }
 
-/* Gerçek komut çalıştırma: /bin/sh -c, stdout+stderr yakalanır. */
-static int px_spawn_capture(const char *cmdline,
-                            void (*on_data)(const char *, uint32_t, void *),
-                            void *user) {
-    if (!cmdline || !on_data) return -1;
-    int out[2];
-    if (pipe(out) != 0) return -1;
+/* ---- Gerçek komut çalıştırma: /bin/sh -c, arka planda + çıktı halkası ----
+ * Okuma, ayrı iplikte yapılır; UI ipliği yalnızca poll ile halkayı boşaltır.
+ * Böylece uzun süreli komutlar (apt, ping, tail -f) masaüstünü kilitlemez. */
+#define CAP_RING (256 * 1024)
+static struct {
+    int        active;
+    int        done;             /* çocuk süreç çıktı */
+    int        eof_polls;        /* çocuk öldükten sonra EOF bekleyen yoklama */
+    int        exit_code;
+    int        out_fd;           /* okuma ucu (O_NONBLOCK) */
+    char      *ring;
+    size_t     head, tail;
+} s_cap;
+
+static pid_t s_cap_child;
+
+static void cap_push(const char *buf, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        s_cap.ring[s_cap.head] = buf[i];
+        s_cap.head = (s_cap.head + 1) % CAP_RING;
+        if (s_cap.head == s_cap.tail)              /* dolu: en eski bayt düşer */
+            s_cap.tail = (s_cap.tail + 1) % CAP_RING;
+    }
+}
+
+static int px_spawn_capture_start(const char *cmdline, const char *stdin_data,
+                                  const char *cwd_asi) {
+    if (!cmdline || !cmdline[0]) return -1;
+    if (s_cap.active) return -2;                   /* aynı anda tek iş */
+
+    char resolved[1200];
+    const char *host_cwd = 0;
+    if (cwd_asi && cwd_asi[0]) {
+        fs_host_path(cwd_asi, resolved, sizeof(resolved));
+        struct stat st;
+        if (stat(resolved, &st) == 0 && S_ISDIR(st.st_mode)) host_cwd = resolved;
+    }
+    if (!host_cwd) host_cwd = fs_home();
+
+    int inp[2], outp[2];
+    if (pipe(inp) != 0) return -1;
+    if (pipe(outp) != 0) { close(inp[0]); close(inp[1]); return -1; }
+
     pid_t pid = fork();
-    if (pid < 0) { close(out[0]); close(out[1]); return -1; }
+    if (pid < 0) { close(inp[0]); close(inp[1]); close(outp[0]); close(outp[1]); return -1; }
     if (pid == 0) {
-        dup2(out[1], STDOUT_FILENO);
-        dup2(out[1], STDERR_FILENO);
-        int devnull = open("/dev/null", O_RDONLY);
-        if (devnull >= 0) { dup2(devnull, STDIN_FILENO); close(devnull); }
-        close(out[0]);
-        close(out[1]);
+        dup2(outp[1], STDOUT_FILENO);
+        dup2(outp[1], STDERR_FILENO);
+        dup2(inp[0], STDIN_FILENO);
+        close(outp[0]); close(outp[1]); close(inp[0]); close(inp[1]);
         /* Kurulan uygulamaların (node, npm, python, derleme araçları...)
          * sorunsuz çalışması için tam ve öngörülebilir ortam: */
         setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
@@ -1065,19 +1097,102 @@ static int px_spawn_capture(const char *cmdline,
         /* apt/dpkg etkileşimli soru sormasın (UI'yi kilitler) */
         setenv("DEBIAN_FRONTEND", "noninteractive", 1);
         setenv("DEBCONF_NONINTERACTIVE_SEEN", "true", 1);
-        chdir(fs_home());
+        chdir(host_cwd);
         execl("/bin/sh", "sh", "-c", cmdline, (char *)0);
         _exit(127);
     }
-    close(out[1]);
-    char buf[4096];
+    close(outp[1]);
+    close(inp[0]);
+
+    /* girdi: varsa yaz, sonra EOF */
+    if (stdin_data && stdin_data[0]) {
+        size_t len = strlen(stdin_data);
+        size_t off = 0;
+        while (off < len) {
+            ssize_t w = write(inp[1], stdin_data + off, len - off);
+            if (w < 0) { if (errno == EINTR) continue; break; }
+            off += (size_t)w;
+        }
+    }
+    close(inp[1]);
+
+    if (!s_cap.ring) s_cap.ring = malloc(CAP_RING);
+    if (!s_cap.ring) { close(outp[0]); kill(pid, SIGKILL); waitpid(pid, 0, 0); return -1; }
+    fcntl(outp[0], F_SETFL, O_NONBLOCK);
+    s_cap.head = s_cap.tail = 0;
+    s_cap.done = 0;
+    s_cap.eof_polls = 0;
+    s_cap.exit_code = 0;
+    s_cap.out_fd = outp[0];
+    s_cap_child = pid;
+    s_cap.active = 1;
+    return (int)pid;
+}
+
+static int px_spawn_capture_poll(void (*on_data)(const char *, uint32_t, void *),
+                                 void *user, int *exit_code) {
+    if (!s_cap.active) return -1;
+    char tmp[8192];
     ssize_t n;
-    while ((n = read(out[0], buf, sizeof(buf))) > 0)
-        on_data(buf, (uint32_t)n, user);
-    close(out[0]);
-    int st = 0;
-    waitpid(pid, &st, 0);
-    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+
+    /* Non-blocking boşaltma: UI ipliği asla engellenmez. */
+    while ((n = read(s_cap.out_fd, tmp, sizeof(tmp))) > 0)
+        cap_push(tmp, (size_t)n);
+
+    if (!s_cap.done) {
+        int st = 0;
+        pid_t r = waitpid(s_cap_child, &st, WNOHANG);
+        if (r == s_cap_child) {
+            s_cap.exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+            s_cap.done = 1;
+        } else if (r < 0 && errno == ECHILD) {
+            s_cap.done = 1;
+        }
+    }
+
+    if (s_cap.done) {
+        /* Çocuk bitti: yazıcılar kapandığında read 0 döner. Torun süreç
+         * boruyu tutuyorsa (nadir) 30 yoklama (~3 sn) sonra kapatalım. */
+        n = read(s_cap.out_fd, tmp, sizeof(tmp));
+        if (n > 0) cap_push(tmp, (size_t)n);
+        if (n == 0 || ++s_cap.eof_polls > 30) {
+            close(s_cap.out_fd);
+            s_cap.out_fd = -1;
+            s_cap.active = 0;
+            if (exit_code) *exit_code = s_cap.exit_code;
+        }
+    }
+
+    /* Halkadaki bekleyen baytları çağırana aktar (bitmiş veya sürüyor). */
+    if (on_data) {
+        size_t avail = (s_cap.head + CAP_RING - s_cap.tail) % CAP_RING;
+        if (avail > sizeof(tmp)) avail = sizeof(tmp);
+        size_t got = 0;
+        while (got < avail) {
+            size_t contig = (s_cap.tail <= s_cap.head)
+                            ? (s_cap.head - s_cap.tail)
+                            : (CAP_RING - s_cap.tail);
+            if (contig > avail - got) contig = avail - got;
+            if (contig == 0) break;
+            memcpy(tmp, s_cap.ring + s_cap.tail, contig);
+            s_cap.tail = (s_cap.tail + contig) % CAP_RING;
+            on_data(tmp, (uint32_t)contig, user);
+            got += contig;
+        }
+    }
+
+    if (!s_cap.active) return 1;   /* iş bitti + halka boşaltıldı */
+    return 0;
+}
+
+static void px_spawn_capture_cancel(int job) {
+    (void)job;
+    if (!s_cap.active) return;
+    kill(s_cap_child, SIGKILL);
+    int st;
+    waitpid(s_cap_child, &st, 0);
+    if (s_cap.out_fd >= 0) { close(s_cap.out_fd); s_cap.out_fd = -1; }
+    s_cap.active = 0;
 }
 
 static asi_posix_t s_posix = {
@@ -1087,7 +1202,9 @@ static asi_posix_t s_posix = {
     .gfx_drain = px_gfx_drain, .gfx_resize = px_gfx_resize, .clip_seq = px_clip_seq,
     .clip_get = px_clip_get, .clip_set = px_clip_set,
     .gfx_register_set_flags = px_gfx_register_set_flags,
-    .spawn_capture = px_spawn_capture,
+    .spawn_capture_start = px_spawn_capture_start,
+    .spawn_capture_poll = px_spawn_capture_poll,
+    .spawn_capture_cancel = px_spawn_capture_cancel,
 };
 
 /* ================================================================== */

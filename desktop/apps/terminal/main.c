@@ -62,7 +62,16 @@ static void term_putc(char c) {
         else g_cap_drop++;
         return;
     }
-    if (g_log_len >= TERM_LOG_MAX - 1) return;
+    if (g_log_len >= TERM_LOG_MAX - 1) {
+        /* Günlük doldu: sessizce düşürmek yerine yarısını kırp ve bunu
+         * açıkça bildir — komut durumu (hata/kod) böylece kaybolmaz. */
+        int cut = g_log_len / 2;
+        const char notice[] = "\n[... eski cikti kirpildi ...]\n";
+        memmove(g_log, g_log + cut, (size_t)(g_log_len - cut));
+        g_log_len -= cut;
+        for (unsigned k = 0; notice[k] && g_log_len < TERM_LOG_MAX - 1; k++)
+            g_log[g_log_len++] = notice[k];
+    }
     g_log[g_log_len++] = c;
 }
 
@@ -3268,6 +3277,36 @@ static void term_exec_capture_sink(const char *data, uint32_t len, void *user) {
     }
 }
 
+/* ---- Linux komut geçişi durumu (spawn_capture_start/poll) ---- */
+static int g_ext_job = -1;
+static lv_timer_t *g_ext_timer;
+
+static void ext_timer_cb(lv_timer_t *t) {
+    asi_t *asi = (asi_t *)lv_timer_get_user_data(t);
+    if (!asi || !asi->posix || !asi->posix->spawn_capture_poll) {
+        lv_timer_del(t);
+        g_ext_timer = 0;
+        return;
+    }
+    int rc = 0;
+    int r = asi->posix->spawn_capture_poll(term_exec_capture_sink, 0, &rc);
+    if (r == 1) {
+        if (rc == 127) {
+            term_puts("Komut bulunamadi\n");
+        } else if (rc != 0) {
+            term_putc('('); term_put_uint((uint32_t)rc); term_puts(" donus kodu)\n");
+        } else {
+            term_putc('\n');
+        }
+        term_flush();
+        lv_timer_del(t);
+        g_ext_timer = 0;
+        g_ext_job = -1;
+    } else {
+        term_flush();
+    }
+}
+
 static void term_exec(asi_t *asi, const char *cmd) {
     while (*cmd == ' ') cmd++;
 
@@ -3614,17 +3653,40 @@ static void term_exec(asi_t *asi, const char *cmd) {
     } else if (str_eq(name, "shutdown") || str_eq(name, "poweroff")) {
         term_puts("Kapatiliyor...\n"); term_flush();
         if (asi && asi->system && asi->system->shutdown) asi->system->shutdown();
-    } else if (asi && asi->posix && asi->posix->spawn_capture) {
+    } else if (asi && asi->posix && asi->posix->spawn_capture_start &&
+               asi->posix->spawn_capture_poll) {
         /* Linux portu: tanınmayan komutlar gerçek sistem süreçlerine gider
-         * (/bin/sh -c). APT/dpkg ve tüm Debian araçları bu yolla çalışır. */
-        term_flush();
-        int rc = asi->posix->spawn_capture(cmd, term_exec_capture_sink, 0);
-        if (rc == 127) {
-            term_puts("Komut bulunamadi: "); term_puts(name); term_putc('\n');
-        } else if (rc < 0) {
-            term_puts("Surec hatasi\n");
-        } else if (rc != 0) {
-            term_putc('('); term_put_uint((uint32_t)rc); term_puts(" donus kodu)\n");
+         * (/bin/sh -c). APT/dpkg ve tüm Debian araçları bu yolla çalışır.
+         * UI kilitlenmesin diye iş arka planda başlar; çıktı lv_timer ile
+         * akıtılır. Boru/yönlendirme modunda (g_cap_on) sıralı çıktı
+         * gerektiğinden kısa senkron bekleme kullanılır. */
+        if (g_ext_job >= 0) {
+            term_puts("Harici komut hala calisiyor; bekleyin\n");
+        } else {
+            int job = asi->posix->spawn_capture_start(cmd, g_stdin, g_cwd);
+            if (job < 0) {
+                term_puts("Surec baslatilamadi\n");
+            } else {
+                g_ext_job = job;
+                if (g_cap_on) {
+                    /* boru/yönlendirme: çıktı tampona sırayla alınmalı */
+                    int rc2 = 0, r;
+                    while ((r = asi->posix->spawn_capture_poll(
+                                term_exec_capture_sink, 0, &rc2)) == 0)
+                        if (asi->time && asi->time->sleep_ms)
+                            asi->time->sleep_ms(20);
+                    g_ext_job = -1;
+                    if (r < 0) term_puts("Surec hatasi\n");
+                    else if (rc2 == 127) {
+                        term_puts("Komut bulunamadi: "); term_puts(name); term_putc('\n');
+                    } else if (rc2 != 0) {
+                        term_putc('('); term_put_uint((uint32_t)rc2);
+                        term_puts(" donus kodu)\n");
+                    }
+                } else if (!g_ext_timer) {
+                    g_ext_timer = lv_timer_create(ext_timer_cb, 120, asi);
+                }
+            }
         }
     } else {
         term_puts("Bilinmeyen komut: "); term_puts(name);
@@ -3856,6 +3918,8 @@ static void term_complete(lv_obj_t *ta) {
 static void term_del_cb(lv_event_t *e) {
     (void)e;
     arctian_term_set_puts(0);
+    if (g_ext_timer) { lv_timer_delete(g_ext_timer); g_ext_timer = 0; }
+    g_ext_job = -1;
     if (g_pend_timer) { lv_timer_delete(g_pend_timer); g_pend_timer = 0; }
     lv_indev_t *kp = lv_port_get_keypad();
     if (kp) lv_indev_set_group(kp, NULL);
