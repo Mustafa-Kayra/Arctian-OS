@@ -2867,6 +2867,9 @@ static void s_build_nav(void) {
     lv_obj_set_height(g_search_ta, dk_s(24));
     lv_obj_set_style_text_color(g_search_ta, lv_color_hex(ADL_TEXT), 0);
     lv_obj_set_style_text_color(g_search_ta, lv_color_hex(ADL_TEXT_DIM), LV_PART_TEXTAREA_PLACEHOLDER);
+    /* Arama ipucu ve metni ortalanır (alan genişince sola yapışmasın). */
+    lv_obj_set_style_text_align(g_search_ta, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_align(g_search_ta, LV_TEXT_ALIGN_CENTER, LV_PART_TEXTAREA_PLACEHOLDER);
     if (f12) lv_obj_set_style_text_font(g_search_ta, f12, 0);
     lv_obj_add_event_cb(g_search_ta, s_search_changed_cb, LV_EVENT_VALUE_CHANGED, 0);
     lv_obj_add_event_cb(g_search_ta, s_search_click_cb, LV_EVENT_CLICKED, 0);

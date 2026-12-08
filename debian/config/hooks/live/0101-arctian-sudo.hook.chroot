@@ -1,0 +1,10 @@
+#!/bin/sh
+# Canlı oturumda şifresiz sudo (yalnızca live; kalıcı kurulumda A6'da kaldırılır).
+# Kullanıcı live-config tarafından açılışta yaratılır; sudoers girdisi önceden
+# hazır olduğu için ilk açılışta da geçerlidir.
+set -e
+
+if [ -d /etc/sudoers.d ]; then
+	printf 'arctian ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/arctian-live
+	chmod 440 /etc/sudoers.d/arctian-live
+fi

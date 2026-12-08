@@ -583,6 +583,13 @@ typedef struct {
     void     (*clip_set)(const char *str, uint32_t len, uint32_t *seq_out);
     /* v1.2 Pencere bayraklari (MAXIMIZED | MOUSE_GRAB) (ABI uyumu icin EN SONA) */
     void     (*gfx_register_set_flags)(void (*on_set_flags)(void *handle, uint32_t flags));
+    /* v1.5 (Linux portu): komutu /bin/sh -c ile gerçek süreç olarak çalıştırır;
+     * stdout+stderr okundukça on_data'ya akar. Bloklayıcıdır — yalnızca terminal
+     * gibi art arda çıktı bekleyen arayüzlerde kullanılır. Dönüş: süreç çıkış
+     * kodu; <0 desteklenmiyor/hata. Yapisal ABI icin EN SONA eklendi. */
+    int  (*spawn_capture)(const char *cmdline,
+                          void (*on_data)(const char *data, uint32_t len, void *user),
+                          void *user);
 } asi_posix_t;
 
 typedef struct {

@@ -332,14 +332,24 @@ static void *f_find(void *dir, const char *name) {
 static int f_write(void *file, const void *data, uint32_t size) {
     fs_handle_t *h = file;
     if (!h || h->is_dir) return -1;
-    /* ASI sözleşmesi: yazılan veri dosyanın TAMAMI olur (create+write).
-     * Kısa kayıtlar eski kuyruk bırakmamalı → başarıda dosyayı kısalt. */
-    FILE *fp = fopen(h->path, "wb");
+    /* ASI sözleşmesi: yazılan veri dosyanın TAMAMI olur. Önce aynı dizinde
+     * geçici dosyaya yaz; fflush+fsync+fclose tamamen başarılıysa rename.
+     * Herhangi bir adım başarısızsa eski içerik yerinde kalır ve -1 döner. */
+    char tmp[1200];
+    snprintf(tmp, sizeof(tmp), "%s.arctmp", h->path);
+    FILE *fp = fopen(tmp, "wb");
     if (!fp) return -1;
     size_t w = fwrite(data, 1, size, fp);
-    fclose(fp);
+    int bad = (w != size);
+    bad |= (fflush(fp) != 0);
+    bad |= (fsync(fileno(fp)) != 0);
+    bad |= (fclose(fp) == EOF);
+    if (bad || rename(tmp, h->path) != 0) {
+        unlink(tmp);
+        return -1;
+    }
     if (h->fp) { fclose(h->fp); h->fp = 0; h->pos = 0; s_fp_open--; fp_lru_unlink(h); }
-    return (w == size) ? 0 : -1;
+    return 0;
 }
 
 static uint32_t f_read(void *file, void *buf, uint32_t size) {
@@ -1026,6 +1036,50 @@ static int px_clip_get(char *o, uint32_t c) { (void)o; (void)c; return -1; }
 static void px_clip_set(const char *s, uint32_t l, uint32_t *seq) { (void)s; (void)l; if (seq) *seq = 0; }
 static void px_gfx_register_set_flags(void (*fn)(void *, uint32_t)) { (void)fn; }
 
+/* Gerçek komut çalıştırma: /bin/sh -c, stdout+stderr yakalanır. */
+static int px_spawn_capture(const char *cmdline,
+                            void (*on_data)(const char *, uint32_t, void *),
+                            void *user) {
+    if (!cmdline || !on_data) return -1;
+    int out[2];
+    if (pipe(out) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) { close(out[0]); close(out[1]); return -1; }
+    if (pid == 0) {
+        dup2(out[1], STDOUT_FILENO);
+        dup2(out[1], STDERR_FILENO);
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) { dup2(devnull, STDIN_FILENO); close(devnull); }
+        close(out[0]);
+        close(out[1]);
+        /* Kurulan uygulamaların (node, npm, python, derleme araçları...)
+         * sorunsuz çalışması için tam ve öngörülebilir ortam: */
+        setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
+        setenv("HOME", fs_home(), 1);
+        setenv("USER", "arctian", 1);
+        setenv("LOGNAME", "arctian", 1);
+        setenv("SHELL", "/bin/sh", 1);
+        setenv("LANG", "C.UTF-8", 1);
+        setenv("TERM", "dumb", 1);
+        setenv("TMPDIR", "/tmp", 1);
+        /* apt/dpkg etkileşimli soru sormasın (UI'yi kilitler) */
+        setenv("DEBIAN_FRONTEND", "noninteractive", 1);
+        setenv("DEBCONF_NONINTERACTIVE_SEEN", "true", 1);
+        chdir(fs_home());
+        execl("/bin/sh", "sh", "-c", cmdline, (char *)0);
+        _exit(127);
+    }
+    close(out[1]);
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(out[0], buf, sizeof(buf))) > 0)
+        on_data(buf, (uint32_t)n, user);
+    close(out[0]);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
 static asi_posix_t s_posix = {
     .spawn_elf_path = px_spawn_elf_path, .spawn_elf_mem = px_spawn_elf_mem,
     .wait_pid = px_wait_pid, .gfx_register_desktop = px_gfx_register_desktop,
@@ -1033,6 +1087,7 @@ static asi_posix_t s_posix = {
     .gfx_drain = px_gfx_drain, .gfx_resize = px_gfx_resize, .clip_seq = px_clip_seq,
     .clip_get = px_clip_get, .clip_set = px_clip_set,
     .gfx_register_set_flags = px_gfx_register_set_flags,
+    .spawn_capture = px_spawn_capture,
 };
 
 /* ================================================================== */

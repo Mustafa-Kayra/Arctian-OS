@@ -3253,6 +3253,21 @@ static void cmd_shelltest(void) {
     }
 }
 
+/* Linux komut geçişi: süreç çıktısı terminal akışına (ve yönlendirmeye) gider. */
+static void term_exec_capture_sink(const char *data, uint32_t len, void *user) {
+    (void)user;
+    char tmp[512];
+    uint32_t i = 0;
+    while (i < len) {
+        uint32_t n = len - i;
+        if (n > sizeof(tmp) - 1) n = sizeof(tmp) - 1;
+        memcpy(tmp, data + i, n);
+        tmp[n] = 0;
+        term_puts(tmp);
+        i += n;
+    }
+}
+
 static void term_exec(asi_t *asi, const char *cmd) {
     while (*cmd == ' ') cmd++;
 
@@ -3313,6 +3328,7 @@ static void term_exec(asi_t *asi, const char *cmd) {
         term_puts("  unzip [-l] <arsiv.zip> [hedef]  ZIP arsivini cikar/listele\n");
         term_puts("  wf ...               Wolf uygulama platformu (.wlf) — wf help\n");
         term_puts("  elfrun <elf> [arg]   Ring-3 POSIX ELF64 ikilisi calistir\n");
+        term_puts("  <linux-komutu>       gercek sistem komutu (apt, dpkg, systemctl...)\n");
         term_puts("  touch <dosya>        bos dosya olustur\n");
         term_puts("  trash <dosya>        Cop Kutusu'na tasi (geri alinabilir)\n");
         term_puts("  cd <klasor>          klasor degistir\n");
@@ -3598,6 +3614,18 @@ static void term_exec(asi_t *asi, const char *cmd) {
     } else if (str_eq(name, "shutdown") || str_eq(name, "poweroff")) {
         term_puts("Kapatiliyor...\n"); term_flush();
         if (asi && asi->system && asi->system->shutdown) asi->system->shutdown();
+    } else if (asi && asi->posix && asi->posix->spawn_capture) {
+        /* Linux portu: tanınmayan komutlar gerçek sistem süreçlerine gider
+         * (/bin/sh -c). APT/dpkg ve tüm Debian araçları bu yolla çalışır. */
+        term_flush();
+        int rc = asi->posix->spawn_capture(cmd, term_exec_capture_sink, 0);
+        if (rc == 127) {
+            term_puts("Komut bulunamadi: "); term_puts(name); term_putc('\n');
+        } else if (rc < 0) {
+            term_puts("Surec hatasi\n");
+        } else if (rc != 0) {
+            term_putc('('); term_put_uint((uint32_t)rc); term_puts(" donus kodu)\n");
+        }
     } else {
         term_puts("Bilinmeyen komut: "); term_puts(name);
         term_puts("  (help yazin)\n");

@@ -45,6 +45,9 @@ static char  G_SHOT[512];
 static long  G_SHOT_AFTER = -1;
 static int   G_CLICK_X = -1, G_CLICK_Y = -1;
 static long  G_CLICK_FRAME = 60;
+static long  G_TERM_AT = -1;          /* kare N'de Terminal uygulamasını aç (Ctrl+Alt+T) */
+static char  G_TYPE[512];             /* kare G_TYPE_FRAME'de yazılacak metin */
+static long  G_TYPE_FRAME = -1;
 
 static SDL_Window   *G_WIN;
 static SDL_Surface  *G_SURF;
@@ -117,16 +120,32 @@ static void g_present_rect(int x, int y, int w, int h) {
 static int g_set_mode(int w, int h) {
     if (w < 320 || h < 240 || w > 3840 || h > 2160) return -1;
     SDL_Surface *ns = 0;
+    int resized = 0;
     if (G_WIN && !G_HEADLESS) {
         SDL_SetWindowSize(G_WIN, w, h);
+        resized = 1;
         SDL_PumpEvents();  /* boyut değişiminin yüzeye yansımasını bekle */
         ns = SDL_GetWindowSurface(G_WIN);
-        /* Yüzey hâlâ eski boyuttaysa durum değiştirme: LVGL eski çözünürlükte
-         * kalır ve boyut uyuşmazlığından boyama durmaz. */
-        if (!ns || ns->w != w || ns->h != h) return -1;
+        if (!ns || ns->w != w || ns->h != h) {
+            /* Kabul edilmedi: pencereyi eski moda döndür, yüzeyi tazele —
+             * aksi hâlde G_SURF geçersizleşir ve boyama durur. */
+            SDL_SetWindowSize(G_WIN, G_W, G_H);
+            SDL_PumpEvents();
+            SDL_Surface *old = SDL_GetWindowSurface(G_WIN);
+            if (old && old->w == G_W && old->h == G_H) G_SURF = old;
+            return -1;
+        }
     }
     uint32_t *fb = realloc(G_FB, (size_t)w * h * 4);
-    if (!fb) return -1;
+    if (!fb) {
+        if (resized && G_WIN && !G_HEADLESS) {
+            SDL_SetWindowSize(G_WIN, G_W, G_H);
+            SDL_PumpEvents();
+            SDL_Surface *old = SDL_GetWindowSurface(G_WIN);
+            if (old && old->w == G_W && old->h == G_H) G_SURF = old;
+        }
+        return -1;
+    }
     G_FB = fb;
     G_W = w;
     G_H = h;
@@ -280,6 +299,20 @@ static void pump_throttled(void) {
 }
 
 static void pump(void) {
+    if (G_TERM_AT >= 0 && G_FRAME == G_TERM_AT) hot_push(2);
+    if (G_TYPE_FRAME >= 0 && G_FRAME == G_TYPE_FRAME && G_TYPE[0]) {
+        for (const char *p = G_TYPE; *p; p++) {
+            uint32_t c = (uint8_t)*p;
+            if (c == '\'') {  /* tek tırnak: LV_KEY_ENTER yerine raw \n gönder */
+                key_push('\n');
+            } else if (c == '~') {
+                key_push('\n');
+            } else {
+                key_push(c);
+            }
+        }
+        G_TYPE_FRAME = -1;
+    }
     if (G_CLICK_X >= 0 && G_FRAME == G_CLICK_FRAME) {
         /* sentetik tık: bas + birkaç kare sonra bırak */
         static int phase;
@@ -389,7 +422,13 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--click") && i + 1 < argc) {
             sscanf(argv[++i], "%d,%d", &G_CLICK_X, &G_CLICK_Y);
 
-        } else if (!strcmp(argv[i], "--home") && i + 1 < argc) root = argv[++i];
+        } else if (!strcmp(argv[i], "--open-terminal") && i + 1 < argc) G_TERM_AT = atol(argv[++i]);
+        else if (!strcmp(argv[i], "--type") && i + 1 < argc) {
+            /* biçim: FRAME,METİN — '~' ENTER sayılır */
+            char *sep = strchr(argv[++i], ',');
+            if (sep) { *sep = 0; G_TYPE_FRAME = atol(argv[i]); snprintf(G_TYPE, sizeof(G_TYPE), "%s", sep + 1); }
+        }
+        else if (!strcmp(argv[i], "--home") && i + 1 < argc) root = argv[++i];
         else if (!strcmp(argv[i], "--w") && i + 1 < argc) G_W = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--h") && i + 1 < argc) G_H = atoi(argv[++i]);
     }
