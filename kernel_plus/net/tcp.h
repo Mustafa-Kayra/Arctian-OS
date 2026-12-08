@@ -28,13 +28,13 @@
 #define TCP_RTO_MIN           100u
 #define TCP_RTO_MAX           30000u
 #define TCP_DELACK_MS         20u
-#define TCP_WINDOW_SIZE       131072u  /* 128 KB dinamik dairesel TX halkasi (2^n) */
+#define TCP_WINDOW_SIZE       262144u         /* 256 KB dinamik dairesel TX halkasi (2^n) */
 #define TCP_TXBUF_SIZE        TCP_WINDOW_SIZE
 #define TCP_TXBUF_MASK        (TCP_TXBUF_SIZE - 1u)
 #define TCP_MSS               1460
-#define TCP_RXBUF_SIZE        (128u * 1024u)  /* F3: kmalloc dairesel halka (2^n) */
+#define TCP_RXBUF_SIZE        (512u * 1024u)  /* F3: 512 KB kmalloc dairesel halka (2^n) */
 #define TCP_RXBUF_MASK        (TCP_RXBUF_SIZE - 1u)
-#define TCP_WSCALE_SHIFT      3   /* F3: pencere olcegi (x8) */
+#define TCP_WSCALE_SHIFT      4   /* F3: pencere olcegi (x16 -> 512 KB) */
 #define TCP_OOO_SLOTS         32  /* F2: dinamik OOO yeniden siralama yuvalari */
 #define TCP_LISTEN_BACKLOG    8   /* coklu bekleyen baglanti kuyrugu */
 
@@ -87,6 +87,7 @@ typedef struct {
     uint32_t ssthresh;        /* yavas baslangic esigi (bayt) */
     uint8_t  dup_acks;        /* ardisik yinelenen ACK sayaci */
     uint8_t  in_recovery;     /* 1 = hizli toparlanma etkin */
+    uint8_t  fast_retx_pending;/* 1 = 3 dup-ACK hizli yeniden gonderim bekliyor */
     uint8_t  fin_received;    /* 1 = sira disi FIN alindi, bekleniyor */
     uint32_t recover_seq;     /* RFC 6582 'recover' sira numarasi */
     uint32_t fin_seq;         /* FIN'in beklendigi sira numarasi */
@@ -112,8 +113,8 @@ int  tcp_connect_async(const uint8_t dst_ip[4], uint16_t dst_port);
 int  tcp_listen(uint16_t port);
 int  tcp_accept(int listen_id);
 bool tcp_has_pending_accept(int listen_id);
-bool tcp_send(int conn_id, const uint8_t *data, uint16_t length);
-int  tcp_receive(int conn_id, uint8_t *buf, uint16_t buf_size);
+bool tcp_send(int conn_id, const uint8_t *data, uint32_t length);
+int  tcp_receive(int conn_id, uint8_t *buf, uint32_t buf_size);
 bool tcp_close(int conn_id);
 void tcp_abort(int conn_id);   /* el sikismasiz/zamanasimli slotu serit */
 int  tcp_state(int conn_id);

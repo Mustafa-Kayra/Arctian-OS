@@ -495,7 +495,8 @@ static void tab_init(term_tab_t *t, const char *initial_cwd) {
 
 static void tab_destroy(term_tab_t *t) {
     if (t->child_pid > 0) {
-        kill(t->child_pid, SIGTERM);
+        (void)kill(-t->child_pid, SIGTERM);
+        (void)kill(t->child_pid, SIGTERM);
         waitpid(t->child_pid, NULL, WNOHANG);
         t->child_pid = -1;
     }
@@ -796,6 +797,7 @@ static void spawn_external(term_tab_t *t, aui_win_t *win, const char *path,
     }
 
     if (pid == 0) {
+        (void)setpgid(0, 0);
         if (t->cwd[0] && chdir(t->cwd) < 0) {
             /* keep inherited cwd if unavailable */
         }
@@ -814,6 +816,7 @@ static void spawn_external(term_tab_t *t, aui_win_t *win, const char *path,
         _exit(127);
     }
 
+    (void)setpgid(pid, pid);
     close(out_p[1]);
     close(in_p[0]);
     t->child_pid = pid;
@@ -1753,7 +1756,8 @@ static void handle_key(term_app_t *app, aui_win_t *win, uint32_t key, uint32_t m
         if (low == 'c' || key == 3u) {
             if (t->child_pid > 0) {
                 t->wf_cancelled = 1;
-                kill(t->child_pid, SIGINT);
+                (void)kill(-t->child_pid, SIGINT);
+                (void)kill(t->child_pid, SIGINT);
                 term_write_utf8_col(t, "^C\n", AUI_COL_YELLOW);
             } else {
                 term_write_utf8_col(t, t->input, TERM_COL_TEXT);

@@ -24,7 +24,8 @@ static posix_file_t s_files[POSIX_MAX_FILES];
 static spinlock_t   s_file_lock;
 
 /* ---- Borular (pipe) ---- */
-#define PPIPE_CAP 16384u
+#define PPIPE_CAP  65536u
+#define PPIPE_MASK (PPIPE_CAP - 1u)
 typedef struct {
     int        used;
     spinlock_t lock;
@@ -109,12 +110,13 @@ typedef struct {
 
 typedef struct {
     int      used;
+    int      mix_slot;
     uint32_t rate;
     int      channels;
     int      bits;
 } pdsp_t;
 
-static pdsp_t     s_dsp;
+static pdsp_t     s_dsp_slots[AUDIO_MIX_SLOTS];
 static spinlock_t s_dsp_lock;
 
 static int dsp_is_path(const char *path) {
@@ -122,17 +124,24 @@ static int dsp_is_path(const char *path) {
 }
 
 static int dsp_is_file(const posix_file_t *f) {
-    return f && f->kind == PFD_VFILE && f->obj_id == 0 && dsp_is_path(f->path);
+    return f && f->kind == PFD_VFILE &&
+           f->obj_id >= 0 && f->obj_id < AUDIO_MIX_SLOTS &&
+           dsp_is_path(f->path);
 }
 
-static void dsp_close_obj(void) {
+static void dsp_close_obj(int slot_idx) {
+    if (slot_idx < 0 || slot_idx >= AUDIO_MIX_SLOTS) return;
+    int was_used = 0;
+    int mix_slot = -1;
     uint64_t fl = sched_irq_save();
     spin_lock(&s_dsp_lock);
-    int was_used = s_dsp.used;
-    s_dsp.used = 0;
+    was_used = s_dsp_slots[slot_idx].used;
+    mix_slot = s_dsp_slots[slot_idx].mix_slot;
+    s_dsp_slots[slot_idx].used = 0;
+    s_dsp_slots[slot_idx].mix_slot = -1;
     spin_unlock(&s_dsp_lock);
     sched_irq_restore(fl);
-    if (was_used) audio_stream_close();
+    if (was_used && mix_slot >= 0) audio_mix_close(mix_slot);
 }
 
 void posix_fd_init_subsys(void) {
@@ -141,7 +150,8 @@ void posix_fd_init_subsys(void) {
     memset(s_epolls, 0, sizeof(s_epolls));
     memset(s_efds, 0, sizeof(s_efds));
     memset(s_inotifys, 0, sizeof(s_inotifys));
-    memset(&s_dsp, 0, sizeof(s_dsp));
+    memset(s_dsp_slots, 0, sizeof(s_dsp_slots));
+    for (int i = 0; i < AUDIO_MIX_SLOTS; i++) s_dsp_slots[i].mix_slot = -1;
     spin_init(&s_file_lock);
     spin_init(&s_pipe_tab_lock);
     spin_init(&s_epoll_tab_lock);
@@ -221,7 +231,7 @@ void posix_file_unref(posix_file_t *f) {
     spin_unlock(&s_file_lock);
     sched_irq_restore(fl);
 
-    if (is_dsp) dsp_close_obj();
+    if (is_dsp) dsp_close_obj(obj_id);
     else if (kind == PFD_PIPE_R) pipe_end_close(obj_id, 0);
     else if (kind == PFD_PIPE_W) pipe_end_close(obj_id, 1);
     else if (kind == PFD_SOCK_INET || kind == PFD_SOCK_UNIX)
@@ -720,28 +730,40 @@ int64_t posix_sys_openat(posix_proc_t *p, int dirfd, uint64_t path_va, int flags
     }
     if (dsp_is_path(path)) {
         if (!audio_present()) return -ENODEV;
-        uint64_t fl = sched_irq_save();
-        spin_lock(&s_dsp_lock);
-        if (s_dsp.used) {
-            spin_unlock(&s_dsp_lock);
-            sched_irq_restore(fl);
+        posix_file_t *f = posix_file_alloc(PFD_VFILE);
+        if (!f) return -ENFILE;
+
+        int mix_slot = audio_mix_open(48000u, 2u, 16u);
+        if (mix_slot < 0) {
+            posix_file_unref(f);
             return -EBUSY;
         }
-        s_dsp.used = 1;
-        s_dsp.rate = 48000u;
-        s_dsp.channels = 2;
-        s_dsp.bits = 16;
+
+        int slot_idx = -1;
+        uint64_t fl = sched_irq_save();
+        spin_lock(&s_dsp_lock);
+        for (int i = 0; i < AUDIO_MIX_SLOTS; i++) {
+            if (!s_dsp_slots[i].used) {
+                s_dsp_slots[i].used = 1;
+                s_dsp_slots[i].mix_slot = mix_slot;
+                s_dsp_slots[i].rate = 48000u;
+                s_dsp_slots[i].channels = 2;
+                s_dsp_slots[i].bits = 16;
+                slot_idx = i;
+                break;
+            }
+        }
         spin_unlock(&s_dsp_lock);
         sched_irq_restore(fl);
 
-        if (audio_stream_open(s_dsp.rate, s_dsp.channels, s_dsp.bits) != 0) {
-            s_dsp.used = 0;
-            return -EIO;
+        if (slot_idx < 0) {
+            audio_mix_close(mix_slot);
+            posix_file_unref(f);
+            return -EBUSY;
         }
-        posix_file_t *f = posix_file_alloc(PFD_VFILE);
-        if (!f) { dsp_close_obj(); return -ENFILE; }
+
         f->flags = (uint32_t)flags;
-        f->obj_id = 0;
+        f->obj_id = slot_idx;
         strncpy(f->path, path, sizeof(f->path) - 1);
         int fd = posix_fd_install(p, f, fd_flags);
         if (fd < 0) posix_file_unref(f);
@@ -891,6 +913,13 @@ int64_t posix_sys_close(posix_proc_t *p, int fd) {
     return 0;
 }
 
+int64_t posix_sys_fsync(posix_proc_t *p, int fd) {
+    posix_file_t *f = posix_fd_get(p, fd);
+    if (!f) return -EBADF;
+    if (f->kind == PFD_AFS && afs_flush() != 0) return -EIO;
+    return 0;
+}
+
 /* ---- Pipe okuma / yazma ---- */
 static int64_t pipe_do_read(posix_file_t *f, uint8_t *dst, uint64_t len) {
     int id = f->obj_id;
@@ -902,10 +931,12 @@ static int64_t pipe_do_read(posix_file_t *f, uint8_t *dst, uint64_t len) {
         spin_lock(&pp->lock);
         if (pp->count > 0) {
             uint64_t take = (len < pp->count) ? len : pp->count;
-            for (uint64_t i = 0; i < take; i++) {
-                dst[i] = pp->buf[pp->head];
-                pp->head = (pp->head + 1u) % PPIPE_CAP;
-            }
+            uint32_t pos = pp->head & PPIPE_MASK;
+            uint32_t first = PPIPE_CAP - pos;
+            if (first > (uint32_t)take) first = (uint32_t)take;
+            memcpy(dst, pp->buf + pos, first);
+            if (take > first) memcpy(dst + first, pp->buf, (size_t)(take - first));
+            pp->head = (pp->head + (uint32_t)take) & PPIPE_MASK;
             pp->count -= (uint32_t)take;
             int w = waitq_pop(&pp->wr_wq);
             spin_unlock(&pp->lock);
@@ -949,10 +980,12 @@ static int64_t pipe_do_write(posix_file_t *f, const uint8_t *src, uint64_t len) 
         if (space > 0) {
             uint64_t chunk = len - done;
             if (chunk > space) chunk = space;
-            for (uint64_t i = 0; i < chunk; i++) {
-                pp->buf[pp->tail] = src[done + i];
-                pp->tail = (pp->tail + 1u) % PPIPE_CAP;
-            }
+            uint32_t pos = pp->tail & PPIPE_MASK;
+            uint32_t first = PPIPE_CAP - pos;
+            if (first > (uint32_t)chunk) first = (uint32_t)chunk;
+            memcpy(pp->buf + pos, src + done, first);
+            if (chunk > first) memcpy(pp->buf, src + done + first, (size_t)(chunk - first));
+            pp->tail = (pp->tail + (uint32_t)chunk) & PPIPE_MASK;
             pp->count += (uint32_t)chunk;
             done += chunk;
             int w = waitq_pop(&pp->rd_wq);
@@ -1069,12 +1102,22 @@ static int64_t file_read_kbuf(posix_file_t *f, uint8_t *kbuf, uint64_t len) {
 }
 
 static int64_t dsp_do_write(posix_file_t *f, const uint8_t *src, uint64_t len) {
-    if (!dsp_is_file(f) || !s_dsp.used) return -EBADF;
+    if (!dsp_is_file(f)) return -EBADF;
+    int slot_idx = f->obj_id;
+
+    uint64_t fl = sched_irq_save();
+    spin_lock(&s_dsp_lock);
+    int used = s_dsp_slots[slot_idx].used;
+    int mix_slot = s_dsp_slots[slot_idx].mix_slot;
+    spin_unlock(&s_dsp_lock);
+    sched_irq_restore(fl);
+    if (!used || mix_slot < 0) return -EBADF;
+
     uint64_t done = 0;
     while (done < len) {
         uint64_t rem = len - done;
-        uint32_t chunk = (rem > 65536ull) ? 65536u : (uint32_t)rem;
-        int wr = audio_stream_write(src + done, chunk);
+        uint32_t chunk = (rem > AUDIO_MIX_RING_BYTES) ? AUDIO_MIX_RING_BYTES : (uint32_t)rem;
+        int wr = audio_mix_write(mix_slot, src + done, chunk);
         if (wr < 0) return done ? (int64_t)done : -EIO;
         if (wr > 0) {
             done += (uint64_t)wr;
@@ -1084,7 +1127,12 @@ static int64_t dsp_do_write(posix_file_t *f, const uint8_t *src, uint64_t len) {
             return done ? (int64_t)done : -EAGAIN;
         audio_service();
         sched_sleep_ms(2);
-        if (!s_dsp.used) break;
+        fl = sched_irq_save();
+        spin_lock(&s_dsp_lock);
+        used = s_dsp_slots[slot_idx].used;
+        spin_unlock(&s_dsp_lock);
+        sched_irq_restore(fl);
+        if (!used) break;
     }
     return (int64_t)done;
 }
@@ -1175,18 +1223,32 @@ static int64_t file_write_kbuf(posix_file_t *f, const uint8_t *kbuf, uint64_t le
     }
 }
 
+static inline int fd_read_may_sleep(posix_file_t *f) {
+    return f->kind == PFD_PIPE_R || f->kind == PFD_SOCK_INET ||
+           f->kind == PFD_SOCK_UNIX || f->kind == PFD_GFX ||
+           f->kind == PFD_EVENTFD || f->kind == PFD_INOTIFY ||
+           dsp_is_file(f);
+}
+
 int64_t posix_sys_read(posix_proc_t *p, int fd, uint64_t buf_va, uint64_t len) {
     posix_file_t *f = posix_fd_get(p, fd);
     if (!f) return -EBADF;
     if (len == 0) return 0;
     if (len > (1024ull * 1024ull)) len = 1024ull * 1024ull;
+    if (f->kind == PFD_SOCK_INET && len > 65536ull) len = 65536ull;
+    else if (f->kind == PFD_SOCK_UNIX && len > 131072ull) len = 131072ull;
+    else if (f->kind == PFD_PIPE_R && len > PPIPE_CAP) len = PPIPE_CAP;
     if (!posix_uprobe(buf_va, len, 1)) return -EFAULT;
 
-    uint8_t *kbuf = (uint8_t *)kmalloc((size_t)len);
+    uint8_t sbuf[1024];
+    uint8_t *kbuf = (len <= sizeof(sbuf)) ? sbuf : (uint8_t *)kmalloc((size_t)len);
     if (!kbuf) return -ENOMEM;
     int64_t n = file_read_kbuf(f, kbuf, len);
-    if (n > 0) posix_ucopy_out(buf_va, kbuf, (uint64_t)n);
-    kfree(kbuf);
+    if (n > 0) {
+        if (fd_read_may_sleep(f)) posix_ucopy_out(buf_va, kbuf, (uint64_t)n);
+        else memcpy((void *)(uintptr_t)buf_va, kbuf, (size_t)n);
+    }
+    if (kbuf != sbuf) kfree(kbuf);
     return n;
 }
 
@@ -1197,11 +1259,12 @@ int64_t posix_sys_write(posix_proc_t *p, int fd, uint64_t buf_va, uint64_t len) 
     if (len > (1024ull * 1024ull)) len = 1024ull * 1024ull;
     if (!posix_uprobe(buf_va, len, 0)) return -EFAULT;
 
-    uint8_t *kbuf = (uint8_t *)kmalloc((size_t)len);
+    uint8_t sbuf[1024];
+    uint8_t *kbuf = (len <= sizeof(sbuf)) ? sbuf : (uint8_t *)kmalloc((size_t)len);
     if (!kbuf) return -ENOMEM;
-    posix_ucopy_in(kbuf, buf_va, len);
+    memcpy(kbuf, (const void *)(uintptr_t)buf_va, (size_t)len);
     int64_t n = file_write_kbuf(f, kbuf, len);
-    kfree(kbuf);
+    if (kbuf != sbuf) kfree(kbuf);
     return n;
 }
 
@@ -1223,7 +1286,8 @@ int64_t posix_sys_pread64(posix_proc_t *p, int fd, uint64_t buf_va, uint64_t len
     if (len > (1024ull * 1024ull)) len = 1024ull * 1024ull;
     if (!posix_uprobe(buf_va, len, 1)) return -EFAULT;
 
-    uint8_t *kbuf = (uint8_t *)kmalloc((size_t)len);
+    uint8_t sbuf[1024];
+    uint8_t *kbuf = (len <= sizeof(sbuf)) ? sbuf : (uint8_t *)kmalloc((size_t)len);
     if (!kbuf) return -ENOMEM;
     int64_t n = -EBADF;
     uint64_t uoff = (uint64_t)off;
@@ -1282,8 +1346,8 @@ int64_t posix_sys_pread64(posix_proc_t *p, int fd, uint64_t buf_va, uint64_t len
         break;
     }
 
-    if (n > 0) posix_ucopy_out(buf_va, kbuf, (uint64_t)n);
-    kfree(kbuf);
+    if (n > 0) memcpy((void *)(uintptr_t)buf_va, kbuf, (size_t)n);
+    if (kbuf != sbuf) kfree(kbuf);
     return n;
 }
 
@@ -1296,9 +1360,10 @@ int64_t posix_sys_pwrite64(posix_proc_t *p, int fd, uint64_t buf_va, uint64_t le
     if (len > (1024ull * 1024ull)) len = 1024ull * 1024ull;
     if (!posix_uprobe(buf_va, len, 0)) return -EFAULT;
 
-    uint8_t *kbuf = (uint8_t *)kmalloc((size_t)len);
+    uint8_t sbuf[1024];
+    uint8_t *kbuf = (len <= sizeof(sbuf)) ? sbuf : (uint8_t *)kmalloc((size_t)len);
     if (!kbuf) return -ENOMEM;
-    posix_ucopy_in(kbuf, buf_va, len);
+    memcpy(kbuf, (const void *)(uintptr_t)buf_va, (size_t)len);
     int64_t n = -EBADF;
     uint64_t uoff = (uint64_t)off;
 
@@ -1354,7 +1419,7 @@ int64_t posix_sys_pwrite64(posix_proc_t *p, int fd, uint64_t buf_va, uint64_t le
         break;
     }
 
-    kfree(kbuf);
+    if (kbuf != sbuf) kfree(kbuf);
     return n;
 }
 
@@ -1438,13 +1503,13 @@ int64_t posix_sys_sendfile(posix_proc_t *p, int out_fd, int in_fd, uint64_t off_
         if (posix_ucopy_in(&off, off_va, sizeof(off)) < 0) return -EFAULT;
         if (off < 0) return -EINVAL;
     }
-    uint8_t *kbuf = (uint8_t *)kmalloc(16384);
+    uint8_t *kbuf = (uint8_t *)kmalloc(65536u);
     if (!kbuf) return -ENOMEM;
     uint64_t done = 0;
     int64_t res = 0;
     while (done < count) {
         uint64_t ch = count - done;
-        if (ch > 16384ull) ch = 16384ull;
+        if (ch > 65536ull) ch = 65536ull;
         int64_t nr;
         if (off_va) {
             if (in_f->kind == PFD_AFS && in_f->afs_handle) {
@@ -1765,6 +1830,18 @@ uint32_t posix_file_poll_mask(posix_file_t *f) {
     case PFD_DEVNULL:
     case PFD_URANDOM:
     case PFD_VFILE:
+        if (dsp_is_file(f)) {
+            int mix_slot = -1;
+            uint64_t fl = sched_irq_save();
+            spin_lock(&s_dsp_lock);
+            if (s_dsp_slots[f->obj_id].used) mix_slot = s_dsp_slots[f->obj_id].mix_slot;
+            spin_unlock(&s_dsp_lock);
+            sched_irq_restore(fl);
+            if (mix_slot < 0) return POLLERR;
+            if (audio_mix_free(mix_slot) == 0u) audio_service();
+            return (audio_mix_free(mix_slot) > 0u) ? POLLOUT : 0u;
+        }
+        return POLLIN | POLLOUT;
     case PFD_AFS:
     case PFD_SHM:
         return POLLIN | POLLOUT;
@@ -2351,12 +2428,12 @@ int64_t posix_sys_linkat(posix_proc_t *p, int olddirfd, uint64_t oldpath_va,
         return -EIO;
     }
     if (old_ast.size > 0) {
-        uint8_t *buf = (uint8_t *)kmalloc(16384);
+        uint8_t *buf = (uint8_t *)kmalloc(65536u);
         if (!buf) { afs_remove(new_cpath); return -ENOMEM; }
         uint32_t off = 0;
         while (off < old_ast.size) {
             uint32_t ch = old_ast.size - off;
-            if (ch > 16384u) ch = 16384u;
+            if (ch > 65536u) ch = 65536u;
             int r = afs_read_at(h_old, buf, ch, off);
             if (r <= 0 || afs_write_at(h_new, buf, (uint32_t)r, off) != 0) {
                 kfree(buf);
@@ -2508,108 +2585,179 @@ int64_t posix_sys_statfs(uint64_t buf_va) {
     return 0;
 }
 
-static int dsp_handle_ioctl(uint32_t req32, int *ival, oss_audio_buf_info_t *osp) {
+static int dsp_handle_ioctl(int slot_idx, uint32_t req32, int *ival, oss_audio_buf_info_t *osp) {
+    if (slot_idx < 0 || slot_idx >= AUDIO_MIX_SLOTS) return -EBADF;
+
+    uint64_t fl = sched_irq_save();
+    spin_lock(&s_dsp_lock);
+    if (!s_dsp_slots[slot_idx].used || s_dsp_slots[slot_idx].mix_slot < 0) {
+        spin_unlock(&s_dsp_lock);
+        sched_irq_restore(fl);
+        return -EBADF;
+    }
+    int mix_slot = s_dsp_slots[slot_idx].mix_slot;
+    uint32_t rate = s_dsp_slots[slot_idx].rate;
+    int channels = s_dsp_slots[slot_idx].channels;
+    int bits = s_dsp_slots[slot_idx].bits;
+    int reconfig = 0;
+    int rc = 0;
+
     switch (req32) {
     case OSS_SNDCTL_DSP_RESET:
-        audio_stream_open(s_dsp.rate, s_dsp.channels, s_dsp.bits);
-        return 0;
+        reconfig = 1;
+        break;
     case OSS_SNDCTL_DSP_SYNC:
-        audio_service();
-        return 0;
+        break;
     case OSS_SNDCTL_DSP_SETFMT: {
         int fmt = *ival;
         if (fmt == OSS_AFMT_QUERY) {
-            *ival = (s_dsp.bits == 8) ? OSS_AFMT_U8 : OSS_AFMT_S16_LE;
-            return 0;
+            *ival = (bits == 8) ? OSS_AFMT_U8 : OSS_AFMT_S16_LE;
+        } else {
+            if (fmt == OSS_AFMT_U8) bits = 8;
+            else { bits = 16; *ival = OSS_AFMT_S16_LE; }
+            s_dsp_slots[slot_idx].bits = bits;
+            reconfig = 1;
         }
-        if (fmt == OSS_AFMT_U8) s_dsp.bits = 8;
-        else { s_dsp.bits = 16; *ival = OSS_AFMT_S16_LE; }
-        audio_stream_open(s_dsp.rate, s_dsp.channels, s_dsp.bits);
-        return 0;
+        break;
     }
     case OSS_SNDCTL_DSP_CHANNELS: {
         int ch = *ival;
         if (ch != 0) {
             if (ch < 1) ch = 1;
             if (ch > 2) ch = 2;
-            s_dsp.channels = ch;
-            audio_stream_open(s_dsp.rate, s_dsp.channels, s_dsp.bits);
+            channels = ch;
+            s_dsp_slots[slot_idx].channels = channels;
+            reconfig = 1;
         }
-        *ival = s_dsp.channels;
-        return 0;
+        *ival = channels;
+        break;
     }
     case OSS_SNDCTL_DSP_STEREO: {
         int st = *ival;
-        s_dsp.channels = st ? 2 : 1;
-        audio_stream_open(s_dsp.rate, s_dsp.channels, s_dsp.bits);
-        *ival = (s_dsp.channels == 2) ? 1 : 0;
-        return 0;
+        channels = st ? 2 : 1;
+        s_dsp_slots[slot_idx].channels = channels;
+        reconfig = 1;
+        *ival = (channels == 2) ? 1 : 0;
+        break;
     }
     case OSS_SNDCTL_DSP_SPEED: {
         int spd = *ival;
         if (spd > 0) {
             if (spd < 8000) spd = 8000;
             if (spd > 96000) spd = 96000;
-            s_dsp.rate = (uint32_t)spd;
-            audio_stream_open(s_dsp.rate, s_dsp.channels, s_dsp.bits);
+            rate = (uint32_t)spd;
+            s_dsp_slots[slot_idx].rate = rate;
+            reconfig = 1;
         }
-        *ival = (int)s_dsp.rate;
-        return 0;
+        *ival = (int)rate;
+        break;
     }
     case OSS_SNDCTL_DSP_GETFMTS:
         *ival = OSS_AFMT_S16_LE | OSS_AFMT_U8;
-        return 0;
+        break;
     case OSS_SNDCTL_DSP_GETBLKSIZE:
         *ival = 4096;
-        return 0;
+        break;
     case OSS_SNDCTL_DSP_GETODELAY:
-        *ival = (int)audio_stream_buffered();
-        return 0;
-    case OSS_SNDCTL_DSP_GETOSPACE: {
-        uint32_t free_b = audio_stream_free();
+        break;
+    case OSS_SNDCTL_DSP_GETOSPACE:
+        break;
+    default:
+        rc = -ENOTTY;
+        break;
+    }
+    spin_unlock(&s_dsp_lock);
+    sched_irq_restore(fl);
+
+    if (rc != 0) return rc;
+    if (reconfig) {
+        if (audio_mix_reconfig(mix_slot, rate, (uint8_t)channels, (uint8_t)bits) != 0) {
+            return -EIO;
+        }
+    } else if (req32 == OSS_SNDCTL_DSP_SYNC) {
+        audio_service();
+    } else if (req32 == OSS_SNDCTL_DSP_GETODELAY) {
+        *ival = (int)audio_mix_buffered(mix_slot);
+    } else if (req32 == OSS_SNDCTL_DSP_GETOSPACE) {
+        uint32_t free_b = audio_mix_free(mix_slot);
         uint32_t frag = 4096u;
-        uint32_t tot_b = 65536u;
+        uint32_t tot_b = AUDIO_MIX_RING_BYTES;
         osp->fragsize = (int)frag;
         osp->fragstotal = (int)(tot_b / frag);
         osp->bytes = (int)free_b;
         osp->fragments = (int)(free_b / frag);
-        return 0;
     }
-    default:
-        return -ENOTTY;
-    }
+    return 0;
 }
 
 int posix_dsp_selftest(void) {
     if (!audio_present()) return 0;
-    if (s_dsp.used) return -1;
 
-    s_dsp.used = 1;
-    s_dsp.rate = 48000u;
-    s_dsp.channels = 2;
-    s_dsp.bits = 16;
-    if (audio_stream_open(s_dsp.rate, s_dsp.channels, s_dsp.bits) != 0) {
-        s_dsp.used = 0;
+    int mix0 = audio_mix_open(48000u, 2u, 16u);
+    int mix1 = audio_mix_open(22050u, 1u, 8u);
+    if (mix0 < 0 || mix1 < 0 || mix0 == mix1) {
+        if (mix0 >= 0) audio_mix_close(mix0);
+        if (mix1 >= 0) audio_mix_close(mix1);
         return -1;
     }
 
-    int fmt = OSS_AFMT_S16_LE;
-    int ch = 2;
-    int spd = 44100;
+    int s0 = -1, s1 = -1;
+    uint64_t fl = sched_irq_save();
+    spin_lock(&s_dsp_lock);
+    for (int i = 0; i < AUDIO_MIX_SLOTS; i++) {
+        if (!s_dsp_slots[i].used) {
+            if (s0 < 0) {
+                s0 = i;
+                s_dsp_slots[i].used = 1;
+                s_dsp_slots[i].mix_slot = mix0;
+                s_dsp_slots[i].rate = 48000u;
+                s_dsp_slots[i].channels = 2;
+                s_dsp_slots[i].bits = 16;
+            } else if (s1 < 0) {
+                s1 = i;
+                s_dsp_slots[i].used = 1;
+                s_dsp_slots[i].mix_slot = mix1;
+                s_dsp_slots[i].rate = 22050u;
+                s_dsp_slots[i].channels = 1;
+                s_dsp_slots[i].bits = 8;
+                break;
+            }
+        }
+    }
+    spin_unlock(&s_dsp_lock);
+    sched_irq_restore(fl);
+
+    if (s0 < 0 || s1 < 0) {
+        if (s0 >= 0) dsp_close_obj(s0); else audio_mix_close(mix0);
+        if (s1 >= 0) dsp_close_obj(s1); else audio_mix_close(mix1);
+        return -1;
+    }
+
+    int fmt0 = OSS_AFMT_S16_LE, ch0 = 2, spd0 = 44100;
+    int fmt1 = OSS_AFMT_U8, ch1 = 1, spd1 = 11025;
     oss_audio_buf_info_t bi;
     memset(&bi, 0, sizeof(bi));
 
     int ok = 1;
-    if (dsp_handle_ioctl(OSS_SNDCTL_DSP_SETFMT, &fmt, &bi) != 0 || fmt != OSS_AFMT_S16_LE) ok = 0;
-    if (dsp_handle_ioctl(OSS_SNDCTL_DSP_CHANNELS, &ch, &bi) != 0 || ch != 2) ok = 0;
-    if (dsp_handle_ioctl(OSS_SNDCTL_DSP_SPEED, &spd, &bi) != 0 || spd != 44100) ok = 0;
-    if (dsp_handle_ioctl(OSS_SNDCTL_DSP_GETOSPACE, &fmt, &bi) != 0 || bi.bytes <= 0 || bi.fragsize != 4096) ok = 0;
+    if (dsp_handle_ioctl(s0, OSS_SNDCTL_DSP_SETFMT, &fmt0, &bi) != 0 || fmt0 != OSS_AFMT_S16_LE) ok = 0;
+    if (dsp_handle_ioctl(s0, OSS_SNDCTL_DSP_CHANNELS, &ch0, &bi) != 0 || ch0 != 2) ok = 0;
+    if (dsp_handle_ioctl(s0, OSS_SNDCTL_DSP_SPEED, &spd0, &bi) != 0 || spd0 != 44100) ok = 0;
+    if (dsp_handle_ioctl(s0, OSS_SNDCTL_DSP_GETOSPACE, &fmt0, &bi) != 0 || bi.bytes <= 0 || bi.fragsize != 4096) ok = 0;
 
-    uint8_t pcm[512];
-    memset(pcm, 0, sizeof(pcm));
-    if (audio_stream_write(pcm, sizeof(pcm)) != (int)sizeof(pcm)) ok = 0;
+    if (dsp_handle_ioctl(s1, OSS_SNDCTL_DSP_SETFMT, &fmt1, &bi) != 0 || fmt1 != OSS_AFMT_U8) ok = 0;
+    if (dsp_handle_ioctl(s1, OSS_SNDCTL_DSP_CHANNELS, &ch1, &bi) != 0 || ch1 != 1) ok = 0;
+    if (dsp_handle_ioctl(s1, OSS_SNDCTL_DSP_SPEED, &spd1, &bi) != 0 || spd1 != 11025) ok = 0;
+    if (dsp_handle_ioctl(s1, OSS_SNDCTL_DSP_GETOSPACE, &fmt1, &bi) != 0 || bi.bytes <= 0 || bi.fragsize != 4096) ok = 0;
 
-    dsp_close_obj();
+    uint8_t pcm0[512];
+    uint8_t pcm1[256];
+    memset(pcm0, 0, sizeof(pcm0));
+    memset(pcm1, 128, sizeof(pcm1));
+    if (audio_mix_write(mix0, pcm0, sizeof(pcm0)) != (int)sizeof(pcm0)) ok = 0;
+    if (audio_mix_write(mix1, pcm1, sizeof(pcm1)) != (int)sizeof(pcm1)) ok = 0;
+
+    dsp_close_obj(s0);
+    dsp_close_obj(s1);
     return ok ? 0 : -1;
 }
 
@@ -2670,7 +2818,6 @@ int64_t posix_sys_ioctl(posix_proc_t *p, int fd, uint64_t req, uint64_t arg) {
         return 0;
     }
     if (dsp_is_file(f)) {
-        uint32_t req32 = (uint32_t)req;
         int ival = 0;
         oss_audio_buf_info_t osp;
         memset(&osp, 0, sizeof(osp));
@@ -2678,7 +2825,7 @@ int64_t posix_sys_ioctl(posix_proc_t *p, int fd, uint64_t req, uint64_t arg) {
             req32 == OSS_SNDCTL_DSP_STEREO || req32 == OSS_SNDCTL_DSP_SPEED) {
             if (!arg || posix_ucopy_in(&ival, arg, sizeof(ival)) < 0) return -EFAULT;
         }
-        int rc = dsp_handle_ioctl(req32, &ival, &osp);
+        int rc = dsp_handle_ioctl(f->obj_id, req32, &ival, &osp);
         if (rc != 0) return rc;
         if (req32 == OSS_SNDCTL_DSP_GETOSPACE) {
             if (!arg || posix_ucopy_out(arg, &osp, sizeof(osp)) < 0) return -EFAULT;

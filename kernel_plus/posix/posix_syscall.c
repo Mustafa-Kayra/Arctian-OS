@@ -405,9 +405,9 @@ void posix_syscall_dispatch(posix_regs_t *regs) {
     case NR_dup3:       ret = posix_sys_dup3(p, (int)a1, (int)a2, (int)a3); break;
     case NR_fcntl:      ret = posix_sys_fcntl(p, (int)a1, (int)a2, a3); break;
     case NR_flock:
-    case NR_fsync:
-    case NR_fdatasync:
     case NR_fadvise64:  ret = 0; break;
+    case NR_fsync:
+    case NR_fdatasync:  ret = posix_sys_fsync(p, (int)a1); break;
     case NR_ftruncate:  ret = posix_sys_ftruncate(p, (int)a1, (int64_t)a2); break;
     case NR_fallocate:  ret = posix_sys_fallocate(p, (int)a1, (int)a2, (int64_t)a3, (int64_t)a4); break;
     case NR_getcwd:     ret = posix_sys_getcwd(p, a1, a2); break;
@@ -526,16 +526,19 @@ void posix_syscall_dispatch(posix_regs_t *regs) {
         }
         break;
     }
-    case NR_setpgid:
-    case NR_getpgrp:
-    case NR_setsid:     ret = 0; break;
+    case NR_setpgid:    ret = posix_sys_setpgid(p, (int)a1, (int)a2); break;
+    case NR_getpgrp:    ret = posix_sys_getpgrp(p); break;
+    case NR_setsid:     ret = posix_sys_setsid(p); break;
     case NR_getsid:     ret = p ? p->pid : 1; break;
     case NR_fork:       ret = posix_sys_fork(regs); break;
     case NR_vfork:      ret = posix_sys_fork_ex(regs, 0, CLONE_VFORK | CLONE_VM, 0, 0); break;
     case NR_clone:      ret = posix_sys_clone(regs, a1, a2, a3, a4, a5); break;
     case NR_execve:
         ret = posix_sys_execve(regs, a1, a2, a3);
-        if (ret == 0) return; /* regs yeni ELF'e gore kuruldu, rax'i ezme! */
+        if (ret == 0) {
+            posix_deliver_pending_signals(regs);
+            return; /* regs yeni ELF'e gore kuruldu, rax'i ezme! */
+        }
         break;
     case NR_wait4:      ret = posix_sys_wait4((int)a1, a2, (int)a3); break;
     case NR_exit:       posix_sys_exit((int)a1, 0); break;
@@ -583,13 +586,20 @@ void posix_syscall_dispatch(posix_regs_t *regs) {
     }
     case NR_rt_sigaction:   ret = posix_sys_rt_sigaction(p, (int)a1, a2, a3, a4); break;
     case NR_rt_sigprocmask: ret = posix_sys_rt_sigprocmask(t, (int)a1, a2, a3, a4); break;
+    case NR_rt_sigreturn:
+        ret = posix_sys_rt_sigreturn(regs);
+        if (ret == 0) {
+            posix_deliver_pending_signals(regs);
+            return; /* ucontext_t'den donen rax'i ezme! */
+        }
+        break;
     case NR_sigaltstack:    ret = posix_sys_sigaltstack(t, a1, a2); break;
     case NR_prctl:          ret = posix_sys_prctl(p, t, (int)a1, a2, a3, a4, a5); break;
     case NR_set_robust_list:
-    case NR_rseq:
-    case NR_kill:
-    case NR_tkill:
-    case NR_tgkill:     ret = 0; break;
+    case NR_rseq:       ret = 0; break;
+    case NR_kill:       ret = posix_sys_kill(p, (int)a1, (int)a2); break;
+    case NR_tkill:      ret = posix_sys_tkill(p, (int)a1, (int)a2); break;
+    case NR_tgkill:     ret = posix_sys_tgkill(p, (int)a1, (int)a2, (int)a3); break;
     case NR_time: {
         uint32_t ux = clock_unix();
         int64_t tsec = ux ? (int64_t)ux : (int64_t)(1795400000ll + (int64_t)(clock_ms() / 1000ull));
@@ -707,4 +717,5 @@ void posix_syscall_dispatch(posix_regs_t *regs) {
     }
     }
     regs->rax = (uint64_t)ret;
+    posix_deliver_pending_signals(regs);
 }

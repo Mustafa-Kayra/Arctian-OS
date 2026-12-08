@@ -108,10 +108,11 @@ static void tcp_ooo_free_all(tcp_connection_t *c) {
 }
 
 static void tcp_newreno_init(tcp_connection_t *c) {
-    c->cwnd = 10u * TCP_MSS;  /* RFC 6928 IW10 */
-    c->ssthresh = 65535u;
+    c->cwnd = 10u * TCP_MSS;  /* RFC 6928 IW10 (14600 bayt) */
+    c->ssthresh = TCP_TXBUF_SIZE;
     c->dup_acks = 0;
     c->in_recovery = 0;
+    c->fast_retx_pending = 0;
     c->recover_seq = c->send_seq;
     c->fin_received = 0;
     c->fin_seq = 0;
@@ -151,6 +152,7 @@ static void tcp_release_conn(tcp_connection_t *c) {
     tcp_clear_children(c);
     c->dup_acks = 0;
     c->in_recovery = 0;
+    c->fast_retx_pending = 0;
     c->fin_received = 0;
     c->fin_seq = 0;
     c->nodelay = 0;
@@ -309,27 +311,41 @@ static inline bool tcp_id_ok(int conn_id) {
     return conn_id >= 0 && conn_id < TCP_MAX_CONNECTIONS;
 }
 
+typedef uint32_t tcp_u32u __attribute__((aligned(1), may_alias));
+typedef uint16_t tcp_u16u __attribute__((aligned(1), may_alias));
+
 static uint16_t tcp_calc_checksum(const uint8_t *src_ip, const uint8_t *dst_ip,
                                   const uint8_t *tcp_segment, uint16_t tcp_len) {
-    uint32_t sum = 0;
-    uint8_t pseudo[12];
-    for (int i = 0; i < 4; i++) pseudo[i] = src_ip[i];
-    for (int i = 0; i < 4; i++) pseudo[4 + i] = dst_ip[i];
-    pseudo[8] = 0;
-    pseudo[9] = IPV4_PROTO_TCP;
-    pseudo[10] = (tcp_len >> 8) & 0xFF;
-    pseudo[11] = tcp_len & 0xFF;
+    uint64_t sum = 0;
+    sum += *(const tcp_u32u *)src_ip;
+    sum += *(const tcp_u32u *)dst_ip;
+    sum += ((uint32_t)IPV4_PROTO_TCP << 8) | ((uint32_t)htons16(tcp_len) << 16);
 
-    for (int i = 0; i < 12; i += 2) {
-        sum += ((uint16_t)pseudo[i] << 8) | pseudo[i + 1];
+    const uint8_t *p = tcp_segment;
+    uint16_t rem = tcp_len;
+    while (rem >= 8u) {
+        sum += *(const tcp_u32u *)p;
+        sum += *(const tcp_u32u *)(p + 4);
+        p += 8;
+        rem -= 8u;
     }
-    for (uint16_t i = 0; i < tcp_len - 1; i += 2) {
-        sum += ((uint16_t)tcp_segment[i] << 8) | tcp_segment[i + 1];
+    if (rem >= 4u) {
+        sum += *(const tcp_u32u *)p;
+        p += 4;
+        rem -= 4u;
     }
-    if (tcp_len & 1) sum += (uint16_t)tcp_segment[tcp_len - 1] << 8;
+    if (rem >= 2u) {
+        sum += *(const tcp_u16u *)p;
+        p += 2;
+        rem -= 2u;
+    }
+    if (rem) sum += (uint32_t)*p;
 
-    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
-    return (uint16_t)~sum;
+    sum = (sum & 0xFFFFFFFFull) + (sum >> 32);
+    sum = (sum & 0xFFFFFFFFull) + (sum >> 32);
+    uint32_t s32 = (uint32_t)((sum & 0xFFFFu) + (sum >> 16));
+    s32 = (s32 & 0xFFFFu) + (s32 >> 16);
+    return htons16((uint16_t)~s32);
 }
 
 /* Dairesel TX halkasi yardimcilari (O(1) ekleme + peek) */
@@ -613,13 +629,16 @@ int tcp_connect(const uint8_t dst_ip[4], uint16_t dst_port) {
     if (id < 0) return -1;
 
     uint64_t deadline = clock_ms() + 4000;
+    int yield_cnt = 0;
     for (;;) {
         tcp_poll();
         int st = tcp_state(id);
         if (st == TCP_STATE_ESTABLISHED) return id;
         if (st == TCP_STATE_CLOSED || st < 0) return -1;
         if ((int64_t)(clock_ms() - deadline) >= 0) break;
-        sched_sleep_ms(1);
+        if (net_has_packet()) continue;
+        if (yield_cnt < 2) { yield_cnt++; sched_yield(); }
+        else { yield_cnt = 0; sched_sleep_ms(1); }
     }
 
     uint64_t fl = sched_irq_save();
@@ -725,63 +744,106 @@ int tcp_accept(int listen_id) {
     return res;
 }
 
-bool tcp_send(int conn_id, const uint8_t *data, uint16_t length) {
+#define TCP_TX_BURST 8u
+
+/* Ayri noinline cerceve: pkts[8] (~12 KB) tcp_poll() yiginiyla ust uste binmez. */
+static __attribute__((noinline)) int tcp_send_burst(int conn_id, const uint8_t *data,
+                                                    uint32_t length, uint32_t *offset_io,
+                                                    bool *need_wait_out) {
+    tcp_tx_pkt_t pkts[TCP_TX_BURST];
+    uint32_t pkt_lens[TCP_TX_BURST];
+    uint32_t built_n = 0;
+    bool abort_tx = false;
+    *need_wait_out = false;
+    uint32_t offset = *offset_io;
+
+    uint64_t fl = sched_irq_save();
+    spin_lock(&net_lock);
+    tcp_connection_t *conn = &tcp_connections[conn_id];
+    if (conn->state != TCP_STATE_ESTABLISHED || !conn->send_buffer) {
+        abort_tx = true;
+    } else {
+        uint32_t inflight = conn->send_seq - conn->send_unack;
+        uint32_t eff_win  = conn->peer_window < conn->cwnd
+                          ? conn->peer_window : conn->cwnd;
+        uint32_t allow    = eff_win > inflight ? eff_win - inflight : 0;
+        uint32_t space    = TCP_TXBUF_SIZE - conn->send_buf_len;
+        uint32_t room     = allow < space ? allow : space;
+        if (room == 0) {
+            *need_wait_out = true;
+        } else {
+            uint32_t batch_off = 0;
+            while (built_n < TCP_TX_BURST && room > 0 && (offset + batch_off) < length) {
+                uint32_t rest = length - (offset + batch_off);
+                uint32_t chunk = rest < room ? rest : room;
+                if (chunk > TCP_MSS) chunk = TCP_MSS;
+
+                uint32_t prev_len = conn->send_buf_len;
+                uint32_t seg_seq  = conn->send_seq;
+                bool first_out = (conn->send_seq == conn->send_unack);
+                uint8_t seg_flags = TCP_FLAG_ACK;
+                if (conn->nodelay || (offset + batch_off + chunk) >= length) {
+                    seg_flags |= TCP_FLAG_PSH;
+                }
+                tcp_tx_write(conn, data + offset + batch_off, chunk);
+                if (!tcp_build_segment_locked(conn_id, seg_seq, seg_flags,
+                                              data + offset + batch_off, (uint16_t)chunk,
+                                              &pkts[built_n])) {
+                    conn->send_buf_len = prev_len;
+                    if (built_n == 0) abort_tx = true;
+                    break;
+                }
+                conn->send_seq += chunk;
+                if (first_out) conn->retransmit_timer = tcp_now();
+                if (!conn->rtt_measuring) {
+                    conn->rtt_measuring = 1;
+                    conn->rtt_seq = conn->send_seq;
+                    conn->rtt_ts  = tcp_now();
+                }
+                pkt_lens[built_n] = chunk;
+                built_n++;
+                batch_off += chunk;
+                room -= chunk;
+            }
+        }
+    }
+    spin_unlock(&net_lock);
+    sched_irq_restore(fl);
+
+    if (abort_tx) return -1;
+    if (*need_wait_out) return 0;
+
+    for (uint32_t k = 0; k < built_n; k++) {
+        if (!tcp_emit_pkt(&pkts[k])) {
+            uint32_t unemitted = 0;
+            for (uint32_t r = k; r < built_n; r++) unemitted += pkt_lens[r];
+            fl = sched_irq_save();
+            spin_lock(&net_lock);
+            tcp_connection_t *c = &tcp_connections[conn_id];
+            if (c->send_buf_len >= unemitted) c->send_buf_len -= unemitted;
+            c->send_seq -= unemitted;
+            spin_unlock(&net_lock);
+            sched_irq_restore(fl);
+            return -1;
+        }
+        offset += pkt_lens[k];
+    }
+    *offset_io = offset;
+    return 1;
+}
+
+bool tcp_send(int conn_id, const uint8_t *data, uint32_t length) {
     if (!tcp_id_ok(conn_id)) return false;
     if (length == 0) return true;
     if (!data) return false;
 
     uint32_t offset = 0;
     uint64_t stall = clock_ms() + 10000;
+    int yield_cnt = 0;
     while (offset < length) {
-        tcp_tx_pkt_t pkt;
-        pkt.valid = false;
-        bool abort_tx = false;
         bool need_wait = false;
-        uint32_t chunk = 0;
-
-        uint64_t fl = sched_irq_save();
-        spin_lock(&net_lock);
-        tcp_connection_t *conn = &tcp_connections[conn_id];
-        if (conn->state != TCP_STATE_ESTABLISHED || !conn->send_buffer) {
-            abort_tx = true;
-        } else {
-            uint32_t inflight = conn->send_seq - conn->send_unack;
-            uint32_t eff_win  = conn->peer_window < conn->cwnd
-                              ? conn->peer_window : conn->cwnd;
-            uint32_t allow    = eff_win > inflight ? eff_win - inflight : 0;
-            uint32_t space    = TCP_TXBUF_SIZE - conn->send_buf_len;
-            uint32_t room     = allow < space ? allow : space;
-            if (room == 0) {
-                need_wait = true;
-            } else {
-                uint32_t rest = length - offset;
-                chunk = rest < room ? rest : room;
-                if (chunk > TCP_MSS) chunk = TCP_MSS;
-
-                uint32_t prev_len = conn->send_buf_len;
-                uint32_t seg_seq  = conn->send_seq;
-                bool first_out = (conn->send_seq == conn->send_unack);
-                tcp_tx_write(conn, data + offset, chunk);
-                if (!tcp_build_segment_locked(conn_id, seg_seq,
-                                              TCP_FLAG_PSH | TCP_FLAG_ACK,
-                                              data + offset, (uint16_t)chunk, &pkt)) {
-                    conn->send_buf_len = prev_len;
-                    abort_tx = true;
-                } else {
-                    conn->send_seq += chunk;
-                    if (first_out) conn->retransmit_timer = tcp_now();
-                    if (!conn->rtt_measuring) {
-                        conn->rtt_measuring = 1;
-                        conn->rtt_seq = conn->send_seq;
-                        conn->rtt_ts  = tcp_now();
-                    }
-                }
-            }
-        }
-        spin_unlock(&net_lock);
-        sched_irq_restore(fl);
-
-        if (abort_tx) return false;
+        int rc = tcp_send_burst(conn_id, data, length, &offset, &need_wait);
+        if (rc < 0) return false;
         if (need_wait) {
             if ((int32_t)(tcp_now() - (uint32_t)stall) >= 0) {
                 serial_printf("[tcp] gonderim takildi: pencere/kabul yok\n");
@@ -789,7 +851,7 @@ bool tcp_send(int conn_id, const uint8_t *data, uint16_t length) {
             }
             tcp_poll();
             bool should_sleep = false;
-            fl = sched_irq_save();
+            uint64_t fl = sched_irq_save();
             spin_lock(&net_lock);
             tcp_connection_t *c = &tcp_connections[conn_id];
             uint32_t ew = c->peer_window < c->cwnd ? c->peer_window : c->cwnd;
@@ -798,20 +860,13 @@ bool tcp_send(int conn_id, const uint8_t *data, uint16_t length) {
                 should_sleep = true;
             spin_unlock(&net_lock);
             sched_irq_restore(fl);
-            if (should_sleep) sched_sleep_ms(1);
+            if (should_sleep && !net_has_packet()) {
+                if (yield_cnt < 2) { yield_cnt++; sched_yield(); }
+                else { yield_cnt = 0; sched_sleep_ms(1); }
+            }
             continue;
         }
-
-        if (!tcp_emit_pkt(&pkt)) {
-            fl = sched_irq_save();
-            spin_lock(&net_lock);
-            if (tcp_connections[conn_id].send_buf_len >= chunk)
-                tcp_connections[conn_id].send_buf_len -= chunk;
-            spin_unlock(&net_lock);
-            sched_irq_restore(fl);
-            return false;
-        }
-        offset += chunk;
+        yield_cnt = 0;
         stall = clock_ms() + 10000;
     }
 
@@ -851,6 +906,7 @@ static void tcp_newreno_on_rto(tcp_connection_t *c) {
     c->cwnd = TCP_MSS;
     c->dup_acks = 0;
     c->in_recovery = 0;
+    c->fast_retx_pending = 0;
     c->recover_seq = c->send_seq;
     c->rtt_measuring = 0; /* Karn algoritmasi: belirsiz yeniden gonderim */
 }
@@ -867,6 +923,7 @@ static void tcp_newreno_on_ack(tcp_connection_t *conn, int conn_id,
             if ((int32_t)(ack - conn->recover_seq) >= 0) {
                 conn->cwnd = conn->ssthresh;
                 conn->in_recovery = 0;
+                conn->fast_retx_pending = 0;
                 conn->dup_acks = 0;
             } else {
                 uint32_t acku = (uint32_t)acked;
@@ -876,23 +933,26 @@ static void tcp_newreno_on_ack(tcp_connection_t *conn, int conn_id,
                 conn->dup_acks = 0;
                 if (conn->send_buf_len > 0) {
                     if (want_retx_out) *want_retx_out = 1;
+                    bool built = false;
                     if (conn_id >= 0 && retx_pkt_out && conn->send_buffer) {
                         uint16_t n = conn->send_buf_len < TCP_MSS
                                    ? (uint16_t)conn->send_buf_len : TCP_MSS;
                         uint8_t tmp[TCP_MSS];
                         tcp_tx_peek(conn, tmp, n);
-                        tcp_build_segment_locked(conn_id, conn->send_unack,
-                                                 TCP_FLAG_PSH | TCP_FLAG_ACK,
-                                                 tmp, n, retx_pkt_out);
+                        built = tcp_build_segment_locked(conn_id, conn->send_unack,
+                                                         TCP_FLAG_PSH | TCP_FLAG_ACK,
+                                                         tmp, n, retx_pkt_out);
                     }
+                    conn->fast_retx_pending = built ? 0 : 1;
                     conn->retransmit_timer = tcp_now();
                 }
             }
         } else {
             conn->dup_acks = 0;
+            conn->fast_retx_pending = 0;
             if (conn->cwnd < conn->ssthresh) {
                 uint32_t inc = (uint32_t)acked;
-                if (inc > TCP_MSS) inc = TCP_MSS;
+                if (inc > 8u * TCP_MSS) inc = 8u * TCP_MSS;
                 conn->cwnd += inc;
             } else {
                 uint32_t d = conn->cwnd ? conn->cwnd : TCP_MSS;
@@ -900,14 +960,14 @@ static void tcp_newreno_on_ack(tcp_connection_t *conn, int conn_id,
                 if (inc == 0) inc = 1;
                 conn->cwnd += inc;
             }
-            if (conn->cwnd > (1024u * 1024u)) conn->cwnd = 1024u * 1024u;
+            if (conn->cwnd > TCP_TXBUF_SIZE) conn->cwnd = TCP_TXBUF_SIZE;
         }
     } else if (acked == 0 && data_len == 0 &&
                !(flags & (TCP_FLAG_SYN | TCP_FLAG_FIN)) &&
                conn->send_buf_len > 0 && new_peer_win == old_peer_win) {
         if (!conn->in_recovery) {
             conn->dup_acks++;
-            if (conn->dup_acks == 3) {
+            if (conn->dup_acks >= 3) {
                 uint32_t half = conn->cwnd / 2u;
                 conn->ssthresh = (half > 2u * TCP_MSS) ? half : (2u * TCP_MSS);
                 conn->cwnd = conn->ssthresh + 3u * TCP_MSS;
@@ -915,25 +975,27 @@ static void tcp_newreno_on_ack(tcp_connection_t *conn, int conn_id,
                 conn->recover_seq = conn->send_seq;
                 conn->rtt_measuring = 0;
                 if (want_retx_out) *want_retx_out = 1;
+                bool built = false;
                 if (conn_id >= 0 && retx_pkt_out && conn->send_buffer) {
                     uint16_t n = conn->send_buf_len < TCP_MSS
                                ? (uint16_t)conn->send_buf_len : TCP_MSS;
                     uint8_t tmp[TCP_MSS];
                     tcp_tx_peek(conn, tmp, n);
-                    tcp_build_segment_locked(conn_id, conn->send_unack,
-                                             TCP_FLAG_PSH | TCP_FLAG_ACK,
-                                             tmp, n, retx_pkt_out);
+                    built = tcp_build_segment_locked(conn_id, conn->send_unack,
+                                                     TCP_FLAG_PSH | TCP_FLAG_ACK,
+                                                     tmp, n, retx_pkt_out);
                 }
+                conn->fast_retx_pending = built ? 0 : 1;
                 conn->retransmit_timer = tcp_now();
             }
         } else {
             conn->cwnd += TCP_MSS;
-            if (conn->cwnd > (1024u * 1024u)) conn->cwnd = 1024u * 1024u;
+            if (conn->cwnd > TCP_TXBUF_SIZE) conn->cwnd = TCP_TXBUF_SIZE;
         }
     }
 }
 
-int tcp_receive(int conn_id, uint8_t *buf, uint16_t buf_size) {
+int tcp_receive(int conn_id, uint8_t *buf, uint32_t buf_size) {
     if (!tcp_id_ok(conn_id)) return -1;
 
     uint32_t rx_used = 0;
@@ -983,10 +1045,14 @@ int tcp_receive(int conn_id, uint8_t *buf, uint16_t buf_size) {
     if (conn->ooo) tcp_ooo_drain(conn);
 
     if (conn->state == TCP_STATE_ESTABLISHED || conn->state == TCP_STATE_CLOSE_WAIT) {
-        uint32_t used  = conn->recv_buf_tail - conn->recv_buf_head;
-        uint32_t avail = (used < TCP_RXBUF_SIZE) ? (TCP_RXBUF_SIZE - used) : 0;
-        if (avail >= conn->last_adv_win + 16384u ||
-            (conn->last_adv_win < 32768u && avail >= 16384u)) {
+        uint32_t used    = conn->recv_buf_tail - conn->recv_buf_head;
+        uint32_t avail   = (used < TCP_RXBUF_SIZE) ? (TCP_RXBUF_SIZE - used) : 0;
+        uint32_t max_win = conn->wscale_shift ? TCP_RXBUF_SIZE : 65535u;
+        uint32_t adv_avail = (avail > max_win) ? max_win : avail;
+        if (adv_avail >= conn->last_adv_win + 32768u ||
+            (conn->last_adv_win < 65536u && adv_avail >= 32768u && adv_avail > conn->last_adv_win) ||
+            (conn->last_adv_win < 4u * TCP_MSS && adv_avail >= 2u * TCP_MSS && adv_avail > conn->last_adv_win) ||
+            (conn->last_adv_win == 0u && adv_avail > 0u)) {
             tcp_build_segment_locked(conn_id, conn->send_seq, TCP_FLAG_ACK, 0, 0, &win_ack);
         }
     }
@@ -1039,13 +1105,16 @@ bool tcp_close(int conn_id) {
     if (fin_pkt.valid) tcp_emit_pkt(&fin_pkt);
 
     uint64_t deadline = clock_ms() + 1000;
+    int yield_cnt = 0;
     for (;;) {
         tcp_poll();
         int st = tcp_state(conn_id);
         if (st == TCP_STATE_CLOSED || st == TCP_STATE_TIME_WAIT || st < 0)
             return true;
         if ((int64_t)(clock_ms() - deadline) >= 0) break;
-        sched_sleep_ms(1);
+        if (net_has_packet()) continue;
+        if (yield_cnt < 2) { yield_cnt++; sched_yield(); }
+        else { yield_cnt = 0; sched_sleep_ms(1); }
     }
 
     fl = sched_irq_save();
@@ -1382,7 +1451,14 @@ bool tcp_receive_packet(const uint8_t *src_ip, const uint8_t *packet, uint16_t l
                         if (take > 0) {
                             if (!conn->ack_pending) conn->ack_ts = tcp_now();
                             conn->ack_pending = 1;
-                            if (conn->nodelay || ++conn->ack_pkts >= 2 || (flags & TCP_FLAG_PSH))
+                            uint32_t used_now = conn->recv_buf_tail - conn->recv_buf_head;
+                            uint32_t avail_now = (used_now < TCP_RXBUF_SIZE)
+                                               ? (TCP_RXBUF_SIZE - used_now) : 0u;
+                            uint32_t max_win = conn->wscale_shift ? TCP_RXBUF_SIZE : 65535u;
+                            if (avail_now > max_win) avail_now = max_win;
+                            if (conn->nodelay || ++conn->ack_pkts >= 2 ||
+                                (flags & TCP_FLAG_PSH) ||
+                                avail_now >= conn->last_adv_win + 32768u)
                                 immediate_ack = true;
                         } else {
                             /* Tekrar paket, keepalive yoklamasi, veya tampon dolu */
@@ -1538,6 +1614,18 @@ void tcp_poll(void) {
             }
             break;
         case TCP_STATE_ESTABLISHED:
+            if (c->fast_retx_pending && c->send_buf_len && c->send_buffer && ntx < 8) {
+                uint16_t n = c->send_buf_len < TCP_MSS ? (uint16_t)c->send_buf_len : TCP_MSS;
+                uint8_t tmp[TCP_MSS];
+                tcp_tx_peek(c, tmp, n);
+                if (tcp_build_segment_locked(i, c->send_unack,
+                                             TCP_FLAG_PSH | TCP_FLAG_ACK,
+                                             tmp, n, &tx_pkts[ntx])) {
+                    ntx++;
+                    c->fast_retx_pending = 0;
+                    c->retransmit_timer = now;
+                }
+            }
             if (c->send_buf_len &&
                 tcp_ms_due(c->retransmit_timer, tcp_rto(c))) {
                 if (++c->retransmit_count > 8) {
@@ -1660,7 +1748,7 @@ void tcp_10_selftest(void) {
     tc.peer_window = 65535u;
     tcp_newreno_init(&tc);
     tcp_rtt_init(&tc);
-    if (tc.cwnd != 10u * TCP_MSS || tc.ssthresh != 65535u) nr_ok = 0;
+    if (tc.cwnd != 10u * TCP_MSS || tc.ssthresh != TCP_TXBUF_SIZE) nr_ok = 0;
 
     int retx = 0;
     tcp_newreno_on_ack(&tc, -1, 10000u + TCP_MSS, 65535u, 65535u, 0, TCP_FLAG_ACK, &retx, 0);

@@ -3,6 +3,35 @@
 Sürüm numarasının tek kaynağı [`version.json`](version.json)'dur; Makefile derleme
 anında okuyup `ARCTIAN_VERSION` olarak gömer.
 
+## 1.4.1 — Performans, Liquid Glass UI/UX + TrueType, Ses Mikseri, POSIX Sinyaller, DuckStore & OpenGL/EGL Sürümü
+
+**Ağ, TCP & VirtIO-Net Hızlandırma (`kernel_plus/drivers/virtio_net.c`, `kernel_plus/net/`, `kernel_plus/posix/posix_sock.c`, `sdk/userland/fetch/`)**
+
+- **TCP Pencere & Gönderim Patlaması (`tcp.h`, `tcp.c`, `net_task.c`):** RX tamponu `512 KB`, TX tamponu `256 KB` ve `TCP_WSCALE_SHIFT=4` (×16) olarak genişletildi; `tcp_send()` 4 segmentlik TX patlaması (burst) ile güncellendi, 3 dup-ACK hızlı yeniden gönderim bayrağı eklendi ve `net_task` 16 turluk boşaltma döngüsüyle güncellendi.
+- **VirtIO-Net & Ring-3 `fetch`:** `VNET_RX_BATCH` `32` → `64` pakete çıkarıldı; `posix_sock_read` tek çağrı limiti `64 KB`'a yükseltilip non-blocking boş spin yerine adaptif `ipv4_poll()`/`sched_yield()` eklendi; `fetch.c` (`IO_BUF_SIZE=65536`, `setvbuf` 64 KB tam tamponlama ve 250 ms ilerleme azaltma) güncellendi.
+
+**Depolama, AFS v7 & DMA Optimizasyonları (`lib/afs.c`, `lib/blk_ata.c`, `lib/blk_ahci.c`, `kernel_plus/posix/posix_fd.c`, `kernel_plus/init.c`)**
+
+- **AFS v7 Gecikmeli Commit, O(1) Hash & Ön-Ayırma:** Ham ad ve uzun yol aramaları için FNV-1a dinamik hash indeksleri eklendi; `AFS_DEFER_WRITES=128` / `AFS_DEFER_SECS=80` gecikmeli metadata commit ve ardışık yazmalar için 1 MiB (`2048` sektör) ön-ayırma (`v7_trim_prealloc`) eklendi.
+- **Dayanıklılık (`fsync`/Kapatma) & Blok DMA:** `posix_sys_fsync` (`NR_fsync`/`NR_fdatasync`) ile `sys_shutdown`/`sys_reboot` yollarına `afs_flush()` bağlandı; `blk_ata.c` LBA48 DMA komutu `512 KB` (`1024` sektör), `blk_ahci.c` PRDT komutu `1 MiB` (`256` PRDT / `2048` sektör) kapasitesine çıkarıldı.
+
+**Wayland Birleştirici, VM & Masaüstü Kare Aktarımı (`sdk/wayland/arctian_wayland.c`, `kernel_plus/posix/posix_elf.c`, `kernel_plus/posix/posix_vm.c`, `desktop/posix_win.c`)**
+
+- **Hasar Alanı (Damage-Only) Wayland & 8-Dikdörtgen `posix_win`:** `arctian_wayland.c` içinde kirli bölge (damage-only) 64-bit piksel aktarımlı birleştirme, `desktop/posix_win.c` içinde ise `PW_MAX_DIRTY_RECTS=8` çoklu kirli dikdörtgen birleştirme uygulandı.
+- **`.so` `mmap` & RO-ELF Önbelleği:** `posix_vm.c` içinde AFS dosya eşlemeleri için `256 KB` bounce okuma tamponu eklendi; `posix_elf.c` Salt-Okunur ELF sayfa önbelleği `32768` kova / `1024` yığın (~`1 GiB`, RAM/3 sınırı) ve `32` sayfalık toplu ekleme desteğiyle büyütüldü.
+
+**Liquid Glass UI/UX & Ring-3 TrueType Yazı Tipi Motoru (`desktop/`, `sdk/userland/apps/`)**
+
+- **Liquid Glass Arayüz İyileştirmeleri (`startmenu.c`, `taskbar.c`, `quickctl.c`, `network_panel.c`, `windows.c`, `lock.c`, `oobe.h`, `settings/main.c`):** Üst çubuk, dock ve açılır menüler konum duyarlı `overshoot` animasyonlu cam panellere taşındı; görsel `Alt+Tab` pencere değiştiricisi, `Görünüm` tema önizleme kartları, pürüzsüz kilit ekranı avatarı ve taşmasız ayar kaydırıcıları eklendi.
+- **Ring-3 Anti-Aliased TrueType (`stb_truetype.h`, `arctian_ui.h`, `filemanager_r3.c`):** Tüm Ring-3 grafik `.wlf` uygulamalarında pikselli bitmap yazı tipi yerine `DejaVuSans.ttf` tabanlı yumuşatılmış TrueType metin çizimi etkinleştirildi.
+
+**Yeni Çekirdek & Masaüstü Yetenekleri (`kernel_plus/`, `desktop/apps/duckstore/`, `sdk/gl/`)**
+
+- **Çok Kanallı Yazılım Ses Mikseri (`audio.h`, `audio.c`, `posix_fd.c`):** `/dev/dsp` üzerinde `AUDIO_MIX_SLOTS=8` eşzamanlı akış, `48 kHz` çıkışa `16.16` sabit noktalı doğrusal enterpolasyonlu yeniden örnekleme (`8000..96000 Hz`), `U8`/`S16_LE` ve mono→stereo karıştırma (HDA, VirtIO-Sound, AC97, PC Speaker).
+- **Gerçek POSIX Sinyal İletimi & `Ctrl+C` (`posix.h`, `posix_proc.c`, `posix_syscall.c`, `terminal_r3.c`):** `kill`, `tkill`, `tgkill`, `rt_sigreturn`, `setpgid`/`getpgrp`/`setsid`, `SIGCHLD` ve x86-64 `ucontext_t`/`sigframe` teslimi eklendi; Terminal'de `Ctrl+C` ile çalışan alt süreçlere `SIGINT`/`SIGTERM` gönderimi sağlandı.
+- **DuckStore v1.4 Kataloğu (`desktop/apps/duckstore/main.c`):** GitHub `apps-v1/catalog.txt` üzerinden Mozilla Firefox 161, DOOM, 3D Raycaster, Medya Oynatıcı, Python, Lua 5.4, SQLite 3, GNU Make, Nano, Fetch, TCC, BusyBox ve 5 Office uygulaması kataloğa bağlandı; `WLF_FLAG_SYSTEM` sistem koruması rozetleri eklendi.
+- **Arctian OpenGL 1.x + EGL 1.4 Uyumluluk Katmanı (`sdk/gl/`):** `GL/gl.h`, `GL/glu.h`, `EGL/egl.h`, yazılım 3D rasterizer (`libarctian_gl.a` — Z-buffer, perspektif düzeltmeli doku kaplama, Gouraud aydınlatma, alfa harmanlama) ve `gl_cube.wlf` 3D dönen küp demosu ISO/AFS paketine eklendi.
+
 ## 1.4 — Dinamik ELF64 (`PT_INTERP`) & Firefox 161.0.1, Wayland Birleştirici, Liquid Glass Masaüstü & `wf` Paket Kurulumu
 
 **Dinamik Bağlama (`PT_INTERP`), Ring-3 Çekirdek ABI & Wayland Birleştirici (`main_kernel/`, `kernel_plus/posix/`, `sdk/wayland/`, `sdk/firefox/`)**

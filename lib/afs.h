@@ -31,6 +31,8 @@ uint32_t    afs_version(void);
 
 void        afs_format(void);
 void        afs_mount(void);
+int         afs_flush(void);
+int         afs_sync(void);
 int         afs_count(void);
 
 void       *afs_create_handle(const char *name);

@@ -85,8 +85,8 @@ extern void io_bench(void);
 
 static uint64_t s_last_wb = 0;
 
-static void sys_shutdown(void) { storage_flush(); system_shutdown(); }
-static void sys_reboot(void)   { storage_flush(); system_reboot(); }
+static void sys_shutdown(void) { afs_flush(); system_shutdown(); }
+static void sys_reboot(void)   { afs_flush(); system_reboot(); }
 
 static void sys_writeback(void) {
     uint64_t now = clock_ms();

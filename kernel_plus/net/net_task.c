@@ -28,7 +28,7 @@ enum {
 
 static uint32_t net_task_drain_burst(uint64_t *last_active_ms) {
     uint32_t passes = 0;
-    while (passes < 8u && __atomic_load_n(&s_state, __ATOMIC_ACQUIRE) != NET_TASK_RUNNING) {
+    while (passes < 16u && __atomic_load_n(&s_state, __ATOMIC_ACQUIRE) != NET_TASK_RUNNING) {
         bool had_rx = net_has_packet();
         tcp_poll();
         if (had_rx) *last_active_ms = clock_ms();
@@ -93,7 +93,7 @@ static void net_task_worker(void *arg) {
             net_task_drain_burst(&last_active_ms);
 
             if (net_has_packet()) {
-                net_task_yield_point();
+                sched_yield();
                 continue;
             }
 
@@ -110,6 +110,11 @@ static void net_task_worker(void *arg) {
                 else                         sleep_ms = 20u;
             } else {
                 sleep_ms = 0xFFFFFFFFu;
+            }
+
+            if (net_has_packet()) {
+                sched_yield();
+                continue;
             }
         }
 

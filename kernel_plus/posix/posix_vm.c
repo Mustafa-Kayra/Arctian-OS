@@ -625,10 +625,18 @@ int64_t posix_sys_mmap(posix_proc_t *p, uint64_t addr, uint64_t len,
                 memset(&ast, 0, sizeof(ast));
                 if (afs_stat_handle(file->afs_handle, &ast) == 0)
                     afs_fsize = ast.size;
-                uint64_t npages_est = alen >> 12;
-                if (npages_est > 1 && off < afs_fsize) {
-                    afs_bounce_sz = (npages_est >= 16) ? (64ull * 1024ull) : (npages_est * PAGE_SZ);
-                    afs_bounce = (uint8_t *)kmalloc((size_t)afs_bounce_sz);
+                if (off < afs_fsize) {
+                    uint64_t avail_est = afs_fsize - off;
+                    if (avail_est > alen) avail_est = alen;
+                    uint64_t read_pages = PAGE_UP(avail_est) >> 12;
+                    if (read_pages > 1) {
+                        afs_bounce_sz = (read_pages >= 64) ? (256ull * 1024ull) : (read_pages * PAGE_SZ);
+                        afs_bounce = (uint8_t *)kmalloc((size_t)afs_bounce_sz);
+                        if (!afs_bounce && afs_bounce_sz > (64ull * 1024ull)) {
+                            afs_bounce_sz = 64ull * 1024ull;
+                            afs_bounce = (uint8_t *)kmalloc((size_t)afs_bounce_sz);
+                        }
+                    }
                 }
             }
         } else if (file->kind != PFD_VFILE) {
@@ -742,8 +750,11 @@ int64_t posix_sys_mmap(posix_proc_t *p, uint64_t addr, uint64_t len,
             if (afs_bounce && afs_bounce_sz >= PAGE_SZ) {
                 uint64_t done = 0;
                 while (done < avail) {
+                    if (off + done > 0xFFFFFFFFull) break;
                     uint64_t chunk = avail - done;
                     if (chunk > afs_bounce_sz) chunk = afs_bounce_sz;
+                    if (chunk > 0xFFFFFFFFull - (off + done))
+                        chunk = 0xFFFFFFFFull - (off + done) + 1ull;
                     uint32_t got = afs_read_at(file->afs_handle, afs_bounce,
                                                (uint32_t)chunk, (uint32_t)(off + done));
                     if (got == 0) break;

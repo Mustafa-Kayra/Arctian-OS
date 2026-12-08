@@ -23,7 +23,8 @@
 #include "mbedtls/error.h"
 #include "psa/crypto.h"
 
-#define TLS_HEAP_SIZE   (1024 * 1024)
+#define TLS_HEAP_SIZE    (1024 * 1024)
+#define HTTPS_READ_CHUNK 16384u
 /* Govde tamponunun sabit ust siniri yok: yanit geldikce geometrik buyur
  * (kmalloc + kopya + kfree). Tek sinir bos heap; yetmezse istek sessiz
  * kesme yerine durust hata koduyla (-5) biter. */
@@ -154,12 +155,12 @@ void https_init(void) {
     /* F4: AES-NI varsa AES-GCM donanimda hizli; yoksa (QEMU TCG, eski
      * CPU) yazilim AES-GCM yavas -> ChaCha20-Poly1305 yazilimda cok daha
      * hizli. Liste CPUID'e gore kurulur; CBC yedek olarak kalir. */
-    static int s_ciphersuites[16];
+    static int s_ciphersuites[20];
     {
         uint32_t a, b, c, d;
         __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
                                  : "a"(1), "c"(0));
-        int aesni = (c >> 25) & 1;
+        int aesni = ((c >> 25) & 1) && ((c >> 1) & 1);
         int n = 0;
         if (aesni) {
             s_ciphersuites[n++] = MBEDTLS_TLS1_3_AES_128_GCM_SHA256;
@@ -179,6 +180,8 @@ void https_init(void) {
             s_ciphersuites[n++] = MBEDTLS_TLS1_3_AES_256_GCM_SHA384;
             s_ciphersuites[n++] = MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256;
             s_ciphersuites[n++] = MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256;
+            s_ciphersuites[n++] = MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384;
+            s_ciphersuites[n++] = MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384;
         }
         s_ciphersuites[n++] = MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA;
         s_ciphersuites[n++] = MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA;
@@ -258,10 +261,6 @@ static int tls_bio_recv(void *ctx, unsigned char *buf, size_t len) {
         if ((int64_t)(clock_ms() - deadline) >= 0) return MBEDTLS_ERR_SSL_TIMEOUT;
         sched_sleep_ms(1);   /* F2: pause-spin yerine uyku (RX halkasi tasmaz) */
     }
-}
-
-static void append(char *dst, uint32_t cap, uint32_t *pos, const char *s, uint32_t n) {
-    for (uint32_t i = 0; i < n && *pos < cap - 1; i++) dst[(*pos)++] = s[i];
 }
 
 /* ---- Cerez deposu: Set-Cookie sakla, Cookie gonder ---- */
@@ -590,13 +589,18 @@ static const char *https_send_raw(const char *method, const char *host, uint16_t
     uint64_t rd_deadline = clock_ms() + 20000;   /* son bayttan beri 20 sn */
     if (ret >= 0) {
         for (;;) {
-            unsigned char tmp[4096];
-            ret = mbedtls_ssl_read(&ssl, tmp, sizeof(tmp));
+            uint32_t rd_want = HTTPS_READ_CHUNK;
+            if (hdr_end > 0 && has_cl) {
+                uint32_t end_pos = (uint32_t)hdr_end + content_len;
+                if (total < end_pos && (end_pos - total) < rd_want)
+                    rd_want = end_pos - total;
+            }
+            if (total + rd_want + 1u > https_buf_cap &&
+                https_grow(total + rd_want + 1u) != 0) { ret = -5; break; }
+            ret = mbedtls_ssl_read(&ssl, (unsigned char *)https_buf + total, rd_want);
             if (ret > 0) {
                 rd_deadline = clock_ms() + 20000;
-                if (total + (uint32_t)ret + 1u > https_buf_cap &&
-                    https_grow(total + (uint32_t)ret + 1u) != 0) { ret = -5; break; }
-                append(https_buf, https_buf_cap, &total, (const char *)tmp, (uint32_t)ret);
+                total += (uint32_t)ret;
 
                 if (hdr_end < 0) {
                     for (uint32_t i = 0; i + 3 < total; i++) {
@@ -639,7 +643,8 @@ static const char *https_send_raw(const char *method, const char *host, uint16_t
                 continue;
             }
             if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE ||
-                ret == MBEDTLS_ERR_SSL_TIMEOUT) {
+                ret == MBEDTLS_ERR_SSL_TIMEOUT ||
+                ret == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
                 if ((int64_t)(clock_ms() - rd_deadline) >= 0) { ret = -101; break; }
                 continue;
             }
@@ -1129,13 +1134,17 @@ int https_stream(const char *url, https_sink_fn sink, void *ctx) {
         if (ret == 0) {
             uint64_t rd_deadline = clock_ms() + 30000;
             for (;;) {
-                unsigned char tmp[2048];
-                ret = mbedtls_ssl_read(&ssl, tmp, sizeof(tmp));
+                uint32_t rd_want = HTTPS_READ_CHUNK;
+                if (body_live && has_cl) {
+                    uint64_t rem_cl = (uint64_t)content_len - delivered - (uint64_t)(total - body_at);
+                    if (rem_cl > 0 && rem_cl < rd_want) rd_want = (uint32_t)rem_cl;
+                }
+                if (total + rd_want + 1u > https_buf_cap &&
+                    https_grow(total + rd_want + 1u) != 0) { err = -5; break; }
+                ret = mbedtls_ssl_read(&ssl, (unsigned char *)https_buf + total, rd_want);
                 if (ret > 0) {
                     rd_deadline = clock_ms() + 30000;
-                    if (total + (uint32_t)ret + 1u > https_buf_cap &&
-                        https_grow(total + (uint32_t)ret + 1u) != 0) { err = -5; break; }
-                    append(https_buf, https_buf_cap, &total, (const char *)tmp, (uint32_t)ret);
+                    total += (uint32_t)ret;
 
                     if (hdr_end < 0) {
                         for (uint32_t i = 0; i + 3 < total; i++) {
@@ -1197,7 +1206,8 @@ int https_stream(const char *url, https_sink_fn sink, void *ctx) {
                     }
                     continue;
                 }
-                if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
+                if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE ||
+                    ret == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
                     if ((int64_t)(clock_ms() - rd_deadline) >= 0) { ret = -101; break; }
                     continue;
                 }

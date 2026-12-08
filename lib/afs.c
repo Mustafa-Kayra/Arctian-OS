@@ -53,6 +53,12 @@
 #define AFS_FREE_EXT_INIT    1024u
 #define AFS_FREE_EXT_MAX     131072u
 #define AFS_LN_INIT_CAP      256u
+#define AFS_RAW_HT_INIT      1024u
+#define AFS_RAW_HT_MAX       131072u
+#define AFS_LN_HT_INIT       256u
+#define AFS_LN_HT_MAX        131072u
+#define AFS_DEFER_WRITES     128u
+#define AFS_DEFER_SECS       80u
 
 /* ---- v6 disk yapilari ---- */
 typedef struct __attribute__((packed)) {
@@ -217,6 +223,23 @@ static afs_ln_ent_t   *s_ln_tab = 0;
 static uint32_t        s_ln_cap = 0;
 static uint32_t        s_ln_count = 0;
 
+typedef struct {
+    int32_t  slot;
+    uint32_t hash;
+} afs_ht_ent_t;
+
+static afs_ht_ent_t   *s_raw_ht = 0;
+static uint32_t        s_raw_ht_cap = 0;
+static uint32_t        s_raw_ht_cnt = 0;
+static afs_ht_ent_t   *s_ln_tok_ht = 0;
+static afs_ht_ent_t   *s_ln_path_ht = 0;
+static uint32_t        s_ln_ht_cap = 0;
+static uint32_t        s_v7_first_free_chunk = 0;
+static int             s_meta_dirty = 0;
+static int             s_ln_dirty = 0;
+static uint32_t        s_deferred_writes = 0;
+static int             s_prealloc_slot = -1;
+
 static int             mounted = 0;
 static int             s_locked = 0;
 static int             s_sys_unlock = 0;
@@ -226,6 +249,10 @@ static uint32_t        s_gid = 0;
 static uint32_t        s_jseq = 0;
 static uint32_t        s_crc32_tab[256];
 static int             s_crc32_ready = 0;
+
+static void v7_trim_prealloc(void);
+static int  afs_commit(void);
+static int  ln_persist_no_commit(void);
 
 static void zero_mem(void *p, size_t n) {
     uint8_t *b = (uint8_t *)p;
@@ -775,12 +802,23 @@ static int v7_jrn_commit_batch(uint32_t jl, const uint32_t *lbas,
     uint32_t crc = 0xFFFFFFFFu;
     if (!s_crc32_ready) crc32_tab_init();
 
-    for (uint32_t k = 0; k < cnt; k++) {
-        const uint8_t *p = ptrs[k];
-        if (storage_write(jl + 1u + k, 1, p) != 0) return -1;
-        for (uint32_t b = 0; b < 512u; b++)
-            crc = s_crc32_tab[(crc ^ p[b]) & 0xFFu] ^ (crc >> 8);
-        rec->lbas[k] = lbas[k];
+    uint8_t *stage = (cnt > 1u) ? (uint8_t *)kmalloc((size_t)cnt * 512u) : 0;
+    if (stage) {
+        for (uint32_t k = 0; k < cnt; k++) {
+            copy_mem(stage + (size_t)k * 512u, ptrs[k], 512u);
+            rec->lbas[k] = lbas[k];
+        }
+        crc = crc32_buf(stage, cnt * 512u);
+        if (storage_write(jl + 1u, cnt, stage) != 0) { kfree(stage); return -1; }
+    } else {
+        for (uint32_t k = 0; k < cnt; k++) {
+            const uint8_t *p = ptrs[k];
+            if (storage_write(jl + 1u + k, 1, p) != 0) return -1;
+            for (uint32_t b = 0; b < 512u; b++)
+                crc = s_crc32_tab[(crc ^ p[b]) & 0xFFu] ^ (crc >> 8);
+            rec->lbas[k] = lbas[k];
+        }
+        crc = ~crc;
     }
     storage_flush();
 
@@ -788,14 +826,27 @@ static int v7_jrn_commit_batch(uint32_t jl, const uint32_t *lbas,
     rec->version = AFS_VERSION;
     rec->seq = s_jseq;
     rec->count = cnt;
-    rec->crc = ~crc;
+    rec->crc = crc;
     rec->state = 1;
     rec->sb_crc = sb_crc;
-    if (storage_write(jl, 1, jsec) != 0) return -1;
+    if (storage_write(jl, 1, jsec) != 0) { if (stage) kfree(stage); return -1; }
     storage_flush();
 
-    for (uint32_t k = 0; k < cnt; k++) {
-        if (storage_write(lbas[k], 1, ptrs[k]) != 0) return -1;
+    if (stage) {
+        for (uint32_t k = 0; k < cnt; ) {
+            uint32_t run = 1u;
+            while (k + run < cnt && lbas[k + run] == lbas[k] + run) run++;
+            if (storage_write(lbas[k], run, stage + (size_t)k * 512u) != 0) {
+                kfree(stage);
+                return -1;
+            }
+            k += run;
+        }
+        kfree(stage);
+    } else {
+        for (uint32_t k = 0; k < cnt; k++) {
+            if (storage_write(lbas[k], 1, ptrs[k]) != 0) return -1;
+        }
     }
     storage_flush();
 
@@ -942,9 +993,57 @@ static int v7_commit(void) {
     return 0;
 }
 
+static uint32_t v7_dirty_sector_count(void) {
+    if (s_ver != 7 || !s_v7_chunks) return 0;
+    uint32_t cnt = s_v7_ind_dirty_cnt;
+    for (uint32_t c = 0; c < s_v7_sb.num_chunks; c++) {
+        if (!s_v7_chunks[c] || s_v7_chunks[c]->dirty_mask == 0) continue;
+        uint64_t m = s_v7_chunks[c]->dirty_mask;
+        while (m) {
+            m &= m - 1ull;
+            cnt++;
+        }
+    }
+    if (s_v7_dir_dirty) cnt += AFS_V7_DIR_SECS;
+    return cnt;
+}
+
+static int v7_should_flush(void) {
+    if (s_deferred_writes >= AFS_DEFER_WRITES) return 1;
+    if (s_ver == 7) {
+        if (s_v7_dir_dirty) return 1;
+        if (v7_dirty_sector_count() >= AFS_DEFER_SECS) return 1;
+    }
+    return 0;
+}
+
 static int afs_commit(void) {
-    if (s_ver == 7) return v7_commit();
-    return v6_commit();
+    if (s_ver == 7) v7_trim_prealloc();
+    if (s_ln_dirty) {
+        if (ln_persist_no_commit() != 0) return -1;
+        s_ln_dirty = 0;
+    }
+    int rc = (s_ver == 7) ? v7_commit() : v6_commit();
+    if (rc == 0) {
+        s_meta_dirty = 0;
+        s_deferred_writes = 0;
+    }
+    return rc;
+}
+
+int afs_flush(void) {
+    if (!mounted) return 0;
+    if (s_ver == 7) v7_trim_prealloc();
+    int rc = 0;
+    if (s_meta_dirty || s_ln_dirty || (s_ver == 7 && v7_dirty_sector_count() > 0)) {
+        if (afs_commit() != 0) rc = -1;
+    }
+    if (storage_flush() != 0) rc = -1;
+    return rc;
+}
+
+int afs_sync(void) {
+    return afs_flush();
 }
 
 static void journal_replay(void) {
@@ -1141,6 +1240,24 @@ static int free_ext_consume_at(uint32_t start, uint32_t secs) {
             }
             s_reused_secs += secs;
             return 1;
+        }
+        if (s_free_exts[i].start > start) break;
+    }
+    return 0;
+}
+
+static uint32_t free_ext_consume_at_upto(uint32_t start, uint32_t min_secs, uint32_t max_secs) {
+    for (uint32_t i = 0; i < s_free_count; i++) {
+        if (s_free_exts[i].start == start) {
+            if (s_free_exts[i].count < min_secs) return 0;
+            uint32_t take = s_free_exts[i].count < max_secs ? s_free_exts[i].count : max_secs;
+            if (s_free_exts[i].count == take) free_ext_remove_at(i);
+            else {
+                s_free_exts[i].start += take;
+                s_free_exts[i].count -= take;
+            }
+            s_reused_secs += take;
+            return take;
         }
         if (s_free_exts[i].start > start) break;
     }
@@ -1592,6 +1709,7 @@ static void free_ext_rebuild(void) {
 void afs_free_extent_stats(afs_reclaim_stats_t *out) {
     if (!out) return;
     if (!mounted) afs_mount();
+    if (s_ver == 7) v7_trim_prealloc();
     uint32_t fsecs = 0;
     for (uint32_t i = 0; i < s_free_count; i++)
         fsecs += s_free_exts[i].count;
@@ -1604,6 +1722,208 @@ void afs_free_extent_stats(afs_reclaim_stats_t *out) {
     out->capacity = mounted ? (uint32_t)meta_capacity() : 0;
 }
 
+/* ---- FNV-1a Ad/Yol Hash Indeksleri (O(1) arama) ---- */
+
+static uint32_t fnv1a_str(const char *s) {
+    uint32_t h = 2166136261u;
+    for (; *s; s++) {
+        h ^= (uint8_t)*s;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static afs_ht_ent_t *ht_alloc_empty(uint32_t cap) {
+    afs_ht_ent_t *ht = (afs_ht_ent_t *)kmalloc((size_t)cap * sizeof(afs_ht_ent_t));
+    if (!ht) return 0;
+    for (uint32_t i = 0; i < cap; i++) {
+        ht[i].slot = -1;
+        ht[i].hash = 0;
+    }
+    return ht;
+}
+
+static void ht_remove_at(afs_ht_ent_t *ht, uint32_t cap, uint32_t pos) {
+    uint32_t mask = cap - 1u;
+    uint32_t hole = pos;
+    uint32_t cur = (hole + 1u) & mask;
+    while (ht[cur].slot >= 0) {
+        uint32_t nat = ht[cur].hash & mask;
+        if (((cur - nat) & mask) >= ((cur - hole) & mask)) {
+            ht[hole] = ht[cur];
+            hole = cur;
+        }
+        cur = (cur + 1u) & mask;
+    }
+    ht[hole].slot = -1;
+    ht[hole].hash = 0;
+}
+
+static int raw_ht_ensure_cap(uint32_t min_cap) {
+    uint32_t ncap = s_raw_ht_cap ? s_raw_ht_cap : AFS_RAW_HT_INIT;
+    while (ncap < min_cap && ncap < AFS_RAW_HT_MAX) ncap *= 2u;
+    if (s_raw_ht && s_raw_ht_cap >= ncap) return 0;
+
+    afs_ht_ent_t *nb = ht_alloc_empty(ncap);
+    if (!nb) return -1;
+    if (s_raw_ht && s_raw_ht_cnt > 0) {
+        uint32_t mask = ncap - 1u;
+        for (uint32_t i = 0; i < s_raw_ht_cap; i++) {
+            if (s_raw_ht[i].slot < 0) continue;
+            uint32_t p = s_raw_ht[i].hash & mask;
+            while (nb[p].slot >= 0) p = (p + 1u) & mask;
+            nb[p] = s_raw_ht[i];
+        }
+    }
+    if (s_raw_ht) kfree(s_raw_ht);
+    s_raw_ht = nb;
+    s_raw_ht_cap = ncap;
+    return 0;
+}
+
+static void raw_ht_insert(uint32_t slot, const char *name) {
+    if (!name || !name[0]) return;
+    if (!s_raw_ht || (s_raw_ht_cnt + 1u) * 2u > s_raw_ht_cap) {
+        uint32_t want = s_raw_ht_cap ? (s_raw_ht_cap * 2u) : AFS_RAW_HT_INIT;
+        if (want > AFS_RAW_HT_MAX) want = AFS_RAW_HT_MAX;
+        if (raw_ht_ensure_cap(want) != 0) {
+            if (!s_raw_ht || s_raw_ht_cnt + 1u >= s_raw_ht_cap) {
+                if (s_raw_ht) { kfree(s_raw_ht); s_raw_ht = 0; }
+                s_raw_ht_cap = 0; s_raw_ht_cnt = 0;
+                return;
+            }
+        }
+    }
+    uint32_t h = fnv1a_str(name);
+    uint32_t mask = s_raw_ht_cap - 1u;
+    uint32_t pos = h & mask;
+    while (s_raw_ht[pos].slot >= 0) {
+        if (s_raw_ht[pos].slot == (int32_t)slot) return;
+        pos = (pos + 1u) & mask;
+    }
+    s_raw_ht[pos].slot = (int32_t)slot;
+    s_raw_ht[pos].hash = h;
+    s_raw_ht_cnt++;
+}
+
+static void raw_ht_remove(uint32_t slot, const char *name) {
+    if (!s_raw_ht || s_raw_ht_cnt == 0 || !name) return;
+    uint32_t h = fnv1a_str(name);
+    uint32_t mask = s_raw_ht_cap - 1u;
+    uint32_t pos = h & mask;
+    while (s_raw_ht[pos].slot >= 0) {
+        if (s_raw_ht[pos].slot == (int32_t)slot) {
+            ht_remove_at(s_raw_ht, s_raw_ht_cap, pos);
+            s_raw_ht_cnt--;
+            return;
+        }
+        pos = (pos + 1u) & mask;
+    }
+}
+
+static void raw_ht_rebuild(void) {
+    uint32_t need = meta_count() * 2u + 64u;
+    if (need < AFS_RAW_HT_INIT) need = AFS_RAW_HT_INIT;
+    if (need > AFS_RAW_HT_MAX) need = AFS_RAW_HT_MAX;
+    uint32_t ncap = AFS_RAW_HT_INIT;
+    while (ncap < need && ncap < AFS_RAW_HT_MAX) ncap *= 2u;
+
+    if (!s_raw_ht || s_raw_ht_cap < ncap) {
+        afs_ht_ent_t *nb = ht_alloc_empty(ncap);
+        if (!nb) {
+            if (s_raw_ht) { kfree(s_raw_ht); s_raw_ht = 0; }
+            s_raw_ht_cap = 0; s_raw_ht_cnt = 0;
+            return;
+        }
+        if (s_raw_ht) kfree(s_raw_ht);
+        s_raw_ht = nb;
+        s_raw_ht_cap = ncap;
+    } else {
+        for (uint32_t i = 0; i < s_raw_ht_cap; i++) {
+            s_raw_ht[i].slot = -1;
+            s_raw_ht[i].hash = 0;
+        }
+    }
+    s_raw_ht_cnt = 0;
+    uint32_t scap = slot_capacity();
+    for (uint32_t i = 0; i < scap; i++) {
+        if (slot_used(i)) raw_ht_insert(i, slot_name(i));
+    }
+}
+
+static void ln_ht_free(void) {
+    if (s_ln_tok_ht) { kfree(s_ln_tok_ht); s_ln_tok_ht = 0; }
+    if (s_ln_path_ht) { kfree(s_ln_path_ht); s_ln_path_ht = 0; }
+    s_ln_ht_cap = 0;
+}
+
+static void ln_ht_rebuild(void) {
+    if (s_ln_count == 0) {
+        if (s_ln_tok_ht) {
+            for (uint32_t i = 0; i < s_ln_ht_cap; i++) {
+                s_ln_tok_ht[i].slot = -1; s_ln_tok_ht[i].hash = 0;
+                s_ln_path_ht[i].slot = -1; s_ln_path_ht[i].hash = 0;
+            }
+        }
+        return;
+    }
+    uint32_t need = s_ln_count * 2u + 16u;
+    uint32_t ncap = AFS_LN_HT_INIT;
+    while (ncap < need && ncap < AFS_LN_HT_MAX) ncap *= 2u;
+    if (!s_ln_tok_ht || !s_ln_path_ht || s_ln_ht_cap < ncap) {
+        afs_ht_ent_t *nt = ht_alloc_empty(ncap);
+        afs_ht_ent_t *np = nt ? ht_alloc_empty(ncap) : 0;
+        if (!nt || !np) {
+            if (nt) kfree(nt);
+            if (np) kfree(np);
+            ln_ht_free();
+            return;
+        }
+        ln_ht_free();
+        s_ln_tok_ht = nt;
+        s_ln_path_ht = np;
+        s_ln_ht_cap = ncap;
+    } else {
+        for (uint32_t i = 0; i < s_ln_ht_cap; i++) {
+            s_ln_tok_ht[i].slot = -1; s_ln_tok_ht[i].hash = 0;
+            s_ln_path_ht[i].slot = -1; s_ln_path_ht[i].hash = 0;
+        }
+    }
+    uint32_t mask = s_ln_ht_cap - 1u;
+    for (uint32_t i = 0; i < s_ln_count; i++) {
+        uint32_t ht = fnv1a_str(s_ln_tab[i].token);
+        uint32_t pt = ht & mask;
+        while (s_ln_tok_ht[pt].slot >= 0) pt = (pt + 1u) & mask;
+        s_ln_tok_ht[pt].slot = (int32_t)i;
+        s_ln_tok_ht[pt].hash = ht;
+
+        uint32_t hp = fnv1a_str(s_ln_tab[i].path);
+        uint32_t pp = hp & mask;
+        while (s_ln_path_ht[pp].slot >= 0) pp = (pp + 1u) & mask;
+        s_ln_path_ht[pp].slot = (int32_t)i;
+        s_ln_path_ht[pp].hash = hp;
+    }
+}
+
+static void ln_ht_insert_one(uint32_t idx) {
+    if (!s_ln_tok_ht || !s_ln_path_ht || (s_ln_count + 1u) * 2u > s_ln_ht_cap) {
+        ln_ht_rebuild();
+        return;
+    }
+    uint32_t mask = s_ln_ht_cap - 1u;
+    uint32_t ht = fnv1a_str(s_ln_tab[idx].token);
+    uint32_t pt = ht & mask;
+    while (s_ln_tok_ht[pt].slot >= 0) pt = (pt + 1u) & mask;
+    s_ln_tok_ht[pt].slot = (int32_t)idx;
+    s_ln_tok_ht[pt].hash = ht;
+
+    uint32_t hp = fnv1a_str(s_ln_tab[idx].path);
+    uint32_t pp = hp & mask;
+    while (s_ln_path_ht[pp].slot >= 0) pp = (pp + 1u) & mask;
+    s_ln_path_ht[pp].slot = (int32_t)idx;
+    s_ln_path_ht[pp].hash = hp;
+}
+
 /* ---- Uzun yol tablosu (@LN_<hex8>_<tail> <-> .afs_longnames) ---- */
 
 static int is_ln_token(const char *s) {
@@ -1611,6 +1931,23 @@ static int is_ln_token(const char *s) {
 }
 
 static int find_raw_idx(const char *name) {
+    if (!name || !name[0]) return -1;
+    if (s_raw_ht && s_raw_ht_cap > 0) {
+        uint32_t h = fnv1a_str(name);
+        uint32_t mask = s_raw_ht_cap - 1u;
+        uint32_t pos = h & mask;
+        while (s_raw_ht[pos].slot >= 0) {
+            if (s_raw_ht[pos].hash == h) {
+                uint32_t idx = (uint32_t)s_raw_ht[pos].slot;
+                if (slot_used(idx)) {
+                    const char *nm = slot_name(idx);
+                    if (nm[0] == name[0] && seq(nm, name)) return (int)idx;
+                }
+            }
+            pos = (pos + 1u) & mask;
+        }
+        return -1;
+    }
     uint32_t cap = slot_capacity();
     for (uint32_t i = 0; i < cap; i++) {
         if (slot_used(i)) {
@@ -1622,12 +1959,42 @@ static int find_raw_idx(const char *name) {
 }
 
 static int ln_find_by_token(const char *tok) {
+    if (!tok || !tok[0] || s_ln_count == 0) return -1;
+    if (s_ln_tok_ht && s_ln_ht_cap > 0) {
+        uint32_t h = fnv1a_str(tok);
+        uint32_t mask = s_ln_ht_cap - 1u;
+        uint32_t pos = h & mask;
+        while (s_ln_tok_ht[pos].slot >= 0) {
+            if (s_ln_tok_ht[pos].hash == h) {
+                uint32_t i = (uint32_t)s_ln_tok_ht[pos].slot;
+                if (i < s_ln_count && s_ln_tab[i].token[0] == tok[0] && seq(s_ln_tab[i].token, tok))
+                    return (int)i;
+            }
+            pos = (pos + 1u) & mask;
+        }
+        return -1;
+    }
     for (uint32_t i = 0; i < s_ln_count; i++)
         if (s_ln_tab[i].token[0] == tok[0] && seq(s_ln_tab[i].token, tok)) return (int)i;
     return -1;
 }
 
 static int ln_find_by_path(const char *path) {
+    if (!path || !path[0] || s_ln_count == 0) return -1;
+    if (s_ln_path_ht && s_ln_ht_cap > 0) {
+        uint32_t h = fnv1a_str(path);
+        uint32_t mask = s_ln_ht_cap - 1u;
+        uint32_t pos = h & mask;
+        while (s_ln_path_ht[pos].slot >= 0) {
+            if (s_ln_path_ht[pos].hash == h) {
+                uint32_t i = (uint32_t)s_ln_path_ht[pos].slot;
+                if (i < s_ln_count && s_ln_tab[i].path[0] == path[0] && seq(s_ln_tab[i].path, path))
+                    return (int)i;
+            }
+            pos = (pos + 1u) & mask;
+        }
+        return -1;
+    }
     for (uint32_t i = 0; i < s_ln_count; i++)
         if (s_ln_tab[i].path[0] == path[0] && seq(s_ln_tab[i].path, path)) return (int)i;
     return -1;
@@ -1675,13 +2042,16 @@ static void ln_remove_token(const char *tok) {
     for (uint32_t i = (uint32_t)k; i + 1u < s_ln_count; i++)
         s_ln_tab[i] = s_ln_tab[i + 1u];
     if (s_ln_count > 0) s_ln_count--;
+    ln_ht_rebuild();
 }
 
 static int ln_add_entry(const char *tok, const char *path) {
     if (s_ln_count >= s_ln_cap && ln_grow() != 0) return -1;
-    cpy_cap(s_ln_tab[s_ln_count].token, tok, (int)AFS_NAME_MAX);
-    cpy_cap(s_ln_tab[s_ln_count].path, path, (int)AFS_PATH_MAX);
+    uint32_t idx = s_ln_count;
+    cpy_cap(s_ln_tab[idx].token, tok, (int)AFS_NAME_MAX);
+    cpy_cap(s_ln_tab[idx].path, path, (int)AFS_PATH_MAX);
     s_ln_count++;
+    ln_ht_insert_one(idx);
     return 0;
 }
 
@@ -1752,6 +2122,7 @@ static void ln_load(void) {
         s_ln_count++;
     }
     kfree(buf);
+    ln_ht_rebuild();
 }
 
 static int alloc_slot_internal(int prefer_high, uint32_t *out_idx) {
@@ -1769,10 +2140,11 @@ static int alloc_slot_internal(int prefer_high, uint32_t *out_idx) {
     }
 
     if (!prefer_high) {
-        for (uint32_t c = 0; c < s_v7_sb.num_chunks; c++) {
+        for (uint32_t c = s_v7_first_free_chunk; c < s_v7_sb.num_chunks; c++) {
             if (s_v7_chunk_used[c] >= AFS_V7_CHUNK_ENTRIES || !s_v7_chunks[c]) continue;
             for (uint32_t i = 0; i < AFS_V7_CHUNK_ENTRIES; i++) {
                 if (!s_v7_chunks[c]->inodes[i].used) {
+                    s_v7_first_free_chunk = c;
                     *out_idx = c * AFS_V7_CHUNK_ENTRIES + i;
                     return 0;
                 }
@@ -1817,6 +2189,7 @@ static int ln_persist_no_commit(void) {
     int idx = find_raw_idx(AFS_LONGNAME_FILE);
     if (s_ln_count == 0) {
         if (idx >= 0) {
+            raw_ht_remove((uint32_t)idx, AFS_LONGNAME_FILE);
             if (s_ver == 6) {
                 uint32_t secs = v6_file_secs(&H.files[idx]);
                 free_ext_add(H.files[idx].lba, secs);
@@ -1827,7 +2200,9 @@ static int ln_persist_no_commit(void) {
                 if (in) {
                     v7_free_inode_extents(in);
                     zero_mem(in, sizeof(*in));
-                    s_v7_chunk_used[(uint32_t)idx >> 8]--;
+                    uint32_t ch = (uint32_t)idx >> 8;
+                    s_v7_chunk_used[ch]--;
+                    if (ch < s_v7_first_free_chunk) s_v7_first_free_chunk = ch;
                     v7_mark_dirty((uint32_t)idx);
                 }
             }
@@ -1871,6 +2246,7 @@ static int ln_persist_no_commit(void) {
             cpy(H.files[nidx].name, AFS_LONGNAME_FILE);
             meta_inc_count();
             slot_bump_gen(nidx);
+            raw_ht_insert(nidx, AFS_LONGNAME_FILE);
         } else {
             uint32_t old_lba = H.files[idx].lba;
             uint32_t old_secs = v6_file_secs(&H.files[idx]);
@@ -1928,6 +2304,7 @@ static int ln_persist_no_commit(void) {
             s_v7_chunk_used[target_idx >> 8]++;
             meta_inc_count();
             slot_bump_gen(target_idx);
+            raw_ht_insert(target_idx, AFS_LONGNAME_FILE);
         }
         v7_mark_dirty(target_idx);
         kfree(exts);
@@ -1984,9 +2361,17 @@ void afs_format(void) {
     s_reclaimed_secs = 0;
     s_reused_secs = 0;
     s_ln_count = 0;
+    s_ln_dirty = 0;
+    s_meta_dirty = 0;
+    s_deferred_writes = 0;
+    s_prealloc_slot = -1;
+    s_v7_first_free_chunk = 0;
     mounted = 1;
+    raw_ht_rebuild();
+    ln_ht_rebuild();
     afs_commit();
     afs_ensure_tree();
+    afs_flush();
 }
 
 void afs_mount(void) {
@@ -2065,12 +2450,19 @@ void afs_mount(void) {
         s_ver = 7;
         s_v7_dir_dirty = 0;
         s_v7_ind_dirty_cnt = 0;
+        s_ln_dirty = 0;
+        s_meta_dirty = 0;
+        s_deferred_writes = 0;
+        s_prealloc_slot = -1;
+        s_v7_first_free_chunk = 0;
         mounted = 1;
         s_reclaimed_secs = 0;
         s_reused_secs = 0;
+        raw_ht_rebuild();
         ln_load();
         free_ext_rebuild();
         afs_ensure_tree();
+        if (s_meta_dirty || s_ln_dirty) afs_flush();
         serial_printf("[afs] mount ver=7 max_files=%u chunks=%u count=%u free_extents=%u data_next=%u\n",
                       s_v7_sb.max_files, s_v7_sb.num_chunks, s_v7_sb.count, s_free_count, s_v7_sb.data_next);
         return;
@@ -2104,6 +2496,10 @@ void afs_mount(void) {
         return;
     }
     s_ver = 6;
+    s_ln_dirty = 0;
+    s_meta_dirty = 0;
+    s_deferred_writes = 0;
+    s_prealloc_slot = -1;
     mounted = 1;
     if (H.version != AFS_VERSION_V6) {
         H.version = AFS_VERSION_V6;
@@ -2111,9 +2507,11 @@ void afs_mount(void) {
     }
     s_reclaimed_secs = 0;
     s_reused_secs = 0;
+    raw_ht_rebuild();
     ln_load();
     free_ext_rebuild();
     afs_ensure_tree();
+    if (s_meta_dirty || s_ln_dirty) afs_flush();
     serial_printf("[afs] mount ver=%u (compat) max_files=%u count=%u free_extents=%u reclaimed=%u data_next=%u\n",
                   H.version, H.max_files, H.count, s_free_count, s_reclaimed_secs, H.data_next);
 }
@@ -2187,6 +2585,8 @@ void *afs_create_handle(const char *name) {
         if (!perm_ok(puid, pgid, pmode, AFS_W)) return 0;
     }
 
+    if (s_ver == 7) v7_trim_prealloc();
+
     int is_long = (nlen >= (int)AFS_NAME_MAX);
     int isd = afs_is_dir(name);
     char disk_name[AFS_NAME_MAX];
@@ -2194,20 +2594,13 @@ void *afs_create_handle(const char *name) {
     if (is_long) {
         ln_make_token(name, isd, disk_name);
         if (ln_add_entry(disk_name, name) != 0) return 0;
-        if (ln_persist_no_commit() != 0) {
-            ln_remove_token(disk_name);
-            return 0;
-        }
     } else {
         cpy(disk_name, name);
     }
 
     uint32_t i = 0;
     if (alloc_slot_internal(0, &i) != 0) {
-        if (is_long) {
-            ln_remove_token(disk_name);
-            ln_persist_no_commit();
-        }
+        if (is_long) ln_remove_token(disk_name);
         return 0;
     }
 
@@ -2215,7 +2608,7 @@ void *afs_create_handle(const char *name) {
     if (s_ver == 6) {
         uint32_t lba = free_ext_alloc(1u);
         if (lba == 0) {
-            if (is_long) { ln_remove_token(disk_name); ln_persist_no_commit(); }
+            if (is_long) ln_remove_token(disk_name);
             return 0;
         }
         H.files[i].used = 1;
@@ -2241,9 +2634,13 @@ void *afs_create_handle(const char *name) {
         v7_mark_dirty(i);
     }
 
+    if (is_long) s_ln_dirty = 1;
     meta_inc_count();
     slot_bump_gen(i);
-    afs_commit();
+    raw_ht_insert(i, disk_name);
+    s_meta_dirty = 1;
+    s_deferred_writes++;
+    if (v7_should_flush()) afs_commit();
     return hnd_enc((int)i);
 }
 
@@ -2322,28 +2719,34 @@ static int afs_rename_impl(const char *from, const char *to, int replace) {
     }
 
     /* Degistirilen hedefin extent'lerini commit SONRASINA sakla */
+    if (s_ver == 7) v7_trim_prealloc();
     uint32_t old_v6_lba = 0, old_v6_secs = 0;
     afs_ext_t *old_t_exts = 0; uint32_t old_t_ecnt = 0;
     uint32_t *old_t_inds = 0; uint32_t old_t_icnt = 0;
     int ln_dirty = 0;
+    int ln_ht_changed = 0;
 
     if (ti >= 0) {
         char traw[AFS_NAME_MAX];
         cpy(traw, slot_name((uint32_t)ti));
-        if (s_ver == 6) {
-            old_v6_lba = H.files[ti].lba;
-            old_v6_secs = v6_file_secs(&H.files[ti]);
-            H.files[ti].used = 0; H.files[ti].size = 0;
-            H.files[ti].lba = 0; H.files[ti].name[0] = 0;
-        } else {
+        if (s_ver == 7) {
             afs_v7_inode_t *tin = v7_inode((uint32_t)ti);
             if (tin->ext_count > 0) {
                 if (v7_collect_extents(tin, &old_t_exts, &old_t_ecnt, &old_t_inds, &old_t_icnt) != 0)
                     return -1;
             }
+            raw_ht_remove((uint32_t)ti, traw);
             zero_mem(tin, sizeof(*tin));
-            s_v7_chunk_used[(uint32_t)ti >> 8]--;
+            uint32_t ch = (uint32_t)ti >> 8;
+            s_v7_chunk_used[ch]--;
+            if (ch < s_v7_first_free_chunk) s_v7_first_free_chunk = ch;
             v7_mark_dirty((uint32_t)ti);
+        } else {
+            raw_ht_remove((uint32_t)ti, traw);
+            old_v6_lba = H.files[ti].lba;
+            old_v6_secs = v6_file_secs(&H.files[ti]);
+            H.files[ti].used = 0; H.files[ti].size = 0;
+            H.files[ti].lba = 0; H.files[ti].name[0] = 0;
         }
         if (is_ln_token(traw)) {
             ln_remove_token(traw);
@@ -2358,6 +2761,7 @@ static int afs_rename_impl(const char *from, const char *to, int replace) {
     cpy(cur_raw, slot_name((uint32_t)fi));
 
     char *fi_name_dst = (s_ver == 7) ? v7_inode((uint32_t)fi)->name : H.files[fi].name;
+    raw_ht_remove((uint32_t)fi, cur_raw);
     if (slen(tbuf) >= (int)AFS_NAME_MAX) {
         char ntok[AFS_NAME_MAX];
         ln_make_token(tbuf, isd, ntok);
@@ -2366,12 +2770,15 @@ static int afs_rename_impl(const char *from, const char *to, int replace) {
             if (k >= 0) {
                 cpy_cap(s_ln_tab[k].token, ntok, (int)AFS_NAME_MAX);
                 cpy_cap(s_ln_tab[k].path, tbuf, (int)AFS_PATH_MAX);
+                ln_ht_changed = 1;
             } else if (ln_add_entry(ntok, tbuf) != 0) {
+                raw_ht_insert((uint32_t)fi, cur_raw);
                 if (old_t_exts) kfree(old_t_exts);
                 if (old_t_inds) kfree(old_t_inds);
                 return -1;
             }
         } else if (ln_add_entry(ntok, tbuf) != 0) {
+            raw_ht_insert((uint32_t)fi, cur_raw);
             if (old_t_exts) kfree(old_t_exts);
             if (old_t_inds) kfree(old_t_inds);
             return -1;
@@ -2382,6 +2789,7 @@ static int afs_rename_impl(const char *from, const char *to, int replace) {
         if (is_ln_token(cur_raw)) { ln_remove_token(cur_raw); ln_dirty = 1; }
         cpy(fi_name_dst, tbuf);
     }
+    raw_ht_insert((uint32_t)fi, fi_name_dst);
     if (s_ver == 7) v7_mark_dirty((uint32_t)fi);
 
     if (isd) {
@@ -2403,6 +2811,7 @@ static int afs_rename_impl(const char *from, const char *to, int replace) {
             char *j_dst = (s_ver == 7) ? v7_inode(j)->name : H.files[j].name;
             char jcur[AFS_NAME_MAX]; cpy(jcur, jraw);
             int child_dir = afs_is_dir(nb);
+            raw_ht_remove(j, jcur);
             if (slen(nb) >= (int)AFS_NAME_MAX) {
                 char ctok[AFS_NAME_MAX];
                 ln_make_token(nb, child_dir, ctok);
@@ -2411,19 +2820,28 @@ static int afs_rename_impl(const char *from, const char *to, int replace) {
                     if (k >= 0) {
                         cpy_cap(s_ln_tab[k].token, ctok, (int)AFS_NAME_MAX);
                         cpy_cap(s_ln_tab[k].path, nb, (int)AFS_PATH_MAX);
-                    } else if (ln_add_entry(ctok, nb) != 0) continue;
-                } else if (ln_add_entry(ctok, nb) != 0) continue;
+                        ln_ht_changed = 1;
+                    } else if (ln_add_entry(ctok, nb) != 0) {
+                        raw_ht_insert(j, jcur);
+                        continue;
+                    }
+                } else if (ln_add_entry(ctok, nb) != 0) {
+                    raw_ht_insert(j, jcur);
+                    continue;
+                }
                 cpy(j_dst, ctok);
                 ln_dirty = 1;
             } else {
                 if (is_ln_token(jcur)) { ln_remove_token(jcur); ln_dirty = 1; }
                 cpy(j_dst, nb);
             }
+            raw_ht_insert(j, j_dst);
             if (s_ver == 7) v7_mark_dirty(j);
         }
     }
 
-    if (ln_dirty) (void)ln_persist_no_commit();
+    if (ln_ht_changed) ln_ht_rebuild();
+    if (ln_dirty) s_ln_dirty = 1;
     int rc = afs_commit();
 
     if (ti >= 0 && rc == 0) {
@@ -2454,6 +2872,7 @@ int afs_rename_replace(const char *old_path, const char *new_path) {
 static int v6_write_handle_inner(int i, const void *data, uint32_t size) {
     uint32_t old_lba = H.files[i].lba;
     uint32_t old_secs = v6_file_secs(&H.files[i]);
+    if (size == 0 && H.files[i].size == 0 && old_secs <= 1u) return 0;
     uint64_t secs64 = ((uint64_t)size + 511u) / 512u;
     if (secs64 == 0) secs64 = 1;
     if (secs64 > 0xFFFFFFFFull) return -1;
@@ -2467,7 +2886,7 @@ static int v6_write_handle_inner(int i, const void *data, uint32_t size) {
         H.files[i].size = size;
         if (new_secs < old_secs)
             free_ext_add(old_lba + new_secs, old_secs - new_secs);
-        v6_commit();
+        afs_commit();
         return 0;
     }
 
@@ -2478,7 +2897,7 @@ static int v6_write_handle_inner(int i, const void *data, uint32_t size) {
         if (v7_write_data(&ext, 1, data, size) != 0) return -1;
         H.files[i].size = size;
         H.data_next = old_lba + new_secs;
-        v6_commit();
+        afs_commit();
         return 0;
     }
     if (free_ext_consume_at(tail_lba, extra)) {
@@ -2488,7 +2907,7 @@ static int v6_write_handle_inner(int i, const void *data, uint32_t size) {
             return -1;
         }
         H.files[i].size = size;
-        v6_commit();
+        afs_commit();
         return 0;
     }
 
@@ -2502,23 +2921,100 @@ static int v6_write_handle_inner(int i, const void *data, uint32_t size) {
     H.files[i].lba = new_lba;
     H.files[i].size = size;
     free_ext_add(old_lba, old_secs);
-    v6_commit();
+    afs_commit();
     return 0;
+}
+
+static void v7_trim_prealloc(void) {
+    if (s_prealloc_slot < 0 || s_ver != 7) { s_prealloc_slot = -1; return; }
+    uint32_t idx = (uint32_t)s_prealloc_slot;
+    s_prealloc_slot = -1;
+    if (idx >= slot_capacity() || !slot_used(idx)) return;
+    afs_v7_inode_t *in = v7_inode(idx);
+    if (!in || in->ext_count == 0) return;
+
+    uint32_t need_secs = (in->size + 511u) / 512u;
+    if (in->ext_count <= AFS_V7_INLINE_EXTS && in->ext_ind_lba == 0) {
+        uint32_t cur_secs = 0;
+        for (uint32_t e = 0; e < in->ext_count; e++) cur_secs += in->extents[e].sectors;
+        if (cur_secs <= need_secs) return;
+        uint32_t excess = cur_secs - need_secs;
+        while (excess > 0 && in->ext_count > 0) {
+            uint32_t last = (uint32_t)in->ext_count - 1u;
+            if (in->extents[last].sectors <= excess) {
+                free_ext_add(in->extents[last].lba, in->extents[last].sectors);
+                excess -= in->extents[last].sectors;
+                in->extents[last].lba = 0;
+                in->extents[last].sectors = 0;
+                in->ext_count--;
+            } else {
+                uint32_t keep = in->extents[last].sectors - excess;
+                free_ext_add(in->extents[last].lba + keep, excess);
+                in->extents[last].sectors = keep;
+                excess = 0;
+            }
+        }
+        v7_mark_dirty(idx);
+        s_meta_dirty = 1;
+        return;
+    }
+
+    afs_ext_t *exts = 0; uint32_t ecnt = 0;
+    uint32_t *inds = 0; uint32_t icnt = 0;
+    if (v7_collect_extents(in, &exts, &ecnt, &inds, &icnt) != 0) return;
+    uint32_t cur_secs = 0;
+    for (uint32_t e = 0; e < ecnt; e++) cur_secs += exts[e].count;
+    if (cur_secs > need_secs) {
+        uint32_t keep = 0, rem = need_secs;
+        uint32_t trim_lba = 0, trim_cnt = 0;
+        while (keep < ecnt && rem > 0) {
+            if (exts[keep].count <= rem) {
+                rem -= exts[keep].count;
+                keep++;
+            } else {
+                trim_lba = exts[keep].start + rem;
+                trim_cnt = exts[keep].count - rem;
+                exts[keep].count = rem;
+                rem = 0;
+                keep++;
+            }
+        }
+        afs_v7_inode_t saved = *in;
+        if (v7_store_extents(in, exts, keep) == 0) {
+            if (trim_cnt > 0) free_ext_add(trim_lba, trim_cnt);
+            for (uint32_t k = keep; k < ecnt; k++)
+                free_ext_add(exts[k].start, exts[k].count);
+            for (uint32_t k = 0; k < icnt; k++) {
+                v7_ind_dirty_drop(inds[k]);
+                free_ext_add(inds[k], 1u);
+            }
+            v7_mark_dirty(idx);
+            s_meta_dirty = 1;
+        } else {
+            *in = saved;
+        }
+    }
+    kfree(exts);
+    if (inds) kfree(inds);
 }
 
 static int v7_write_handle_inner(int i, const void *data, uint32_t size) {
     afs_v7_inode_t *in = v7_inode((uint32_t)i);
     if (!in) return -1;
 
+    if (s_prealloc_slot == i) s_prealloc_slot = -1;
+    else if (s_prealloc_slot >= 0) v7_trim_prealloc();
+
     uint64_t secs64 = ((uint64_t)size + 511u) / 512u;
     if (secs64 > 0xFFFFFFFFull) return -1;
     uint32_t new_secs = (uint32_t)secs64;
 
     if (new_secs == 0) {
+        if (in->size == 0 && in->ext_count == 0 && in->ext_ind_lba == 0) return 0;
         v7_free_inode_extents(in);
         in->size = 0;
         v7_mark_dirty((uint32_t)i);
-        v7_commit();
+        afs_commit();
         return 0;
     }
 
@@ -2535,7 +3031,7 @@ static int v7_write_handle_inner(int i, const void *data, uint32_t size) {
             if (new_secs < old_secs)
                 free_ext_add(old_lba + new_secs, old_secs - new_secs);
             v7_mark_dirty((uint32_t)i);
-            v7_commit();
+            afs_commit();
             return 0;
         }
         uint32_t extra = new_secs - old_secs;
@@ -2547,7 +3043,7 @@ static int v7_write_handle_inner(int i, const void *data, uint32_t size) {
             in->size = size;
             s_v7_sb.data_next = old_lba + new_secs;
             v7_mark_dirty((uint32_t)i);
-            v7_commit();
+            afs_commit();
             return 0;
         }
         if (free_ext_consume_at(tail_lba, extra)) {
@@ -2559,7 +3055,7 @@ static int v7_write_handle_inner(int i, const void *data, uint32_t size) {
             in->extents[0].sectors = new_secs;
             in->size = size;
             v7_mark_dirty((uint32_t)i);
-            v7_commit();
+            afs_commit();
             return 0;
         }
     }
@@ -2598,7 +3094,7 @@ static int v7_write_handle_inner(int i, const void *data, uint32_t size) {
         }
         in->size = size;
         v7_mark_dirty((uint32_t)i);
-        int rc = v7_commit();
+        int rc = afs_commit();
         if (rc == 0) {
             if (trim_cnt > 0) free_ext_add(trim_lba, trim_cnt);
             for (uint32_t k = keep; k < ecnt; k++)
@@ -2633,7 +3129,7 @@ static int v7_write_handle_inner(int i, const void *data, uint32_t size) {
         kfree(new_exts);
         v7_free_inode_extents(&saved);
         v7_mark_dirty((uint32_t)i);
-        v7_commit();
+        afs_commit();
         return 0;
     }
 
@@ -2676,7 +3172,7 @@ static int v7_write_handle_inner(int i, const void *data, uint32_t size) {
         }
         in->size = size;
         v7_mark_dirty((uint32_t)i);
-        int rc = v7_commit();
+        int rc = afs_commit();
         if (rc == 0) {
             for (uint32_t k = 0; k < old_icnt; k++) {
                 v7_ind_dirty_drop(old_inds[k]);
@@ -2724,7 +3220,7 @@ static int v7_write_range(const afs_ext_t *exts, uint32_t ecnt,
                 uint32_t nsec = want / 512u;
                 uint32_t sec_idx = in_off / 512u;
                 if (src) {
-                    if (nsec > 512u) nsec = 512u;
+                    if (nsec > 2048u) nsec = 2048u;
                     if (storage_write(exts[e].start + sec_idx, nsec, src + done) != 0) return -1;
                 } else {
                     if (nsec > 8u) nsec = 8u;
@@ -2763,7 +3259,12 @@ static int v6_write_at_inner(int i, const uint8_t *buf, uint32_t len, uint32_t o
         afs_ext_t ext = { old_lba, old_secs };
         if (off > old_sz && v7_write_range(&ext, 1, old_sz, off - old_sz, 0) != 0) return -1;
         if (v7_write_range(&ext, 1, off, len, buf) != 0) return -1;
-        if (new_sz != old_sz) { H.files[i].size = new_sz; return v6_commit(); }
+        if (new_sz != old_sz) {
+            H.files[i].size = new_sz;
+            s_meta_dirty = 1;
+            s_deferred_writes++;
+            if (s_deferred_writes >= 64u) return afs_commit();
+        }
         return 0;
     }
 
@@ -2775,7 +3276,10 @@ static int v6_write_at_inner(int i, const uint8_t *buf, uint32_t len, uint32_t o
         if (v7_write_range(&ext, 1, off, len, buf) != 0) return -1;
         H.files[i].size = new_sz;
         H.data_next = old_lba + need_secs;
-        return v6_commit();
+        s_meta_dirty = 1;
+        s_deferred_writes++;
+        if (s_deferred_writes >= 64u) return afs_commit();
+        return 0;
     }
     if (free_ext_consume_at(tail_lba, extra)) {
         afs_ext_t ext = { old_lba, need_secs };
@@ -2785,7 +3289,10 @@ static int v6_write_at_inner(int i, const uint8_t *buf, uint32_t len, uint32_t o
             return -1;
         }
         H.files[i].size = new_sz;
-        return v6_commit();
+        s_meta_dirty = 1;
+        s_deferred_writes++;
+        if (s_deferred_writes >= 64u) return afs_commit();
+        return 0;
     }
 
     uint32_t new_lba = free_ext_alloc(need_secs);
@@ -2808,12 +3315,17 @@ static int v6_write_at_inner(int i, const uint8_t *buf, uint32_t len, uint32_t o
     H.files[i].lba = new_lba;
     H.files[i].size = new_sz;
     free_ext_add(old_lba, old_secs);
-    return v6_commit();
+    s_meta_dirty = 1;
+    s_deferred_writes++;
+    if (s_deferred_writes >= 64u) return afs_commit();
+    return 0;
 }
 
 static int v7_write_at_inner(int i, const uint8_t *buf, uint32_t len, uint32_t off) {
     afs_v7_inode_t *in = v7_inode((uint32_t)i);
     if (!in) return -1;
+
+    if (s_prealloc_slot >= 0 && s_prealloc_slot != i) v7_trim_prealloc();
 
     uint32_t old_sz = in->size;
     uint64_t end64 = (uint64_t)off + (uint64_t)len;
@@ -2839,44 +3351,75 @@ static int v7_write_at_inner(int i, const uint8_t *buf, uint32_t len, uint32_t o
         }
         in->size = new_sz;
         v7_mark_dirty((uint32_t)i);
-        return v7_commit();
+        s_meta_dirty = 1;
+        s_deferred_writes++;
+        if (v7_should_flush()) return afs_commit();
+        return 0;
     }
 
-    if (in->ext_count == 1 && in->ext_ind_lba == 0) {
-        afs_ext_t ext = { in->extents[0].lba, in->extents[0].sectors };
-        if (need_secs <= ext.count) {
-            if (off > old_sz && v7_write_range(&ext, 1, old_sz, off - old_sz, 0) != 0) return -1;
-            if (v7_write_range(&ext, 1, off, len, buf) != 0) return -1;
+    if (in->ext_count <= AFS_V7_INLINE_EXTS && in->ext_ind_lba == 0) {
+        afs_ext_t lexts[AFS_V7_INLINE_EXTS];
+        uint32_t ecnt = in->ext_count;
+        uint32_t cur_secs = 0;
+        for (uint32_t e = 0; e < ecnt; e++) {
+            lexts[e].start = in->extents[e].lba;
+            lexts[e].count = in->extents[e].sectors;
+            cur_secs += lexts[e].count;
+        }
+
+        if (need_secs <= cur_secs) {
+            if (off > old_sz && v7_write_range(lexts, ecnt, old_sz, off - old_sz, 0) != 0) return -1;
+            if (v7_write_range(lexts, ecnt, off, len, buf) != 0) return -1;
             if (new_sz != old_sz) {
                 in->size = new_sz;
                 v7_mark_dirty((uint32_t)i);
-                return v7_commit();
+                s_meta_dirty = 1;
+                s_deferred_writes++;
+                if (v7_should_flush()) return afs_commit();
             }
             return 0;
         }
-        uint32_t extra = need_secs - ext.count;
-        uint32_t tail_lba = ext.start + ext.count;
-        if (tail_lba == s_v7_sb.data_next && (uint64_t)ext.start + need_secs <= s_v7_sb.capacity) {
-            ext.count = need_secs;
-            if (off > old_sz && v7_write_range(&ext, 1, old_sz, off - old_sz, 0) != 0) return -1;
-            if (v7_write_range(&ext, 1, off, len, buf) != 0) return -1;
-            s_v7_sb.data_next = ext.start + need_secs;
-            in->extents[0].sectors = need_secs;
+
+        uint32_t extra = need_secs - cur_secs;
+        uint32_t want_grow = (old_sz > 0) ? (cur_secs < 64u ? 64u : cur_secs) : extra;
+        if (want_grow > AFS_CLUSTER_SEC) want_grow = AFS_CLUSTER_SEC;
+        if (want_grow < extra) want_grow = extra;
+
+        uint32_t last = ecnt - 1u;
+        uint32_t tail_lba = lexts[last].start + lexts[last].count;
+        if (tail_lba == s_v7_sb.data_next &&
+            (uint64_t)tail_lba + extra <= s_v7_sb.capacity) {
+            uint64_t avail = s_v7_sb.capacity - tail_lba;
+            uint32_t take = ((uint64_t)want_grow <= avail) ? want_grow : (uint32_t)avail;
+            lexts[last].count += take;
+            if (off > old_sz && v7_write_range(lexts, ecnt, old_sz, off - old_sz, 0) != 0) return -1;
+            if (v7_write_range(lexts, ecnt, off, len, buf) != 0) return -1;
+            s_v7_sb.data_next = tail_lba + take;
+            in->extents[last].sectors += take;
             in->size = new_sz;
+            if (take > extra) s_prealloc_slot = i;
             v7_mark_dirty((uint32_t)i);
-            return v7_commit();
+            s_meta_dirty = 1;
+            s_deferred_writes++;
+            if (v7_should_flush()) return afs_commit();
+            return 0;
         }
-        if (free_ext_consume_at(tail_lba, extra)) {
-            ext.count = need_secs;
-            if ((off > old_sz && v7_write_range(&ext, 1, old_sz, off - old_sz, 0) != 0) ||
-                v7_write_range(&ext, 1, off, len, buf) != 0) {
-                free_ext_add(tail_lba, extra);
+        uint32_t taken = free_ext_consume_at_upto(tail_lba, extra, want_grow);
+        if (taken > 0) {
+            lexts[last].count += taken;
+            if ((off > old_sz && v7_write_range(lexts, ecnt, old_sz, off - old_sz, 0) != 0) ||
+                v7_write_range(lexts, ecnt, off, len, buf) != 0) {
+                free_ext_add(tail_lba, taken);
                 return -1;
             }
-            in->extents[0].sectors = need_secs;
+            in->extents[last].sectors += taken;
             in->size = new_sz;
+            if (taken > extra) s_prealloc_slot = i;
             v7_mark_dirty((uint32_t)i);
-            return v7_commit();
+            s_meta_dirty = 1;
+            s_deferred_writes++;
+            if (v7_should_flush()) return afs_commit();
+            return 0;
         }
     }
 
@@ -2897,17 +3440,27 @@ static int v7_write_at_inner(int i, const uint8_t *buf, uint32_t len, uint32_t o
         if (new_sz != old_sz) {
             in->size = new_sz;
             v7_mark_dirty((uint32_t)i);
-            return v7_commit();
+            s_meta_dirty = 1;
+            s_deferred_writes++;
+            if (v7_should_flush()) return afs_commit();
         }
         return 0;
     }
 
     uint32_t extra = need_secs - cur_secs;
+    uint32_t want_grow = (old_sz > 0) ? (cur_secs < 64u ? 64u : cur_secs) : extra;
+    if (want_grow > AFS_CLUSTER_SEC) want_grow = AFS_CLUSTER_SEC;
+    if (want_grow < extra) want_grow = extra;
+
+    uint32_t alloc_req = want_grow;
     afs_ext_t *add_exts = 0; uint32_t add_cnt = 0;
-    if (v7_alloc_extents(extra, &add_exts, &add_cnt) != 0) {
-        kfree(old_exts);
-        if (old_inds) kfree(old_inds);
-        return -1;
+    if (v7_alloc_extents(alloc_req, &add_exts, &add_cnt) != 0) {
+        alloc_req = extra;
+        if (alloc_req == want_grow || v7_alloc_extents(alloc_req, &add_exts, &add_cnt) != 0) {
+            kfree(old_exts);
+            if (old_inds) kfree(old_inds);
+            return -1;
+        }
     }
 
     afs_ext_t *comb = (afs_ext_t *)kmalloc((size_t)(old_cnt + add_cnt) * sizeof(afs_ext_t));
@@ -2945,12 +3498,21 @@ static int v7_write_at_inner(int i, const uint8_t *buf, uint32_t len, uint32_t o
     }
     in->size = new_sz;
     v7_mark_dirty((uint32_t)i);
-    int rc = v7_commit();
-    if (rc == 0) {
-        for (uint32_t k = 0; k < old_icnt; k++) {
-            v7_ind_dirty_drop(old_inds[k]);
-            free_ext_add(old_inds[k], 1u);
+
+    int rc = 0;
+    if (old_icnt > 0) {
+        rc = afs_commit();
+        if (rc == 0) {
+            for (uint32_t k = 0; k < old_icnt; k++) {
+                v7_ind_dirty_drop(old_inds[k]);
+                free_ext_add(old_inds[k], 1u);
+            }
         }
+    } else {
+        if (alloc_req > extra) s_prealloc_slot = i;
+        s_meta_dirty = 1;
+        s_deferred_writes++;
+        if (v7_should_flush()) rc = afs_commit();
     }
     kfree(comb); kfree(add_exts); kfree(old_exts);
     if (old_inds) kfree(old_inds);
@@ -2987,13 +3549,16 @@ int afs_truncate_handle(void *h, uint32_t new_size) {
     }
 
     uint32_t need_secs = (new_size + 511u) / 512u;
+    if (s_prealloc_slot == i) s_prealloc_slot = -1;
+    else if (s_prealloc_slot >= 0) v7_trim_prealloc();
+
     if (s_ver == 6) {
         uint32_t old_secs = v6_file_secs(&H.files[i]);
         if (need_secs == 0) need_secs = 1;
         if (need_secs < old_secs)
             free_ext_add(H.files[i].lba + need_secs, old_secs - need_secs);
         H.files[i].size = new_size;
-        return v6_commit();
+        return afs_commit();
     }
 
     afs_v7_inode_t *in = v7_inode((uint32_t)i);
@@ -3006,7 +3571,7 @@ int afs_truncate_handle(void *h, uint32_t new_size) {
         }
         in->size = new_size;
         v7_mark_dirty((uint32_t)i);
-        return v7_commit();
+        return afs_commit();
     }
 
     afs_ext_t *exts = 0; uint32_t ecnt = 0;
@@ -3037,7 +3602,7 @@ int afs_truncate_handle(void *h, uint32_t new_size) {
     }
     in->size = new_size;
     v7_mark_dirty((uint32_t)i);
-    int rc = v7_commit();
+    int rc = afs_commit();
     if (rc == 0) {
         if (trim_cnt > 0) free_ext_add(trim_lba, trim_cnt);
         for (uint32_t k = keep; k < ecnt; k++)
@@ -3083,7 +3648,7 @@ static uint32_t read_extent_slice(uint32_t ext_lba, uint32_t ext_secs,
     }
     while (n - done >= 512u) {
         uint32_t secs = (n - done) / 512u;
-        if (secs > 512u) secs = 512u;
+        if (secs > 2048u) secs = 2048u;
         if (storage_read(ext_lba + pos / 512u, secs, dst + done) != 0) break;
         uint32_t bytes = secs * 512u;
         done += bytes;
@@ -3124,8 +3689,20 @@ uint32_t afs_read_at(void *h, void *buf, uint32_t size, uint32_t off) {
                                  off, (uint8_t *)buf, n);
     }
 
+    afs_ext_t lexts[AFS_V7_INLINE_EXTS];
     afs_ext_t *exts = 0; uint32_t ecnt = 0;
-    if (v7_collect_extents(in, &exts, &ecnt, 0, 0) != 0) return 0;
+    int dyn_exts = 0;
+    if (in->ext_count <= AFS_V7_INLINE_EXTS && in->ext_ind_lba == 0) {
+        ecnt = in->ext_count;
+        for (uint32_t e = 0; e < ecnt; e++) {
+            lexts[e].start = in->extents[e].lba;
+            lexts[e].count = in->extents[e].sectors;
+        }
+        exts = lexts;
+    } else {
+        if (v7_collect_extents(in, &exts, &ecnt, 0, 0) != 0) return 0;
+        dyn_exts = 1;
+    }
 
     uint8_t *p = (uint8_t *)buf;
     uint32_t done = 0;
@@ -3142,7 +3719,7 @@ uint32_t afs_read_at(void *h, void *buf, uint32_t size, uint32_t off) {
         }
         cur_byte += elen;
     }
-    kfree(exts);
+    if (dyn_exts) kfree(exts);
     return done;
 }
 
@@ -3177,10 +3754,14 @@ int afs_remove(const char *name) {
     }
     if (!perm_ok(fuid, fgid, fmode, AFS_W)) return -1;
 
+    if (s_prealloc_slot == i) s_prealloc_slot = -1;
+    else if (s_prealloc_slot >= 0) v7_trim_prealloc();
+
     char old_tok[AFS_NAME_MAX];
     const char *raw_nm = slot_name((uint32_t)i);
     int was_long = is_ln_token(raw_nm);
     if (was_long) cpy(old_tok, raw_nm);
+    raw_ht_remove((uint32_t)i, raw_nm);
 
     if (s_ver == 6) {
         uint32_t old_lba = H.files[i].lba;
@@ -3194,7 +3775,9 @@ int afs_remove(const char *name) {
         afs_v7_inode_t *in = v7_inode((uint32_t)i);
         v7_free_inode_extents(in);
         zero_mem(in, sizeof(*in));
-        s_v7_chunk_used[(uint32_t)i >> 8]--;
+        uint32_t ch = (uint32_t)i >> 8;
+        s_v7_chunk_used[ch]--;
+        if (ch < s_v7_first_free_chunk) s_v7_first_free_chunk = ch;
         v7_mark_dirty((uint32_t)i);
         slot_bump_gen((uint32_t)i);
         meta_dec_count();
@@ -3202,7 +3785,7 @@ int afs_remove(const char *name) {
 
     if (was_long) {
         ln_remove_token(old_tok);
-        (void)ln_persist_no_commit();
+        s_ln_dirty = 1;
     }
     afs_commit();
     return 0;
@@ -3263,8 +3846,12 @@ int afs_chmod(const char *path, uint32_t mode) {
     uint32_t uid, gid, oldm;
     slot_get_perm((uint32_t)i, &uid, &gid, &oldm);
     if (s_uid != 0 && s_uid != uid) return -1;
-    slot_set_perm_owner((uint32_t)i, uid, gid, mode & 07777u);
-    afs_commit();
+    uint32_t nm = mode & 07777u;
+    if (oldm == nm) return 0;
+    slot_set_perm_owner((uint32_t)i, uid, gid, nm);
+    s_meta_dirty = 1;
+    s_deferred_writes++;
+    if (v7_should_flush()) afs_commit();
     return 0;
 }
 
@@ -3276,8 +3863,11 @@ int afs_chown(const char *path, int uid, int gid) {
     if (s_uid != 0) return -1;
     uint32_t ouid, ogid, omode;
     slot_get_perm((uint32_t)i, &ouid, &ogid, &omode);
+    if (ouid == (uint32_t)uid && ogid == (uint32_t)gid) return 0;
     slot_set_perm_owner((uint32_t)i, (uint32_t)uid, (uint32_t)gid, omode);
-    afs_commit();
+    s_meta_dirty = 1;
+    s_deferred_writes++;
+    if (v7_should_flush()) afs_commit();
     return 0;
 }
 
@@ -3358,6 +3948,7 @@ int afs_perm_selftest(void) {
 int afs_fsck(int fix, int *problems, int *fixed) {
     if (!mounted) afs_mount();
     if (!mounted) return -1;
+    afs_flush();
     int prob = 0, fixd = 0;
     uint32_t data_start = afs_data_start();
     uint32_t max_end = data_start;
@@ -3458,6 +4049,7 @@ int afs_fsck(int fix, int *problems, int *fixed) {
 
     if (fix && prob) {
         afs_commit();
+        raw_ht_rebuild();
         free_ext_rebuild();
     }
     if (problems) *problems = prob;
@@ -3470,6 +4062,7 @@ int afs_fsck(int fix, int *problems, int *fixed) {
 int afs_reclaim_selftest(void) {
     if (!mounted) afs_mount();
     if (!mounted) return -1;
+    afs_flush();
     afs_set_subject(0, 0);
 
     afs_reclaim_stats_t st0;
@@ -3722,6 +4315,7 @@ int afs_journal_selftest(void) {
     afs_set_subject(0, 0);
     afs_remove("afs_jrn_test");
     afs_remove("afs_jrn_replay");
+    afs_flush();
 
     uint32_t saved_count = meta_count();
     uint32_t saved_dn = meta_data_next();
@@ -3759,6 +4353,7 @@ int afs_journal_selftest(void) {
                 storage_flush();
                 v6_hdr_load_at(s_base, H.hdr_sectors);
                 journal_replay();
+                raw_ht_rebuild();
                 ok = (find_idx("afs_jrn_replay") >= 0);
             }
         }
@@ -3771,6 +4366,7 @@ int afs_journal_selftest(void) {
         }
         H.count = saved_count; H.data_next = saved_dn;
         v6_commit();
+        raw_ht_rebuild();
     } else {
         uint32_t idx = 0;
         if (alloc_slot_internal(0, &idx) != 0) { afs_remove("afs_jrn_test"); return -5; }
@@ -3814,6 +4410,7 @@ int afs_journal_selftest(void) {
                 storage_read(s_v7_chunk_lba[c] + sec_in_c, 1,
                              (uint8_t *)s_v7_chunks[c]->inodes + (size_t)sec_in_c * 512u);
                 if (in->used) s_v7_chunk_used[c]++;
+                raw_ht_rebuild();
                 ok = (find_idx("afs_jrn_replay") >= 0);
             }
         }
@@ -3822,6 +4419,7 @@ int afs_journal_selftest(void) {
         s_v7_sb.count = saved_count;
         s_v7_sb.data_next = saved_dn;
         v7_commit();
+        raw_ht_rebuild();
     }
     free_ext_rebuild();
 
@@ -3989,6 +4587,21 @@ int afs_count_dir(const char *path) {
     int pl = dir_prefix(path, p, sizeof(p));
     if (pl <= 0) return 0;
     int c = 0;
+    if (s_ver == 7) {
+        for (uint32_t ch = 0; ch < s_v7_sb.num_chunks; ch++) {
+            if (s_v7_chunk_used[ch] == 0 || !s_v7_chunks[ch]) continue;
+            uint32_t base = ch * AFS_V7_CHUNK_ENTRIES;
+            for (uint32_t k = 0; k < AFS_V7_CHUNK_ENTRIES; k++) {
+                uint32_t i = base + k;
+                if (!s_v7_chunks[ch]->inodes[k].used) continue;
+                if (seq(s_v7_chunks[ch]->inodes[k].name, AFS_LONGNAME_FILE)) continue;
+                const char *nm = entry_full_name(i);
+                if (!pref_match(nm, p, pl)) continue;
+                if (direct_child(nm + pl)) c++;
+            }
+        }
+        return c;
+    }
     uint32_t cap = slot_capacity();
     for (uint32_t i = 0; i < cap; i++) {
         if (!slot_used(i)) continue;
@@ -4007,6 +4620,32 @@ int afs_list_dir(const char *path, int idx, char *out, int cap, int *is_dir) {
     int pl = dir_prefix(path, p, sizeof(p));
     if (pl <= 0) return -1;
     int c = 0;
+    if (s_ver == 7) {
+        for (uint32_t ch = 0; ch < s_v7_sb.num_chunks; ch++) {
+            if (s_v7_chunk_used[ch] == 0 || !s_v7_chunks[ch]) continue;
+            uint32_t base = ch * AFS_V7_CHUNK_ENTRIES;
+            for (uint32_t k = 0; k < AFS_V7_CHUNK_ENTRIES; k++) {
+                uint32_t i = base + k;
+                if (!s_v7_chunks[ch]->inodes[k].used) continue;
+                if (seq(s_v7_chunks[ch]->inodes[k].name, AFS_LONGNAME_FILE)) continue;
+                const char *nm = entry_full_name(i);
+                if (!pref_match(nm, p, pl)) continue;
+                const char *rest = nm + pl;
+                if (!direct_child(rest)) continue;
+                if (c == idx) {
+                    int rl = 0; while (rest[rl]) rl++;
+                    int isd = (rl > 0 && rest[rl - 1] == '/');
+                    int copy = isd ? rl - 1 : rl;
+                    if (copy > cap - 1) copy = cap - 1;
+                    if (out) { for (int m = 0; m < copy; m++) out[m] = rest[m]; out[copy] = 0; }
+                    if (is_dir) *is_dir = isd;
+                    return 0;
+                }
+                c++;
+            }
+        }
+        return -1;
+    }
     uint32_t scap = slot_capacity();
     for (uint32_t i = 0; i < scap; i++) {
         if (!slot_used(i)) continue;

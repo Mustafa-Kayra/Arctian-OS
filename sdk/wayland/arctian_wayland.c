@@ -188,7 +188,8 @@ struct wl_surface {
     int32_t          pending_dx;
     int32_t          pending_dy;
     int              has_damage;
-    int32_t          dmg_x, dmg_y, dmg_w, dmg_h;
+    int              has_committed_buf;
+    int32_t          dmg_x0, dmg_y0, dmg_x1, dmg_y1;
     int32_t          buffer_scale;
     uint32_t         frame_cbs[WL_MAX_FRAME_CBS];
     size_t           frame_cb_count;
@@ -1105,7 +1106,8 @@ static xdg_toplevel_t *find_target_toplevel(wl_client_t *c, wl_surface_t *surf,
     return NULL;
 }
 
-static int ensure_toplevel_window(xdg_toplevel_t *tl, uint32_t w, uint32_t h) {
+static int ensure_toplevel_window(xdg_toplevel_t *tl, uint32_t w, uint32_t h, int *out_fresh) {
+    if (out_fresh) *out_fresh = 0;
     if (w == 0 || h == 0 || w > 4096u || h > 4096u) return -1;
 
     if (g_comp.headless) {
@@ -1115,6 +1117,7 @@ static int ensure_toplevel_window(xdg_toplevel_t *tl, uint32_t w, uint32_t h) {
             tl->fb = nfb;
             tl->win_w = w;
             tl->win_h = h;
+            if (out_fresh) *out_fresh = 1;
         }
         return 0;
     }
@@ -1133,6 +1136,7 @@ static int ensure_toplevel_window(xdg_toplevel_t *tl, uint32_t w, uint32_t h) {
         tl->fb = fb;
         tl->win_w = w;
         tl->win_h = h;
+        if (out_fresh) *out_fresh = 1;
         return 0;
     }
 
@@ -1147,6 +1151,7 @@ static int ensure_toplevel_window(xdg_toplevel_t *tl, uint32_t w, uint32_t h) {
         tl->fb = fb;
         tl->win_w = w;
         tl->win_h = h;
+        if (out_fresh) *out_fresh = 1;
     }
     return 0;
 }
@@ -1154,6 +1159,8 @@ static int ensure_toplevel_window(xdg_toplevel_t *tl, uint32_t w, uint32_t h) {
 static void blit_shm_to_fb(const wl_buffer_t *buf, uint32_t *dst_fb,
                            uint32_t dst_w, uint32_t dst_h,
                            int32_t off_x, int32_t off_y,
+                           int32_t dmg_x0, int32_t dmg_y0,
+                           int32_t dmg_x1, int32_t dmg_y1,
                            int32_t *out_px, int32_t *out_py,
                            int32_t *out_pw, int32_t *out_ph) {
     if (!buf || !buf->pool || !buf->pool->map || !dst_fb) return;
@@ -1162,42 +1169,81 @@ static void blit_shm_to_fb(const wl_buffer_t *buf, uint32_t *dst_fb,
     size_t req_bytes = (size_t)buf->offset + (size_t)buf->height * (size_t)buf->stride;
     if (req_bytes > buf->pool->size) return;
 
-    int32_t x0 = off_x < 0 ? 0 : off_x;
-    int32_t y0 = off_y < 0 ? 0 : off_y;
-    int32_t x1 = off_x + buf->width;
-    int32_t y1 = off_y + buf->height;
-    if (x1 > (int32_t)dst_w) x1 = (int32_t)dst_w;
-    if (y1 > (int32_t)dst_h) y1 = (int32_t)dst_h;
-    if (x1 <= x0 || y1 <= y0) return;
+    if (dmg_x0 < 0) dmg_x0 = 0;
+    if (dmg_y0 < 0) dmg_y0 = 0;
+    if (dmg_x1 > buf->width) dmg_x1 = buf->width;
+    if (dmg_y1 > buf->height) dmg_y1 = buf->height;
+    if (dmg_x1 <= dmg_x0 || dmg_y1 <= dmg_y0) return;
+
+    int64_t x0_64 = (int64_t)off_x + (int64_t)dmg_x0;
+    int64_t y0_64 = (int64_t)off_y + (int64_t)dmg_y0;
+    int64_t x1_64 = (int64_t)off_x + (int64_t)dmg_x1;
+    int64_t y1_64 = (int64_t)off_y + (int64_t)dmg_y1;
+    if (x0_64 < 0) x0_64 = 0;
+    if (y0_64 < 0) y0_64 = 0;
+    if (x1_64 > (int64_t)dst_w) x1_64 = (int64_t)dst_w;
+    if (y1_64 > (int64_t)dst_h) y1_64 = (int64_t)dst_h;
+    if (x1_64 <= x0_64 || y1_64 <= y0_64) return;
+
+    int32_t x0 = (int32_t)x0_64;
+    int32_t y0 = (int32_t)y0_64;
+    int32_t x1 = (int32_t)x1_64;
+    int32_t y1 = (int32_t)y1_64;
+    int32_t count = x1 - x0;
+    int32_t sx_start = x0 - off_x;
 
     const uint8_t *src_base = (const uint8_t *)buf->pool->map + buf->offset;
     int force_opaque = (buf->format == WL_SHM_FORMAT_XRGB8888);
 
-    for (int32_t dy = y0; dy < y1; dy++) {
-        int32_t sy = dy - off_y;
-        const uint32_t *srow = (const uint32_t *)(const void *)(src_base + (size_t)sy * (size_t)buf->stride);
-        uint32_t *drow = dst_fb + (size_t)dy * (size_t)dst_w;
-        int32_t sx_start = x0 - off_x;
-        int32_t count = x1 - x0;
-        if (force_opaque) {
-            for (int32_t i = 0; i < count; i++) {
-                drow[x0 + i] = srow[sx_start + i] | 0xFF000000u;
+    if (!force_opaque && x0 == 0 && count == (int32_t)dst_w &&
+        sx_start == 0 && (size_t)buf->stride == (size_t)dst_w * 4u) {
+        const uint8_t *s0 = src_base + (size_t)(y0 - off_y) * (size_t)buf->stride;
+        memcpy(dst_fb + (size_t)y0 * (size_t)dst_w, s0,
+               (size_t)(y1 - y0) * (size_t)dst_w * 4u);
+    } else {
+        for (int32_t dy = y0; dy < y1; dy++) {
+            int32_t sy = dy - off_y;
+            const uint32_t *srow = (const uint32_t *)(const void *)(src_base + (size_t)sy * (size_t)buf->stride);
+            uint32_t *drow = dst_fb + (size_t)dy * (size_t)dst_w;
+            if (force_opaque) {
+                const uint32_t *sp = srow + sx_start;
+                uint32_t *dp = drow + x0;
+                int32_t n = count;
+                if (n > 0 && (((uintptr_t)dp & 7u) != 0)) {
+                    *dp++ = *sp++ | 0xFF000000u;
+                    n--;
+                }
+                while (n >= 2) {
+                    uint64_t v;
+                    memcpy(&v, sp, 8);
+                    v |= 0xFF000000FF000000ULL;
+                    memcpy(dp, &v, 8);
+                    sp += 2;
+                    dp += 2;
+                    n -= 2;
+                }
+                if (n > 0) {
+                    *dp = *sp | 0xFF000000u;
+                }
+            } else {
+                memcpy(drow + x0, srow + sx_start, (size_t)count * 4u);
             }
-        } else {
-            memcpy(drow + x0, srow + sx_start, (size_t)count * 4u);
         }
     }
 
     *out_px = x0;
     *out_py = y0;
-    *out_pw = x1 - x0;
+    *out_pw = count;
     *out_ph = y1 - y0;
 }
 
 static void surface_commit(wl_client_t *c, wl_surface_t *surf) {
+    int attached = surf->pending_attach;
     if (surf->pending_attach) {
         surf->current_buffer_id = surf->pending_buffer_id;
         surf->pending_attach = 0;
+        if (surf->current_buffer_id == 0)
+            surf->has_committed_buf = 0;
     }
 
     if (surf->xdg && !surf->xdg->initial_configure_sent) {
@@ -1221,28 +1267,34 @@ static void surface_commit(wl_client_t *c, wl_surface_t *surf) {
             xdg_toplevel_t *tl = find_target_toplevel(c, surf, &ox, &oy);
             if (tl) {
                 int ok = 0;
+                int fresh_fb = 0;
                 if (surf->xdg && surf->xdg->toplevel == tl) {
-                    ok = (ensure_toplevel_window(tl, (uint32_t)buf->width, (uint32_t)buf->height) == 0);
+                    ok = (ensure_toplevel_window(tl, (uint32_t)buf->width, (uint32_t)buf->height, &fresh_fb) == 0);
                 } else {
                     ok = (tl->fb != NULL);
                 }
                 if (ok) {
-                    int32_t px = 0, py = 0, pw = 0, ph = 0;
-                    blit_shm_to_fb(buf, tl->fb, tl->win_w, tl->win_h, ox, oy, &px, &py, &pw, &ph);
-                    if (pw > 0 && ph > 0 && !g_comp.headless && tl->win_fd >= 0) {
-                        if (surf->has_damage && ox == 0 && oy == 0 && surf->dmg_w > 0 && surf->dmg_h > 0) {
-                            int32_t dx = surf->dmg_x < 0 ? 0 : surf->dmg_x;
-                            int32_t dy = surf->dmg_y < 0 ? 0 : surf->dmg_y;
-                            int32_t dw = surf->dmg_w;
-                            int32_t dh = surf->dmg_h;
-                            if (dx + dw > (int32_t)tl->win_w) dw = (int32_t)tl->win_w - dx;
-                            if (dy + dh > (int32_t)tl->win_h) dh = (int32_t)tl->win_h - dy;
-                            if (dw > 0 && dh > 0) {
-                                px = dx; py = dy; pw = dw; ph = dh;
-                            }
-                        }
-                        arctian_gfx_present(tl->win_fd, px, py, pw, ph);
+                    int32_t bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
+                    if (fresh_fb || (attached && !surf->has_committed_buf && !surf->has_damage)) {
+                        bx0 = 0;
+                        by0 = 0;
+                        bx1 = buf->width;
+                        by1 = buf->height;
+                    } else if (surf->has_damage) {
+                        bx0 = surf->dmg_x0;
+                        by0 = surf->dmg_y0;
+                        bx1 = surf->dmg_x1;
+                        by1 = surf->dmg_y1;
                     }
+                    if (bx1 > bx0 && by1 > by0) {
+                        int32_t px = 0, py = 0, pw = 0, ph = 0;
+                        blit_shm_to_fb(buf, tl->fb, tl->win_w, tl->win_h, ox, oy,
+                                       bx0, by0, bx1, by1, &px, &py, &pw, &ph);
+                        if (pw > 0 && ph > 0 && !g_comp.headless && tl->win_fd >= 0) {
+                            arctian_gfx_present(tl->win_fd, px, py, pw, ph);
+                        }
+                    }
+                    surf->has_committed_buf = 1;
                 }
                 if (!surf->entered_output && c->output_count > 0) {
                     wl_msg_builder_t eb;
@@ -1350,20 +1402,28 @@ static void handle_surface_req(wl_client_t *c, wl_obj_t *o, uint16_t op, wl_read
         case 9u: { /* damage_buffer(x, y, w, h) */
             int32_t x = rd_i32(r), y = rd_i32(r), w = rd_i32(r), h = rd_i32(r);
             if (!r->err && w > 0 && h > 0) {
-                if (!s->has_damage) {
-                    s->dmg_x = x; s->dmg_y = y; s->dmg_w = w; s->dmg_h = h;
-                    s->has_damage = 1;
-                } else {
-                    int32_t x1 = s->dmg_x + s->dmg_w;
-                    int32_t y1 = s->dmg_y + s->dmg_h;
-                    int32_t nx1 = x + w;
-                    int32_t ny1 = y + h;
-                    if (x < s->dmg_x) s->dmg_x = x;
-                    if (y < s->dmg_y) s->dmg_y = y;
-                    if (nx1 > x1) x1 = nx1;
-                    if (ny1 > y1) y1 = ny1;
-                    s->dmg_w = x1 - s->dmg_x;
-                    s->dmg_h = y1 - s->dmg_y;
+                int64_t scale = (op == 2u && s->buffer_scale > 1) ? (int64_t)s->buffer_scale : 1;
+                int64_t x0 = (int64_t)x * scale;
+                int64_t y0 = (int64_t)y * scale;
+                int64_t x1 = ((int64_t)x + (int64_t)w) * scale;
+                int64_t y1 = ((int64_t)y + (int64_t)h) * scale;
+                if (x0 < 0) x0 = 0;
+                if (y0 < 0) y0 = 0;
+                if (x1 > 0x7FFFFFFFLL) x1 = 0x7FFFFFFFLL;
+                if (y1 > 0x7FFFFFFFLL) y1 = 0x7FFFFFFFLL;
+                if (x1 > x0 && y1 > y0) {
+                    if (!s->has_damage) {
+                        s->dmg_x0 = (int32_t)x0;
+                        s->dmg_y0 = (int32_t)y0;
+                        s->dmg_x1 = (int32_t)x1;
+                        s->dmg_y1 = (int32_t)y1;
+                        s->has_damage = 1;
+                    } else {
+                        if ((int32_t)x0 < s->dmg_x0) s->dmg_x0 = (int32_t)x0;
+                        if ((int32_t)y0 < s->dmg_y0) s->dmg_y0 = (int32_t)y0;
+                        if ((int32_t)x1 > s->dmg_x1) s->dmg_x1 = (int32_t)x1;
+                        if ((int32_t)y1 > s->dmg_y1) s->dmg_y1 = (int32_t)y1;
+                    }
                 }
             }
             break;

@@ -10,6 +10,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,12 +24,13 @@
 #include "mbedtls/error.h"
 #include "mbedtls/net_sockets.h"
 #include "mbedtls/ssl.h"
+#include "mbedtls/ssl_ciphersuites.h"
 #include "mbedtls/x509_crt.h"
 
 #define FETCH_VERSION "1.0.0"
 #define MAX_REDIRECTS 5
 #define HDR_BUF_SIZE  16384
-#define IO_BUF_SIZE   8192
+#define IO_BUF_SIZE   65536
 
 typedef struct {
     int is_https;
@@ -44,6 +46,9 @@ typedef struct {
     const unsigned char *pre_buf;
     size_t pre_len;
     size_t pre_pos;
+    int nonblock;
+    int eof;
+    int pending_err;
 } transport_t;
 
 static void print_usage(const char *prog) {
@@ -216,24 +221,63 @@ static int transport_write_all(transport_t *t, const unsigned char *buf, size_t 
     return 0;
 }
 
-static int transport_read_raw(transport_t *t, unsigned char *buf, size_t len) {
+static int transport_wait(int fd, short events, int timeout_ms) {
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = events;
+    pfd.revents = 0;
     while (1) {
-        int ret;
-        if (t->is_https) {
-            ret = mbedtls_ssl_read(t->ssl, buf, len);
-            if (ret == MBEDTLS_ERR_SSL_WANT_READ ||
-                ret == MBEDTLS_ERR_SSL_WANT_WRITE ||
-                ret == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
-                continue;
-            }
-            if (ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
-                return 0;
-            }
-        } else {
-            ret = mbedtls_net_recv(t->net, buf, len);
-            if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
-                continue;
-            }
+        int r = poll(&pfd, 1, timeout_ms);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        return r;
+    }
+}
+
+static void transport_enable_nonblock(transport_t *t) {
+    if (!t->nonblock && t->net && t->net->fd >= 0) {
+        if (mbedtls_net_set_nonblock(t->net) == 0) {
+            t->nonblock = 1;
+        }
+    }
+}
+
+static int transport_recv_step(transport_t *t, unsigned char *buf, size_t len) {
+    return t->is_https
+        ? mbedtls_ssl_read(t->ssl, buf, len)
+        : mbedtls_net_recv(t->net, buf, len);
+}
+
+static int transport_wait_ssl_err(transport_t *t, int err) {
+    short ev = (err == MBEDTLS_ERR_SSL_WANT_WRITE) ? POLLOUT : POLLIN;
+    int pr = transport_wait(t->net->fd, ev, 30000);
+    if (pr <= 0) {
+        return pr == 0 ? MBEDTLS_ERR_SSL_TIMEOUT : MBEDTLS_ERR_NET_RECV_FAILED;
+    }
+    return 0;
+}
+
+static int transport_read_raw(transport_t *t, unsigned char *buf, size_t len) {
+    if (t->eof) return 0;
+    if (t->pending_err < 0) {
+        int err = t->pending_err;
+        t->pending_err = 0;
+        return err;
+    }
+    while (1) {
+        int ret = transport_recv_step(t, buf, len);
+        if (ret == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+            continue;
+        }
+        if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            int werr = transport_wait_ssl_err(t, ret);
+            if (werr != 0) return werr;
+            continue;
+        }
+        if (ret == 0 || (t->is_https && ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY)) {
+            t->eof = 1;
+            return 0;
         }
         return ret;
     }
@@ -248,6 +292,61 @@ static int transport_read(transport_t *t, unsigned char *buf, size_t len) {
         return (int)take;
     }
     return transport_read_raw(t, buf, len);
+}
+
+/* Drain up to len bytes (e.g. 64 KiB) from mbedtls_ssl_read() / socket until
+ * full, EOF, or WANT_READ to minimize user/kernel syscall round-trips. */
+static int transport_read_drain(transport_t *t, unsigned char *buf, size_t len) {
+    size_t got = 0;
+
+    if (t->pre_pos < t->pre_len) {
+        size_t avail = t->pre_len - t->pre_pos;
+        size_t take = avail < len ? avail : len;
+        memcpy(buf, t->pre_buf + t->pre_pos, take);
+        t->pre_pos += take;
+        got += take;
+    }
+    if (got == len || t->eof) {
+        return (int)got;
+    }
+    if (t->pending_err < 0) {
+        if (got > 0) return (int)got;
+        int err = t->pending_err;
+        t->pending_err = 0;
+        return err;
+    }
+
+    transport_enable_nonblock(t);
+
+    while (got < len) {
+        int ret = transport_recv_step(t, buf + got, len - got);
+        if (ret > 0) {
+            got += (size_t)ret;
+            continue;
+        }
+        if (ret == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+            continue;
+        }
+        if (ret == 0 || (t->is_https && ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY)) {
+            t->eof = 1;
+            break;
+        }
+        if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            if (got > 0) {
+                break;
+            }
+            int werr = transport_wait_ssl_err(t, ret);
+            if (werr != 0) return werr;
+            continue;
+        }
+        if (got > 0) {
+            t->pending_err = ret;
+            break;
+        }
+        return ret;
+    }
+
+    return (int)got;
 }
 
 static int transport_read_byte(transport_t *t, unsigned char *ch) {
@@ -290,6 +389,12 @@ static int load_ca_certs(mbedtls_x509_crt *cacert) {
     return -1;
 }
 
+static long long fetch_now_ms(void) {
+    struct timeval tv;
+    if (gettimeofday(&tv, NULL) != 0) return 0;
+    return (long long)tv.tv_sec * 1000LL + (long long)(tv.tv_usec / 1000);
+}
+
 static void print_progress(long long downloaded, long long total, int final) {
     if (total > 0) {
         int pct = (int)((downloaded * 100LL) / total);
@@ -304,11 +409,23 @@ static void print_progress(long long downloaded, long long total, int final) {
     fflush(stderr);
 }
 
+static void maybe_print_progress(long long downloaded, long long total,
+                                 long long *last_ms, long long *last_bytes) {
+    long long cur_ms = fetch_now_ms();
+    if ((cur_ms > 0 && (cur_ms - *last_ms) >= 250) ||
+        (cur_ms <= 0 && (downloaded - *last_bytes) >= 524288)) {
+        print_progress(downloaded, total, 0);
+        *last_ms = cur_ms;
+        *last_bytes = downloaded;
+    }
+}
+
 static int stream_chunked(transport_t *t, FILE *out_fp) {
     unsigned char buf[IO_BUF_SIZE];
     char line[128];
     long long total_written = 0;
-    long long next_report = 65536;
+    long long last_report_ms = fetch_now_ms();
+    long long last_report_bytes = 0;
 
     while (1) {
         if (transport_read_line(t, line, sizeof(line)) < 0) {
@@ -337,7 +454,7 @@ static int stream_chunked(transport_t *t, FILE *out_fp) {
         unsigned long long rem = chunk_sz;
         while (rem > 0) {
             size_t want = rem > sizeof(buf) ? sizeof(buf) : (size_t)rem;
-            int r = transport_read(t, buf, want);
+            int r = transport_read_drain(t, buf, want);
             if (r <= 0) {
                 fprintf(stderr, "\n[fetch] Chunked veri okunurken baglanti kesildi.\n");
                 return -1;
@@ -348,10 +465,7 @@ static int stream_chunked(transport_t *t, FILE *out_fp) {
             }
             rem -= (unsigned long long)r;
             total_written += r;
-            if (total_written >= next_report) {
-                print_progress(total_written, -1, 0);
-                next_report = total_written + 65536;
-            }
+            maybe_print_progress(total_written, -1, &last_report_ms, &last_report_bytes);
         }
         /* Chunk sonundaki \r\n */
         if (transport_read_line(t, line, sizeof(line)) < 0) {
@@ -364,7 +478,8 @@ static int stream_chunked(transport_t *t, FILE *out_fp) {
 static int stream_plain(transport_t *t, FILE *out_fp, long long content_length) {
     unsigned char buf[IO_BUF_SIZE];
     long long total_written = 0;
-    long long next_report = 65536;
+    long long last_report_ms = fetch_now_ms();
+    long long last_report_bytes = 0;
 
     while (content_length < 0 || total_written < content_length) {
         size_t want = sizeof(buf);
@@ -372,7 +487,7 @@ static int stream_plain(transport_t *t, FILE *out_fp, long long content_length) 
             long long rem = content_length - total_written;
             if (rem < (long long)want) want = (size_t)rem;
         }
-        int r = transport_read(t, buf, want);
+        int r = transport_read_drain(t, buf, want);
         if (r == 0) {
             break;
         }
@@ -385,10 +500,7 @@ static int stream_plain(transport_t *t, FILE *out_fp, long long content_length) 
             return -1;
         }
         total_written += r;
-        if (total_written >= next_report) {
-            print_progress(total_written, content_length, 0);
-            next_report = total_written + 65536;
-        }
+        maybe_print_progress(total_written, content_length, &last_report_ms, &last_report_bytes);
     }
 
     if (content_length >= 0 && total_written < content_length) {
@@ -600,6 +712,29 @@ int main(int argc, char *argv[]) {
             }
             mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &ctr_drbg);
 
+            /* Prioritize ChaCha20-Poly1305 first (fast in software / QEMU TCG
+             * without AES-NI, and matches native AES-NI servers). */
+            static const int fetch_ciphersuites[] = {
+                MBEDTLS_TLS1_3_CHACHA20_POLY1305_SHA256,
+                MBEDTLS_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                MBEDTLS_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+                MBEDTLS_TLS1_3_AES_128_GCM_SHA256,
+                MBEDTLS_TLS1_3_AES_256_GCM_SHA384,
+                MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256,
+                MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256,
+                MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
+                MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+                MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+                MBEDTLS_TLS_RSA_WITH_AES_128_GCM_SHA256,
+                MBEDTLS_TLS_RSA_WITH_AES_256_GCM_SHA384,
+                0
+            };
+            mbedtls_ssl_conf_ciphersuites(&conf, fetch_ciphersuites);
+
             ret = mbedtls_ssl_setup(&ssl, &conf);
             if (ret != 0) {
                 print_mbedtls_err("SSL setup hatasi", ret);
@@ -734,6 +869,7 @@ int main(int argc, char *argv[]) {
                 fprintf(stderr, "[fetch] Dosya acilamadi (%s): %s\n", out_path, strerror(errno));
                 goto cleanup_conn;
             }
+            (void)setvbuf(out_fp, NULL, _IOFBF, IO_BUF_SIZE);
             close_out = 1;
         }
 
@@ -760,6 +896,7 @@ int main(int argc, char *argv[]) {
         }
 
 cleanup_conn:
+        if (tr.nonblock) (void)mbedtls_net_set_block(&net);
         if (u.is_https) (void)mbedtls_ssl_close_notify(&ssl);
         mbedtls_ssl_free(&ssl);
         mbedtls_ssl_config_free(&conf);

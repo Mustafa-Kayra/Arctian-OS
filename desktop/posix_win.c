@@ -9,6 +9,16 @@
 #include "posix_gfx.h"
 #include <string.h>
 
+#define PW_MAX_DIRTY_RECTS 8
+
+typedef struct {
+    int32_t x0;
+    int32_t y0;
+    int32_t x1;
+    int32_t y1;
+    uint8_t shm_dirty;
+} pw_dirty_rect_t;
+
 typedef struct {
     int       used;
     int       win_id;
@@ -25,10 +35,13 @@ typedef struct {
     int       grab_released;
     int       dirty_pending;
     int       shm_dirty;
+    int       dirty_count;
+    int       dirty_overflow;
     int32_t   dirty_x0;
     int32_t   dirty_y0;
     int32_t   dirty_x1;
     int32_t   dirty_y1;
+    pw_dirty_rect_t dirty_rects[PW_MAX_DIRTY_RECTS];
     uint64_t  last_blit_ms;
 } posix_win_t;
 
@@ -288,6 +301,8 @@ static void pw_relayout(lv_obj_t *obj) {
     pw->h = new_h;
     pw->dirty_pending = 0;
     pw->shm_dirty = 0;
+    pw->dirty_count = 0;
+    pw->dirty_overflow = 0;
     if (old_buf && g_asi->mem->free) g_asi->mem->free(old_buf);
     lv_obj_update_layout(pw->cv);
     lv_obj_invalidate(pw->cv);
@@ -353,6 +368,8 @@ static void pw_win_del_cb(lv_event_t *e) {
     pw->grab_released = 0;
     pw->dirty_pending = 0;
     pw->shm_dirty = 0;
+    pw->dirty_count = 0;
+    pw->dirty_overflow = 0;
     pw->last_blit_ms = 0;
     if (b && g_asi && g_asi->mem && g_asi->mem->free)
         g_asi->mem->free(b);
@@ -455,10 +472,126 @@ static void *pw_on_open(int win_id, const char *title, uint32_t w, uint32_t h) {
     return pw;
 }
 
+static void pw_dirty_add(posix_win_t *pw, int32_t x0, int32_t y0,
+                         int32_t x1, int32_t y1, int shm_dirty) {
+    if (!pw->dirty_pending) {
+        pw->dirty_x0 = x0;
+        pw->dirty_y0 = y0;
+        pw->dirty_x1 = x1;
+        pw->dirty_y1 = y1;
+        pw->dirty_pending = 1;
+        pw->dirty_count = 0;
+        pw->dirty_overflow = 0;
+    } else {
+        if (x0 < pw->dirty_x0) pw->dirty_x0 = x0;
+        if (y0 < pw->dirty_y0) pw->dirty_y0 = y0;
+        if (x1 > pw->dirty_x1) pw->dirty_x1 = x1;
+        if (y1 > pw->dirty_y1) pw->dirty_y1 = y1;
+    }
+    if (shm_dirty) pw->shm_dirty = 1;
+    if (pw->dirty_overflow) return;
+
+    int64_t new_area = (int64_t)(x1 - x0 + 1) * (int64_t)(y1 - y0 + 1);
+    for (int i = 0; i < pw->dirty_count; i++) {
+        pw_dirty_rect_t *r = &pw->dirty_rects[i];
+        if (x0 >= r->x0 && x1 <= r->x1 && y0 >= r->y0 && y1 <= r->y1) {
+            if (shm_dirty) r->shm_dirty = 1;
+            return;
+        }
+        if (r->x0 >= x0 && r->x1 <= x1 && r->y0 >= y0 && r->y1 <= y1) {
+            r->x0 = x0; r->y0 = y0; r->x1 = x1; r->y1 = y1;
+            if (shm_dirty) r->shm_dirty = 1;
+            return;
+        }
+        if (x0 <= r->x1 + 1 && x1 + 1 >= r->x0 &&
+            y0 <= r->y1 + 1 && y1 + 1 >= r->y0) {
+            int32_t ux0 = (x0 < r->x0) ? x0 : r->x0;
+            int32_t uy0 = (y0 < r->y0) ? y0 : r->y0;
+            int32_t ux1 = (x1 > r->x1) ? x1 : r->x1;
+            int32_t uy1 = (y1 > r->y1) ? y1 : r->y1;
+            int64_t u_area = (int64_t)(ux1 - ux0 + 1) * (int64_t)(uy1 - uy0 + 1);
+            int64_t r_area = (int64_t)(r->x1 - r->x0 + 1) * (int64_t)(r->y1 - r->y0 + 1);
+            if (u_area <= r_area + new_area) {
+                r->x0 = ux0; r->y0 = uy0; r->x1 = ux1; r->y1 = uy1;
+                if (shm_dirty) r->shm_dirty = 1;
+                return;
+            }
+        }
+    }
+
+    if (pw->dirty_count < PW_MAX_DIRTY_RECTS) {
+        pw_dirty_rect_t *dst = &pw->dirty_rects[pw->dirty_count++];
+        dst->x0 = x0;
+        dst->y0 = y0;
+        dst->x1 = x1;
+        dst->y1 = y1;
+        dst->shm_dirty = shm_dirty ? 1u : 0u;
+    } else {
+        pw->dirty_overflow = 1;
+    }
+}
+
+static void pw_invalidate_win_rect(posix_win_t *pw, const lv_area_t *cv_coords,
+                                   int sw, int sh,
+                                   int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 >= (int32_t)pw->w) x1 = (int32_t)pw->w - 1;
+    if (y1 >= (int32_t)pw->h) y1 = (int32_t)pw->h - 1;
+    if (x0 > x1 || y0 > y1) return;
+
+    lv_area_t dirty;
+    dirty.x1 = cv_coords->x1 + x0;
+    dirty.y1 = cv_coords->y1 + y0;
+    dirty.x2 = cv_coords->x1 + x1;
+    dirty.y2 = cv_coords->y1 + y1;
+    if (dirty.x1 < 0) dirty.x1 = 0;
+    if (dirty.y1 < 0) dirty.y1 = 0;
+    if (dirty.x2 >= sw) dirty.x2 = sw - 1;
+    if (dirty.y2 >= sh) dirty.y2 = sh - 1;
+    if (dirty.x1 <= dirty.x2 && dirty.y1 <= dirty.y2)
+        lv_obj_invalidate_area(pw->cv, &dirty);
+}
+
 static int pw_flush_one(posix_win_t *pw, uint64_t now_ms) {
     if (!pw || !pw->used || !pw->dirty_pending || !pw->cv || !pw->buf) return 0;
     if (!g_asi || !g_asi->posix || !g_asi->posix->gfx_copy_rect) return 0;
     if (pw->win && lv_obj_has_flag(pw->win, LV_OBJ_FLAG_HIDDEN)) return 0;
+
+    if (!pw->dirty_overflow && pw->dirty_count > 0) {
+        if (pw->shm_dirty) {
+            for (int i = 0; i < pw->dirty_count; i++) {
+                pw_dirty_rect_t *r = &pw->dirty_rects[i];
+                if (!r->shm_dirty) continue;
+                int32_t x0 = r->x0 < 0 ? 0 : r->x0;
+                int32_t y0 = r->y0 < 0 ? 0 : r->y0;
+                int32_t x1 = r->x1 >= (int32_t)pw->w ? (int32_t)pw->w - 1 : r->x1;
+                int32_t y1 = r->y1 >= (int32_t)pw->h ? (int32_t)pw->h - 1 : r->y1;
+                if (x0 <= x1 && y0 <= y1) {
+                    if (g_asi->posix->gfx_copy_rect(pw->win_id, pw->buf, pw->w,
+                                                    x0, y0, x1 - x0 + 1, y1 - y0 + 1) != 0)
+                        return 0;
+                }
+                r->shm_dirty = 0;
+            }
+            pw->shm_dirty = 0;
+        }
+
+        lv_area_t a;
+        lv_obj_get_coords(pw->cv, &a);
+        int sw = (g_asi->gfx && g_asi->gfx->width) ? g_asi->gfx->width() : 3840;
+        int sh = (g_asi->gfx && g_asi->gfx->height) ? g_asi->gfx->height() : 2160;
+        for (int i = 0; i < pw->dirty_count; i++) {
+            const pw_dirty_rect_t *r = &pw->dirty_rects[i];
+            pw_invalidate_win_rect(pw, &a, sw, sh, r->x0, r->y0, r->x1, r->y1);
+        }
+
+        pw->dirty_pending = 0;
+        pw->dirty_count = 0;
+        pw->dirty_overflow = 0;
+        pw->last_blit_ms = now_ms;
+        return 1;
+    }
 
     int32_t x0 = pw->dirty_x0;
     int32_t y0 = pw->dirty_y0;
@@ -472,6 +605,8 @@ static int pw_flush_one(posix_win_t *pw, uint64_t now_ms) {
     if (x0 > x1 || y0 > y1) {
         pw->dirty_pending = 0;
         pw->shm_dirty = 0;
+        pw->dirty_count = 0;
+        pw->dirty_overflow = 0;
         return 0;
     }
 
@@ -484,23 +619,15 @@ static int pw_flush_one(posix_win_t *pw, uint64_t now_ms) {
     }
 
     pw->dirty_pending = 0;
+    pw->dirty_count = 0;
+    pw->dirty_overflow = 0;
     pw->last_blit_ms = now_ms;
 
     lv_area_t a;
     lv_obj_get_coords(pw->cv, &a);
-    lv_area_t dirty;
-    dirty.x1 = a.x1 + x0;
-    dirty.y1 = a.y1 + y0;
-    dirty.x2 = a.x1 + x1;
-    dirty.y2 = a.y1 + y1;
     int sw = (g_asi->gfx && g_asi->gfx->width) ? g_asi->gfx->width() : 3840;
     int sh = (g_asi->gfx && g_asi->gfx->height) ? g_asi->gfx->height() : 2160;
-    if (dirty.x1 < 0) dirty.x1 = 0;
-    if (dirty.y1 < 0) dirty.y1 = 0;
-    if (dirty.x2 >= sw) dirty.x2 = sw - 1;
-    if (dirty.y2 >= sh) dirty.y2 = sh - 1;
-    if (dirty.x1 <= dirty.x2 && dirty.y1 <= dirty.y2)
-        lv_obj_invalidate_area(pw->cv, &dirty);
+    pw_invalidate_win_rect(pw, &a, sw, sh, x0, y0, x1, y1);
     return 1;
 }
 
@@ -518,21 +645,9 @@ static void pw_on_blit(void *handle, int win_id, int32_t x, int32_t y, int32_t w
 
     int32_t x1 = x + w - 1;
     int32_t y1 = y + h - 1;
-    if (!pw->dirty_pending) {
-        pw->dirty_x0 = x;
-        pw->dirty_y0 = y;
-        pw->dirty_x1 = x1;
-        pw->dirty_y1 = y1;
-        pw->dirty_pending = 1;
-    } else {
-        if (x  < pw->dirty_x0) pw->dirty_x0 = x;
-        if (y  < pw->dirty_y0) pw->dirty_y0 = y;
-        if (x1 > pw->dirty_x1) pw->dirty_x1 = x1;
-        if (y1 > pw->dirty_y1) pw->dirty_y1 = y1;
-    }
 
     if (pw->win && lv_obj_has_flag(pw->win, LV_OBJ_FLAG_HIDDEN)) {
-        pw->shm_dirty = 1;
+        pw_dirty_add(pw, x, y, x1, y1, 1);
         return;
     }
 
@@ -540,8 +655,8 @@ static void pw_on_blit(void *handle, int win_id, int32_t x, int32_t y, int32_t w
      * sonraki kareyi SHM'ye yazmaya baslamadan once tutarli goruntu alinir);
      * LVGL invalidasyonu ise posix_win_flush_dirty() icinde kare basina tek
      * seferde yapilir. */
-    if (g_asi->posix->gfx_copy_rect(pw->win_id, pw->buf, pw->w, x, y, w, h) != 0)
-        pw->shm_dirty = 1;
+    int copy_fail = (g_asi->posix->gfx_copy_rect(pw->win_id, pw->buf, pw->w, x, y, w, h) != 0) ? 1 : 0;
+    pw_dirty_add(pw, x, y, x1, y1, copy_fail);
 }
 
 void posix_win_flush_dirty(void) {
@@ -612,6 +727,8 @@ static void pw_on_close(void *handle) {
     pw->grab_released = 0;
     pw->dirty_pending = 0;
     pw->shm_dirty = 0;
+    pw->dirty_count = 0;
+    pw->dirty_overflow = 0;
     pw->last_blit_ms = 0;
     if (b && g_asi && g_asi->mem && g_asi->mem->free)
         g_asi->mem->free(b);

@@ -17,7 +17,9 @@
 #define ATA_SR_DF    0x20
 #define ATA_SR_ERR   0x01
 
-#define ATA_DMA_MAX  128          /* tek komutta en fazla 64 KB */
+#define ATA_DMA_MAX_LBA28 255u    /* LBA28: tek komutta azami 255 sektor */
+#define ATA_DMA_MAX_LBA48 1024u   /* LBA48: tek komutta azami 512 KiB (s_dma=512 KiB) */
+#define ATA_PIO_MAX       255u    /* PIO: tek komutta azami 255 sektor */
 
 #define BM_CMD   0
 #define BM_STATUS 2
@@ -43,7 +45,7 @@ typedef struct {
 } __attribute__((packed)) ata_prd_t;
 
 static uint16_t  s_bm_base[2] = { 0, 0 };
-static ata_prd_t s_prdt[2] __attribute__((aligned(4096)));
+static ata_prd_t s_prdt[16] __attribute__((aligned(4096)));
 static uint8_t  *const s_dma = (uint8_t *)(uintptr_t)(BLK_SCRATCH_BASE + 0x80000u);
 static int       s_dma_on = 1;
 
@@ -62,42 +64,60 @@ static int wait(uint16_t io, int drq) {
     return -1;
 }
 
+static inline void ata_insw(uint16_t port, void *dst, uint32_t words) {
+    __asm__ volatile ("cld; rep insw"
+                      : "+D"(dst), "+c"(words)
+                      : "d"(port)
+                      : "memory");
+}
+
+static inline void ata_outsw(uint16_t port, const void *src, uint32_t words) {
+    __asm__ volatile ("cld; rep outsw"
+                      : "+S"(src), "+c"(words)
+                      : "d"(port)
+                      : "memory");
+}
+
 static int ata_pio(void *ctx, uint64_t lba, uint32_t count, void *buf, int write) {
     ata_ctx_t *c = (ata_ctx_t *)ctx;
-    if (!c->lba48 && lba > 0x0FFFFFFFu) return -1;
+    if (count == 0) return 0;
+    if (!c->lba48 && (lba + count - 1ull) > 0x0FFFFFFFull) return -1;
     uint8_t *p = (uint8_t *)buf;
-    for (; count; count--, lba++, p += 512) {
+    while (count) {
+        uint32_t chunk = count > ATA_PIO_MAX ? ATA_PIO_MAX : count;
         if (wait(c->io, 0) != 0) return -1;
-        int ext = c->lba48 && lba >= 0x10000000ull;
+        int ext = c->lba48 && (lba + chunk - 1ull) >= 0x10000000ull;
         if (ext) {
-            /* LBA48: baytlar once yuksek sonra dusuk grup halinde yazilir. */
-            outb(c->io + 6, (uint8_t)(0xE0 | (c->drive << 4)));
+            /* LBA48: surucu secimi sonra yuksek + dusuk LBA/sayac baytlari. */
+            outb(c->io + 6, (uint8_t)(0x40 | (c->drive << 4)));
             dly(c->io);
-            outb(c->io + 2, 0); outb(c->io + 3, (uint8_t)(lba >> 24));
-            outb(c->io + 4, (uint8_t)(lba >> 32)); outb(c->io + 5, (uint8_t)(lba >> 40));
-            outb(c->io + 2, 1); outb(c->io + 3, (uint8_t)lba);
-            outb(c->io + 4, (uint8_t)(lba >> 8)); outb(c->io + 5, (uint8_t)(lba >> 16));
-            outb(c->io + 6, (uint8_t)(0xE0 | (c->drive << 4) | ((lba >> 24) & 0x0F)));
-            dly(c->io);
+            outb(c->io + 2, (uint8_t)(chunk >> 8));
+            outb(c->io + 3, (uint8_t)(lba >> 24));
+            outb(c->io + 4, (uint8_t)(lba >> 32));
+            outb(c->io + 5, (uint8_t)(lba >> 40));
+            outb(c->io + 2, (uint8_t)chunk);
+            outb(c->io + 3, (uint8_t)lba);
+            outb(c->io + 4, (uint8_t)(lba >> 8));
+            outb(c->io + 5, (uint8_t)(lba >> 16));
             outb(c->io + 7, write ? 0x34 : 0x24);
         } else {
             outb(c->io + 6, (uint8_t)(0xE0 | (c->drive << 4) | ((lba >> 24) & 0x0F)));
             dly(c->io);
-            outb(c->io + 2, 1);
+            outb(c->io + 2, (uint8_t)chunk);
             outb(c->io + 3, (uint8_t)lba);
             outb(c->io + 4, (uint8_t)(lba >> 8));
             outb(c->io + 5, (uint8_t)(lba >> 16));
             outb(c->io + 7, write ? 0x30 : 0x20);
         }
-        if (wait(c->io, 1) != 0) return -1;
-        uint16_t *w = (uint16_t *)p;
-        if (write) {
-            for (int i = 0; i < 256; i++) outw(c->io + 0, w[i]);
-            outb(c->io + 7, 0xE7);
-            (void)wait(c->io, 0);
-        } else {
-            for (int i = 0; i < 256; i++) w[i] = inw(c->io + 0);
+        for (uint32_t s = 0; s < chunk; s++, p += 512) {
+            dly(c->io);
+            if (wait(c->io, 1) != 0) return -1;
+            if (write) ata_outsw(c->io + 0, p, 256u);
+            else       ata_insw(c->io + 0, p, 256u);
         }
+        if (write && wait(c->io, 0) != 0) return -1;
+        lba += chunk;
+        count -= chunk;
     }
     return 0;
 }
@@ -127,20 +147,30 @@ static int ata_dma_one(ata_ctx_t *c, uint64_t lba64, uint32_t count, int write) 
     uint16_t bm = c->bm;
     uint32_t bytes = count * 512u;
     uint32_t lba = (uint32_t)lba64;
-    int ext = c->lba48 && lba64 >= 0x10000000ull;
+    int ext = c->lba48 && (count > ATA_DMA_MAX_LBA28 || (lba64 + count - 1ull) >= 0x10000000ull);
 
     if (wait(io, 0) != 0) return -1;
 
-    s_prdt[0].base = (uint32_t)(uintptr_t)s_dma;
-    s_prdt[0].count = (uint16_t)(bytes & 0xFFFFu);
-    s_prdt[0].flags = 0x8000;
+    uint32_t addr = (uint32_t)(uintptr_t)s_dma;
+    uint32_t rem = bytes;
+    int prd_i = 0;
+    while (rem > 0 && prd_i < 16) {
+        uint32_t seg = rem > 65536u ? 65536u : rem;
+        s_prdt[prd_i].base = addr;
+        s_prdt[prd_i].count = (uint16_t)(seg & 0xFFFFu); /* 0 = 64 KiB */
+        rem -= seg;
+        addr += seg;
+        s_prdt[prd_i].flags = (rem == 0) ? 0x8000u : 0x0000u;
+        prd_i++;
+    }
+    if (rem != 0) return -1;
 
     outb(bm + BM_STATUS, 0x06);
     outl(bm + BM_PRDT, (uint32_t)(uintptr_t)s_prdt);
     outb(bm + BM_CMD, (uint8_t)(write ? 0x00 : 0x08));
 
     if (ext) {
-        outb(io + 6, (uint8_t)(0xE0 | (c->drive << 4)));
+        outb(io + 6, (uint8_t)(0x40 | (c->drive << 4)));
         dly(io);
         outb(io + 2, (uint8_t)(count >> 8));
         outb(io + 3, (uint8_t)(lba64 >> 24));
@@ -150,8 +180,6 @@ static int ata_dma_one(ata_ctx_t *c, uint64_t lba64, uint32_t count, int write) 
         outb(io + 3, (uint8_t)lba64);
         outb(io + 4, (uint8_t)(lba64 >> 8));
         outb(io + 5, (uint8_t)(lba64 >> 16));
-        outb(io + 6, (uint8_t)(0xE0 | (c->drive << 4) | ((lba64 >> 24) & 0x0F)));
-        dly(io);
         outb(io + 7, write ? 0x35 : 0x25); /* WRITE DMA EXT / READ DMA EXT */
     } else {
         outb(io + 6, (uint8_t)(0xE0 | (c->drive << 4) | ((lba >> 24) & 0x0F)));
@@ -169,6 +197,7 @@ static int ata_dma_one(ata_ctx_t *c, uint64_t lba64, uint32_t count, int write) 
     for (long i = 0; i < 100000000L; i++) {
         last = inb(bm + BM_STATUS);
         if (!(last & 0x01)) { rc = (last & 0x02) ? -1 : 0; break; }
+        __asm__ volatile ("pause");
     }
     outb(bm + BM_CMD, write ? 0x00 : 0x08);
     outb(bm + BM_STATUS, 0x06);
@@ -183,9 +212,10 @@ static int ata_dma(void *ctx, uint64_t lba, uint32_t count, void *buf, int write
     if (!s_dma_on || !c->bm) return -1;
     if (count == 0) return 0;
     if ((lba + count - 1ull) > 0x0FFFFFFFull && !c->lba48) return -1;
+    uint32_t max_chunk = c->lba48 ? ATA_DMA_MAX_LBA48 : ATA_DMA_MAX_LBA28;
     uint8_t *p = (uint8_t *)buf;
     while (count) {
-        uint32_t chunk = count > ATA_DMA_MAX ? ATA_DMA_MAX : count;
+        uint32_t chunk = count > max_chunk ? max_chunk : count;
         uint32_t bytes = chunk * 512u;
         if (write) memcpy(s_dma, p, bytes);
         if (ata_dma_one(c, lba, chunk, write) != 0) return -1;

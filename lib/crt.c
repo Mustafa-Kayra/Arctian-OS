@@ -78,16 +78,39 @@ void *memset(void *dst, int c, size_t n) {
 void *memmove(void *dst, const void *src, size_t n) {
     unsigned char *d = (unsigned char *)dst;
     const unsigned char *s = (const unsigned char *)src;
-    if (d < s) {
-        while (n && ((size_t)d & 7u)) { *d++ = *s++; n--; }
-        while (n >= 8) { *(u64p *)d = *(const u64p *)s; d += 8; s += 8; n -= 8; }
-        while (n--) *d++ = *s++;
-    } else if (d > s) {
-        /* Geriden kopya: once sonu 8'e hizala, sonra bloklarla geri sar. */
-        while (n && ((size_t)(d + n) & 7u)) { n--; d[n] = s[n]; }
-        while (n >= 8) { n -= 8; *(u64p *)(d + n) = *(const u64p *)(s + n); }
-        while (n) { n--; d[n] = s[n]; }
+    if (d == s || n == 0) return dst;
+    /* Ileri veya cakismayan kopya: memcpy tum xmm0..xmm3 okumalarini yazmalardan
+     * once yaptigi icin d < s cakismalarinda da guvenlidir. */
+    if (d < s || (size_t)(d - s) >= n) {
+        return memcpy(dst, src, n);
     }
+    /* Geriden kopya (d > s ve cakisan): 64 baytlik SSE2 bloklariyla geri sar. */
+    if (n >= 64u) {
+        size_t cnt = n >> 6;
+        unsigned char *dp = d + n;
+        const unsigned char *sp = s + n;
+        __asm__ volatile(
+            "1:\n\t"
+            "subq $64, %0\n\t"
+            "subq $64, %1\n\t"
+            "movdqu (%1), %%xmm0\n\t"
+            "movdqu 16(%1), %%xmm1\n\t"
+            "movdqu 32(%1), %%xmm2\n\t"
+            "movdqu 48(%1), %%xmm3\n\t"
+            "movdqu %%xmm0, (%0)\n\t"
+            "movdqu %%xmm1, 16(%0)\n\t"
+            "movdqu %%xmm2, 32(%0)\n\t"
+            "movdqu %%xmm3, 48(%0)\n\t"
+            "decq %2\n\t"
+            "jnz 1b"
+            : "+r"(dp), "+r"(sp), "+r"(cnt)
+            :
+            : "memory", "cc", "xmm0", "xmm1", "xmm2", "xmm3"
+        );
+        n &= 63u;
+    }
+    while (n >= 8u) { n -= 8; *(u64p *)(d + n) = *(const u64p *)(s + n); }
+    while (n) { n--; d[n] = s[n]; }
     return dst;
 }
 
@@ -110,9 +133,20 @@ int memcmp(const void *a, const void *b, size_t n) {
 int bcmp(const void *a, const void *b, size_t n) { return memcmp(a, b, n); }
 
 size_t strlen(const char *s) {
-    size_t n = 0;
-    while (s[n]) n++;
-    return n;
+    const char *p = s;
+    while (((uintptr_t)p & 7u) != 0u) {
+        if (*p == '\0') return (size_t)(p - s);
+        p++;
+    }
+    for (;;) {
+        uint64_t v = *(const u64p *)p;
+        if (((v - 0x0101010101010101ull) & ~v & 0x8080808080808080ull) != 0ull) {
+            for (int i = 0; i < 8; i++) {
+                if (p[i] == '\0') return (size_t)(p - s) + (size_t)i;
+            }
+        }
+        p += 8;
+    }
 }
 
 int strcmp(const char *a, const char *b) {

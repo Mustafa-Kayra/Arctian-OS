@@ -20,7 +20,7 @@ extern int  posix_dsp_selftest(void);
 #define AUDIO_SLOTS             32
 #define AUDIO_SLOT_BYTES        16384
 #define AUDIO_RING_BYTES        (AUDIO_SLOTS * AUDIO_SLOT_BYTES)
-#define AUDIO_STREAM_RING_BYTES 65536u
+#define AUDIO_MIX_CHUNK_FRAMES  512u
 
 typedef struct {
     uint32_t addr;
@@ -53,20 +53,17 @@ static uint32_t  s_open_off;
 static uint64_t  s_pcspk_start_ms;
 static uint32_t  s_pcspk_dur_ms;
 
-/* Non-blocking S16_LE stereo ring buffer for /dev/dsp streaming */
-static spinlock_t s_audio_lock;
-static spinlock_t s_stream_lock;
-static void audio_stop_locked(void);
-static void audio_service_locked(void);
-static uint8_t   *s_stream_ring;
-static uint32_t   s_stream_head;
-static uint32_t   s_stream_tail;
-static uint32_t   s_stream_count;
-static uint32_t   s_stream_rate = 48000u;
-static int        s_stream_ch = 2;
-static int        s_stream_bits = 16;
-static int        s_stream_open;
-static int        s_stream_started;
+/* Multi-stream software PCM mixer state */
+static spinlock_t       s_audio_lock;
+static spinlock_t       s_mix_lock;
+static void             audio_stop_hw_locked(void);
+static void             audio_stop_locked(void);
+static void             audio_service_locked(void);
+static audio_mix_slot_t s_mix_slots[AUDIO_MIX_SLOTS];
+static int              s_mix_started;
+static int              s_compat_slot = -1;
+static int32_t          s_mix_accum[AUDIO_MIX_CHUNK_FRAMES * 2u];
+static int16_t          s_mix_scratch[AUDIO_MIX_CHUNK_FRAMES * 2u];
 
 static uint32_t rd32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -80,6 +77,136 @@ static uint16_t rd16(const uint8_t *p) {
 static int16_t sample_at(const uint8_t *p, int bits) {
     if (bits == 8) return (int16_t)(((int)p[0] - 128) << 8);
     return (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static inline int16_t clamp_s16(int32_t v) {
+    if (v > 32767) return 32767;
+    if (v < -32768) return -32768;
+    return (int16_t)v;
+}
+
+static void mix_normalize_params(uint32_t *rate, uint8_t *channels, uint8_t *bits) {
+    uint32_t r = *rate;
+    if (r == 0u) r = AUDIO_MIX_OUT_RATE;
+    if (r < 8000u) r = 8000u;
+    if (r > 96000u) r = 96000u;
+    *rate = r;
+
+    uint8_t ch = *channels;
+    if (ch != 1u && ch != 2u) ch = 2u;
+    *channels = ch;
+
+    uint8_t b = *bits;
+    if (b != 8u && b != 16u) b = 16u;
+    *bits = b;
+}
+
+static uint32_t mix_slot_frame_bytes(const audio_mix_slot_t *sl) {
+    return (uint32_t)(sl->bits / 8u) * (uint32_t)sl->channels;
+}
+
+static int mix_ring_pop_frame(audio_mix_slot_t *sl, int16_t *out_l, int16_t *out_r) {
+    uint32_t fb = mix_slot_frame_bytes(sl);
+    if (fb == 0u || sl->count < fb) return 0;
+
+    uint8_t tmp[4];
+    const uint8_t *fp;
+    if (sl->head + fb <= AUDIO_MIX_RING_BYTES) {
+        fp = sl->ring + sl->head;
+    } else {
+        for (uint32_t i = 0u; i < fb; i++) {
+            tmp[i] = sl->ring[(sl->head + i) % AUDIO_MIX_RING_BYTES];
+        }
+        fp = tmp;
+    }
+
+    if (sl->channels == 2u) {
+        *out_l = sample_at(fp, (int)sl->bits);
+        *out_r = sample_at(fp + (sl->bits / 8u), (int)sl->bits);
+    } else {
+        int16_t m = sample_at(fp, (int)sl->bits);
+        *out_l = m;
+        *out_r = m;
+    }
+
+    sl->head = (sl->head + fb) % AUDIO_MIX_RING_BYTES;
+    sl->count -= fb;
+    return 1;
+}
+
+static void mix_ring_skip_frames(audio_mix_slot_t *sl, uint32_t frames) {
+    uint32_t fb = mix_slot_frame_bytes(sl);
+    if (fb == 0u || frames == 0u) return;
+    uint32_t avail = sl->count / fb;
+    if (frames > avail) frames = avail;
+    uint32_t drop = frames * fb;
+    sl->head = (sl->head + drop) % AUDIO_MIX_RING_BYTES;
+    sl->count -= drop;
+}
+
+static uint32_t mix_slot_accum(audio_mix_slot_t *sl, int32_t *accum, uint32_t max_frames) {
+    uint32_t fb = mix_slot_frame_bytes(sl);
+    if (fb == 0u) return 0u;
+
+    /* Fast path: native 48000 Hz with no pending interpolation state */
+    if (sl->rate == AUDIO_MIX_OUT_RATE && !sl->have_cur && !sl->have_next && sl->phase_fp == 0u) {
+        uint32_t avail = sl->count / fb;
+        uint32_t n = (avail < max_frames) ? avail : max_frames;
+        for (uint32_t i = 0u; i < n; i++) {
+            int16_t l = 0, r = 0;
+            if (!mix_ring_pop_frame(sl, &l, &r)) break;
+            accum[i * 2u + 0u] += (int32_t)l;
+            accum[i * 2u + 1u] += (int32_t)r;
+        }
+        return n;
+    }
+
+    /* Fixed-point 16.16 linear interpolation resampling to 48000 Hz */
+    uint32_t step_fp = (uint32_t)(((uint64_t)sl->rate << 16) / AUDIO_MIX_OUT_RATE);
+    if (step_fp == 0u) step_fp = 1u;
+
+    uint32_t produced = 0u;
+    for (uint32_t i = 0u; i < max_frames; i++) {
+        if (!sl->have_cur) {
+            if (!mix_ring_pop_frame(sl, &sl->cur_l, &sl->cur_r)) break;
+            sl->have_cur = 1u;
+        }
+        if (!sl->have_next) {
+            if (mix_ring_pop_frame(sl, &sl->next_l, &sl->next_r)) {
+                sl->have_next = 1u;
+            }
+        }
+
+        int32_t nl = sl->have_next ? (int32_t)sl->next_l : (int32_t)sl->cur_l;
+        int32_t nr = sl->have_next ? (int32_t)sl->next_r : (int32_t)sl->cur_r;
+        int32_t frac = (int32_t)(sl->phase_fp & 0xFFFFu);
+        int32_t l = (int32_t)sl->cur_l +
+                    (int32_t)(((int64_t)(nl - (int32_t)sl->cur_l) * (int64_t)frac) >> 16);
+        int32_t r = (int32_t)sl->cur_r +
+                    (int32_t)(((int64_t)(nr - (int32_t)sl->cur_r) * (int64_t)frac) >> 16);
+
+        accum[i * 2u + 0u] += l;
+        accum[i * 2u + 1u] += r;
+        produced++;
+
+        sl->phase_fp += step_fp;
+        uint32_t adv = sl->phase_fp >> 16;
+        sl->phase_fp &= 0xFFFFu;
+        if (adv > 0u) {
+            if (adv == 1u && sl->have_next) {
+                sl->cur_l = sl->next_l;
+                sl->cur_r = sl->next_r;
+                sl->have_cur = 1u;
+                sl->have_next = 0u;
+            } else {
+                uint32_t skip = (sl->have_next && adv >= 2u) ? (adv - 2u) : (adv - 1u);
+                sl->have_cur = 0u;
+                sl->have_next = 0u;
+                if (skip > 0u) mix_ring_skip_frames(sl, skip);
+            }
+        }
+    }
+    return produced;
 }
 
 /* ------------------------------------------------------------------ */
@@ -106,40 +233,51 @@ static void pcspk_tone(uint32_t hz) {
     if ((v & 0x03u) != 0x03u) outb(0x61, (uint8_t)(v | 0x03u));
 }
 
-static uint32_t audio_stream_pull_s16(void *dst, uint32_t max_bytes, void *ctx) {
+static uint32_t audio_mix_pull_s16(void *dst, uint32_t max_bytes, void *ctx) {
     (void)ctx;
-    if (!dst || max_bytes < 4u) return 0u;
+    uint32_t max_frames = max_bytes / 4u;
+    if (!dst || max_frames == 0u) return 0u;
+
     uint8_t *out = (uint8_t *)dst;
+    uint32_t total_frames = 0u;
+
     uint64_t fl = sched_irq_save();
-    spin_lock(&s_stream_lock);
-    if (!s_stream_open || !s_stream_ring) {
-        spin_unlock(&s_stream_lock);
-        sched_irq_restore(fl);
-        return 0u;
-    }
-    uint32_t avail = s_stream_count & ~3u;
-    uint32_t cap = max_bytes & ~3u;
-    uint32_t take = (avail < cap) ? avail : cap;
-    if (take > 0u) {
-        uint32_t first = AUDIO_STREAM_RING_BYTES - s_stream_head;
-        if (first > take) first = take;
-        memcpy(out, s_stream_ring + s_stream_head, first);
-        if (take > first) {
-            memcpy(out + first, s_stream_ring, take - first);
+    spin_lock(&s_mix_lock);
+    while (total_frames < max_frames) {
+        uint32_t chunk = max_frames - total_frames;
+        if (chunk > AUDIO_MIX_CHUNK_FRAMES) chunk = AUDIO_MIX_CHUNK_FRAMES;
+
+        memset(s_mix_accum, 0, chunk * 2u * sizeof(int32_t));
+        uint32_t chunk_produced = 0u;
+
+        for (int s = 0; s < AUDIO_MIX_SLOTS; s++) {
+            audio_mix_slot_t *sl = &s_mix_slots[s];
+            if (!sl->active || !sl->ring) continue;
+            uint32_t produced = mix_slot_accum(sl, s_mix_accum, chunk);
+            if (produced > chunk_produced) chunk_produced = produced;
         }
-        s_stream_head = (s_stream_head + take) % AUDIO_STREAM_RING_BYTES;
-        s_stream_count -= take;
+
+        if (chunk_produced == 0u) break;
+
+        for (uint32_t i = 0u; i < chunk_produced; i++) {
+            s_mix_scratch[i * 2u + 0u] = clamp_s16(s_mix_accum[i * 2u + 0u]);
+            s_mix_scratch[i * 2u + 1u] = clamp_s16(s_mix_accum[i * 2u + 1u]);
+        }
+        memcpy(out + total_frames * 4u, s_mix_scratch, chunk_produced * 4u);
+        total_frames += chunk_produced;
+
+        if (chunk_produced < chunk) break;
     }
-    spin_unlock(&s_stream_lock);
+    spin_unlock(&s_mix_lock);
     sched_irq_restore(fl);
-    return take;
+    return total_frames * 4u;
 }
 
 static void pcspk_service(void) {
     if (!s_playing) return;
-    if (s_stream_open) {
+    if (s_mix_started) {
         uint8_t tmp[512];
-        uint32_t n = audio_stream_pull_s16(tmp, sizeof(tmp), 0);
+        uint32_t n = audio_mix_pull_s16(tmp, sizeof(tmp), 0);
         if (n < 32u) { pcspk_off(); return; }
         uint32_t frames = n / 4u;
         uint32_t zc = 0;
@@ -150,7 +288,7 @@ static void pcspk_service(void) {
             if (i > 0 && pos != prev_pos) zc++;
             prev_pos = pos;
         }
-        uint32_t hz = (zc * (s_stream_rate ? s_stream_rate : 48000u)) / (2u * frames);
+        uint32_t hz = (zc * AUDIO_MIX_OUT_RATE) / (2u * frames);
         pcspk_tone(hz);
         return;
     }
@@ -242,9 +380,9 @@ static void ac97_service(void) {
             committed_new = 1;
             continue;
         }
-        uint32_t n = s_stream_open
-                     ? audio_stream_pull_s16(s_ring + (uint32_t)s_open * AUDIO_SLOT_BYTES + s_open_off,
-                                             AUDIO_SLOT_BYTES - s_open_off, 0)
+        uint32_t n = s_mix_started
+                     ? audio_mix_pull_s16(s_ring + (uint32_t)s_open * AUDIO_SLOT_BYTES + s_open_off,
+                                          AUDIO_SLOT_BYTES - s_open_off, 0)
                      : convert_into(s_ring + (uint32_t)s_open * AUDIO_SLOT_BYTES + s_open_off,
                                     AUDIO_SLOT_BYTES - s_open_off);
         if (n == 0) {
@@ -266,9 +404,12 @@ static void ac97_service(void) {
         s_started = 1;
     } else if (s_started && committed_new) {
         ac97_set_lvi((uint8_t)((s_open - 1) & 31));
+        if (s_mix_started && (ac97_status() & AC97_SR_DCH)) {
+            ac97_start_dma();
+        }
     }
 
-    if (!s_stream_open && s_started && s_count == 0 && s_src_pos >= s_src_len &&
+    if (!s_mix_started && s_started && s_count == 0 && s_src_pos >= s_src_len &&
         (ac97_status() & AC97_SR_DCH)) {
         s_playing = 0;
         s_started = 0;
@@ -333,11 +474,17 @@ static void audio_service_locked(void) {
     switch (s_backend) {
         case AUDIO_BACKEND_HDA:
             hda_poll();
-            if (!hda_playing()) audio_stop_locked();
+            if (!hda_playing()) {
+                if (s_mix_started) audio_stop_hw_locked();
+                else audio_stop_locked();
+            }
             break;
         case AUDIO_BACKEND_VIRTIO_SND:
             virtio_snd_poll();
-            if (!virtio_snd_playing()) audio_stop_locked();
+            if (!virtio_snd_playing()) {
+                if (s_mix_started) audio_stop_hw_locked();
+                else audio_stop_locked();
+            }
             break;
         case AUDIO_BACKEND_AC97:
             ac97_service();
@@ -359,9 +506,10 @@ void audio_service(void) {
     sched_irq_restore(fl);
 }
 
-static void audio_stop_locked(void) {
+static void audio_stop_hw_locked(void) {
     s_playing = 0;
     s_started = 0;
+    s_mix_started = 0;
     s_count = 0;
     s_tail = 0;
     s_open = 0;
@@ -383,17 +531,25 @@ static void audio_stop_locked(void) {
         kfree(s_conv_buf);
         s_conv_buf = 0;
     }
+}
 
-    spin_lock(&s_stream_lock);
-    s_stream_open = 0;
-    s_stream_started = 0;
-    s_stream_head = 0;
-    s_stream_tail = 0;
-    s_stream_count = 0;
-    uint8_t *ring_free = s_stream_ring;
-    s_stream_ring = 0;
-    spin_unlock(&s_stream_lock);
-    if (ring_free) kfree(ring_free);
+static void audio_stop_locked(void) {
+    audio_stop_hw_locked();
+
+    uint8_t *to_free[AUDIO_MIX_SLOTS];
+    memset(to_free, 0, sizeof(to_free));
+
+    spin_lock(&s_mix_lock);
+    for (int i = 0; i < AUDIO_MIX_SLOTS; i++) {
+        to_free[i] = s_mix_slots[i].ring;
+        memset(&s_mix_slots[i], 0, sizeof(s_mix_slots[i]));
+    }
+    s_compat_slot = -1;
+    spin_unlock(&s_mix_lock);
+
+    for (int i = 0; i < AUDIO_MIX_SLOTS; i++) {
+        if (to_free[i]) kfree(to_free[i]);
+    }
 }
 
 void audio_stop(void) {
@@ -563,61 +719,17 @@ int audio_play_wav(const void *data, uint32_t len) {
     return -1;
 }
 
-int audio_stream_open(uint32_t rate, int channels, int bits) {
-    if (!s_ready) return -1;
-    if (rate == 0u) rate = 48000u;
-    if (rate < 8000u) rate = 8000u;
-    if (rate > 96000u) rate = 96000u;
-    if (channels != 1 && channels != 2) channels = 2;
-    if (bits != 8 && bits != 16) bits = 16;
-
-    {
-        uint64_t fl = sched_irq_save();
-        spin_lock(&s_stream_lock);
-        if (s_stream_open && !s_stream_started && s_stream_ring) {
-            s_stream_rate = rate;
-            s_stream_ch = channels;
-            s_stream_bits = bits;
-            spin_unlock(&s_stream_lock);
-            sched_irq_restore(fl);
-            return 0;
-        }
-        spin_unlock(&s_stream_lock);
-        sched_irq_restore(fl);
+static int audio_mix_start_backend_locked(void) {
+    if (s_playing && !s_mix_started) {
+        audio_stop_hw_locked();
     }
-
-    audio_stop();
-
-    uint8_t *ring = (uint8_t *)kmalloc(AUDIO_STREAM_RING_BYTES);
-    if (!ring) return -1;
-    memset(ring, 0, AUDIO_STREAM_RING_BYTES);
-
-    uint64_t fl = sched_irq_save();
-    spin_lock(&s_stream_lock);
-    uint8_t *old_ring = s_stream_ring;
-    s_stream_ring = ring;
-    s_stream_head = 0;
-    s_stream_tail = 0;
-    s_stream_count = 0;
-    s_stream_rate = rate;
-    s_stream_ch = channels;
-    s_stream_bits = bits;
-    s_stream_open = 1;
-    s_stream_started = 0;
-    spin_unlock(&s_stream_lock);
-    sched_irq_restore(fl);
-    if (old_ring) kfree(old_ring);
-    return 0;
-}
-
-static int audio_stream_start_backend(void) {
     int rc = -1;
     if (s_backend == AUDIO_BACKEND_HDA) {
-        rc = hda_stream_start(s_stream_rate, audio_stream_pull_s16, 0);
+        rc = hda_stream_start(AUDIO_MIX_OUT_RATE, audio_mix_pull_s16, 0);
     } else if (s_backend == AUDIO_BACKEND_VIRTIO_SND) {
-        rc = virtio_snd_stream_start(s_stream_rate, audio_stream_pull_s16, 0);
+        rc = virtio_snd_stream_start(AUDIO_MIX_OUT_RATE, audio_mix_pull_s16, 0);
     } else if (s_backend == AUDIO_BACKEND_AC97) {
-        ac97_set_rate(s_stream_rate);
+        ac97_set_rate(AUDIO_MIX_OUT_RATE);
         ac97_set_volume(s_volume);
         ac97_reset_dma();
         ac97_set_bdbar((uint32_t)(uintptr_t)s_bdl);
@@ -631,122 +743,242 @@ static int audio_stream_start_backend(void) {
         rc = 0;
     }
     if (rc == 0) {
-        s_stream_started = 1;
+        s_mix_started = 1;
         s_playing = 1;
     }
     return rc;
 }
 
-int audio_stream_write(const void *data, uint32_t bytes) {
-    if (!s_ready || !data) return -1;
+int audio_mix_open(uint32_t rate, uint8_t channels, uint8_t bits) {
+    if (!s_ready) return -1;
+    mix_normalize_params(&rate, &channels, &bits);
+
+    uint8_t *ring = (uint8_t *)kmalloc(AUDIO_MIX_RING_BYTES);
+    if (!ring) return -1;
+    memset(ring, 0, AUDIO_MIX_RING_BYTES);
+
+    int slot_id = -1;
+    uint64_t fl = sched_irq_save();
+    spin_lock(&s_mix_lock);
+    for (int i = 0; i < AUDIO_MIX_SLOTS; i++) {
+        if (!s_mix_slots[i].active) {
+            memset(&s_mix_slots[i], 0, sizeof(s_mix_slots[i]));
+            s_mix_slots[i].ring = ring;
+            s_mix_slots[i].rate = rate;
+            s_mix_slots[i].channels = channels;
+            s_mix_slots[i].bits = bits;
+            s_mix_slots[i].active = 1u;
+            slot_id = i;
+            break;
+        }
+    }
+    spin_unlock(&s_mix_lock);
+    sched_irq_restore(fl);
+
+    if (slot_id < 0) {
+        kfree(ring);
+        return -1;
+    }
+    return slot_id;
+}
+
+int audio_mix_reconfig(int slot_id, uint32_t rate, uint8_t channels, uint8_t bits) {
+    if (slot_id < 0 || slot_id >= AUDIO_MIX_SLOTS) return -1;
+    mix_normalize_params(&rate, &channels, &bits);
+
+    int ok = 0;
+    uint64_t fl = sched_irq_save();
+    spin_lock(&s_mix_lock);
+    audio_mix_slot_t *sl = &s_mix_slots[slot_id];
+    if (sl->active && sl->ring) {
+        sl->head = 0u;
+        sl->tail = 0u;
+        sl->count = 0u;
+        sl->rate = rate;
+        sl->channels = channels;
+        sl->bits = bits;
+        sl->phase_fp = 0u;
+        sl->cur_l = 0;
+        sl->cur_r = 0;
+        sl->next_l = 0;
+        sl->next_r = 0;
+        sl->have_cur = 0u;
+        sl->have_next = 0u;
+        ok = 1;
+    }
+    spin_unlock(&s_mix_lock);
+    sched_irq_restore(fl);
+    return ok ? 0 : -1;
+}
+
+int audio_mix_write(int slot_id, const void *data, uint32_t bytes) {
+    if (!s_ready || !data || slot_id < 0 || slot_id >= AUDIO_MIX_SLOTS) return -1;
     if (bytes == 0u) return 0;
 
     const uint8_t *in = (const uint8_t *)data;
+    uint32_t take_bytes = 0u;
+    uint32_t cur_cnt = 0u;
 
     uint64_t fl = sched_irq_save();
-    spin_lock(&s_stream_lock);
-    if (!s_stream_open || !s_stream_ring) {
-        spin_unlock(&s_stream_lock);
+    spin_lock(&s_mix_lock);
+    audio_mix_slot_t *sl = &s_mix_slots[slot_id];
+    if (!sl->active || !sl->ring) {
+        spin_unlock(&s_mix_lock);
         sched_irq_restore(fl);
         return -1;
     }
-    uint32_t frame_in = (uint32_t)((s_stream_bits / 8) * s_stream_ch);
+    uint32_t frame_in = mix_slot_frame_bytes(sl);
     if (frame_in == 0u) {
-        spin_unlock(&s_stream_lock);
+        spin_unlock(&s_mix_lock);
         sched_irq_restore(fl);
         return -1;
     }
-    uint32_t free_bytes = AUDIO_STREAM_RING_BYTES - s_stream_count;
-    uint32_t max_frames = free_bytes / 4u;
+    uint32_t free_bytes = AUDIO_MIX_RING_BYTES - sl->count;
+    uint32_t max_frames = free_bytes / frame_in;
     uint32_t in_frames = bytes / frame_in;
     uint32_t take_frames = (in_frames < max_frames) ? in_frames : max_frames;
+    take_bytes = take_frames * frame_in;
 
-    if (take_frames > 0u) {
-        if (s_stream_bits == 16 && s_stream_ch == 2) {
-            uint32_t copy_bytes = take_frames * 4u;
-            uint32_t first = AUDIO_STREAM_RING_BYTES - s_stream_tail;
-            if (first > copy_bytes) first = copy_bytes;
-            memcpy(s_stream_ring + s_stream_tail, in, first);
-            if (copy_bytes > first) {
-                memcpy(s_stream_ring, in + first, copy_bytes - first);
-            }
-            s_stream_tail = (s_stream_tail + copy_bytes) % AUDIO_STREAM_RING_BYTES;
-            s_stream_count += copy_bytes;
-        } else {
-            for (uint32_t i = 0; i < take_frames; i++) {
-                const uint8_t *f = in + i * frame_in;
-                int16_t l, r;
-                if (s_stream_ch == 2) {
-                    l = sample_at(f, s_stream_bits);
-                    r = sample_at(f + (s_stream_bits / 8), s_stream_bits);
-                } else {
-                    l = r = sample_at(f, s_stream_bits);
-                }
-                uint32_t p = s_stream_tail;
-                s_stream_ring[p] = (uint8_t)(l & 0xFF);
-                p = (p + 1u) % AUDIO_STREAM_RING_BYTES;
-                s_stream_ring[p] = (uint8_t)((l >> 8) & 0xFF);
-                p = (p + 1u) % AUDIO_STREAM_RING_BYTES;
-                s_stream_ring[p] = (uint8_t)(r & 0xFF);
-                p = (p + 1u) % AUDIO_STREAM_RING_BYTES;
-                s_stream_ring[p] = (uint8_t)((r >> 8) & 0xFF);
-                s_stream_tail = (p + 1u) % AUDIO_STREAM_RING_BYTES;
-                s_stream_count += 4u;
-            }
+    if (take_bytes > 0u) {
+        uint32_t first = AUDIO_MIX_RING_BYTES - sl->tail;
+        if (first > take_bytes) first = take_bytes;
+        memcpy(sl->ring + sl->tail, in, first);
+        if (take_bytes > first) {
+            memcpy(sl->ring, in + first, take_bytes - first);
         }
+        sl->tail = (sl->tail + take_bytes) % AUDIO_MIX_RING_BYTES;
+        sl->count += take_bytes;
+        sl->started = 1u;
     }
-    uint32_t cur_cnt = s_stream_count;
-    int started = s_stream_started;
-    spin_unlock(&s_stream_lock);
+    cur_cnt = sl->count;
+    spin_unlock(&s_mix_lock);
     sched_irq_restore(fl);
 
-    if (!started && cur_cnt > 0u) {
+    if (cur_cnt > 0u) {
         uint64_t afl = sched_irq_save();
         spin_lock(&s_audio_lock);
         int rc = 0;
-        if (s_stream_open && !s_stream_started) {
-            rc = audio_stream_start_backend();
+        if (!s_mix_started) {
+            rc = audio_mix_start_backend_locked();
         }
-        if (rc == 0 && s_stream_started) {
+        if (rc == 0 && s_mix_started) {
             audio_service_locked();
         }
         spin_unlock(&s_audio_lock);
         sched_irq_restore(afl);
         if (rc != 0) return -1;
-    } else if (started) {
+    } else if (s_mix_started) {
         audio_service();
     }
-    return (int)(take_frames * frame_in);
+
+    return (int)take_bytes;
+}
+
+void audio_mix_close(int slot_id) {
+    if (slot_id < 0 || slot_id >= AUDIO_MIX_SLOTS) return;
+
+    uint8_t *ring_free = 0;
+    int any_active = 0;
+
+    uint64_t fl = sched_irq_save();
+    spin_lock(&s_mix_lock);
+    if (s_mix_slots[slot_id].active) {
+        ring_free = s_mix_slots[slot_id].ring;
+        memset(&s_mix_slots[slot_id], 0, sizeof(s_mix_slots[slot_id]));
+    }
+    for (int i = 0; i < AUDIO_MIX_SLOTS; i++) {
+        if (s_mix_slots[i].active) { any_active = 1; break; }
+    }
+    if (s_compat_slot == slot_id) s_compat_slot = -1;
+    spin_unlock(&s_mix_lock);
+    sched_irq_restore(fl);
+
+    if (ring_free) kfree(ring_free);
+
+    if (!any_active) {
+        uint64_t afl = sched_irq_save();
+        spin_lock(&s_audio_lock);
+        spin_lock(&s_mix_lock);
+        int still_active = 0;
+        for (int i = 0; i < AUDIO_MIX_SLOTS; i++) {
+            if (s_mix_slots[i].active) { still_active = 1; break; }
+        }
+        spin_unlock(&s_mix_lock);
+        if (!still_active && s_mix_started) {
+            audio_stop_hw_locked();
+        }
+        spin_unlock(&s_audio_lock);
+        sched_irq_restore(afl);
+    }
+}
+
+uint32_t audio_mix_buffered(int slot_id) {
+    if (slot_id < 0 || slot_id >= AUDIO_MIX_SLOTS) return 0u;
+    uint64_t fl = sched_irq_save();
+    spin_lock(&s_mix_lock);
+    uint32_t res = s_mix_slots[slot_id].active ? s_mix_slots[slot_id].count : 0u;
+    spin_unlock(&s_mix_lock);
+    sched_irq_restore(fl);
+    return res;
+}
+
+uint32_t audio_mix_free(int slot_id) {
+    if (slot_id < 0 || slot_id >= AUDIO_MIX_SLOTS) return 0u;
+    uint64_t fl = sched_irq_save();
+    spin_lock(&s_mix_lock);
+    uint32_t res = 0u;
+    const audio_mix_slot_t *sl = &s_mix_slots[slot_id];
+    if (sl->active) {
+        uint32_t free_bytes = AUDIO_MIX_RING_BYTES - sl->count;
+        uint32_t fb = mix_slot_frame_bytes(sl);
+        res = (fb > 0u) ? ((free_bytes / fb) * fb) : 0u;
+    }
+    spin_unlock(&s_mix_lock);
+    sched_irq_restore(fl);
+    return res;
+}
+
+int audio_stream_open(uint32_t rate, int channels, int bits) {
+    if (!s_ready) return -1;
+    if (s_compat_slot >= 0) {
+        return audio_mix_reconfig(s_compat_slot, rate, (uint8_t)channels, (uint8_t)bits);
+    }
+    int slot = audio_mix_open(rate, (uint8_t)channels, (uint8_t)bits);
+    if (slot < 0) return -1;
+    s_compat_slot = slot;
+    return 0;
+}
+
+int audio_stream_write(const void *data, uint32_t bytes) {
+    if (s_compat_slot < 0) return -1;
+    return audio_mix_write(s_compat_slot, data, bytes);
 }
 
 void audio_stream_close(void) {
-    if (!s_stream_open && !s_stream_ring) return;
-    audio_stop();
+    if (s_compat_slot < 0) return;
+    int slot = s_compat_slot;
+    s_compat_slot = -1;
+    audio_mix_close(slot);
 }
 
 uint32_t audio_stream_free(void) {
-    if (!s_stream_open) return 0u;
-    uint64_t fl = sched_irq_save();
-    spin_lock(&s_stream_lock);
-    uint32_t free_bytes = AUDIO_STREAM_RING_BYTES - s_stream_count;
-    uint32_t frame_in = (uint32_t)((s_stream_bits / 8) * s_stream_ch);
-    uint32_t res = (frame_in > 0u) ? ((free_bytes / 4u) * frame_in) : 0u;
-    spin_unlock(&s_stream_lock);
-    sched_irq_restore(fl);
-    return res;
+    if (s_compat_slot < 0) return 0u;
+    return audio_mix_free(s_compat_slot);
 }
 
 uint32_t audio_stream_buffered(void) {
-    uint64_t fl = sched_irq_save();
-    spin_lock(&s_stream_lock);
-    uint32_t res = s_stream_count;
-    spin_unlock(&s_stream_lock);
-    sched_irq_restore(fl);
-    return res;
+    if (s_compat_slot < 0) return 0u;
+    return audio_mix_buffered(s_compat_slot);
 }
 
 int audio_stream_active(void) {
-    return s_stream_open;
+    if (s_compat_slot < 0 || s_compat_slot >= AUDIO_MIX_SLOTS) return 0;
+    uint64_t fl = sched_irq_save();
+    spin_lock(&s_mix_lock);
+    int act = (s_compat_slot >= 0 && s_mix_slots[s_compat_slot].active) ? 1 : 0;
+    spin_unlock(&s_mix_lock);
+    sched_irq_restore(fl);
+    return act;
 }
 
 int audio_power_v11_selftest(void) {
@@ -771,7 +1003,7 @@ int audio_power_v11_selftest(void) {
         virtio_snd_set_volume(s_volume);
     }
 
-    /* 2. /dev/dsp ring-buffered stream open -> write -> service -> close */
+    /* 2. /dev/dsp ring-buffered stream + multi-slot software mixer check */
     bool dsp_ok = false;
     if (audio_stream_open(48000u, 2, 16) == 0) {
         uint8_t zero_pcm[1024];
@@ -780,6 +1012,23 @@ int audio_power_v11_selftest(void) {
         audio_service();
         dsp_ok = (wr == (int)sizeof(zero_pcm) && audio_stream_active() == 1);
         audio_stream_close();
+    }
+    {
+        int s0 = audio_mix_open(44100u, 2u, 16u);
+        int s1 = audio_mix_open(11025u, 1u, 8u);
+        if (s0 >= 0 && s1 >= 0 && s0 != s1) {
+            uint8_t p0[512];
+            uint8_t p1[256];
+            memset(p0, 0, sizeof(p0));
+            memset(p1, 128, sizeof(p1));
+            if (audio_mix_write(s0, p0, sizeof(p0)) != (int)sizeof(p0)) dsp_ok = false;
+            if (audio_mix_write(s1, p1, sizeof(p1)) != (int)sizeof(p1)) dsp_ok = false;
+            audio_service();
+        } else {
+            dsp_ok = false;
+        }
+        if (s0 >= 0) audio_mix_close(s0);
+        if (s1 >= 0) audio_mix_close(s1);
     }
     if (posix_dsp_selftest() != 0) dsp_ok = false;
 
@@ -813,8 +1062,11 @@ int audio_power_v11_selftest(void) {
 int audio_init(void) {
     s_ready = 0;
     s_backend = AUDIO_BACKEND_NONE;
+    s_compat_slot = -1;
+    s_mix_started = 0;
+    memset(s_mix_slots, 0, sizeof(s_mix_slots));
     spin_init(&s_audio_lock);
-    spin_init(&s_stream_lock);
+    spin_init(&s_mix_lock);
 
     if (hda_init() == 0) {
         s_backend = AUDIO_BACKEND_HDA;

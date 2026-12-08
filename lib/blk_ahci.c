@@ -13,11 +13,11 @@
 extern uint64_t blk_virt_to_phys(const void *ptr);
 
 #define AHCI_MAX_PORT     8
-#define AHCI_MAX_PRDT     64u
-#define AHCI_CT_SIZE      (0x80u + AHCI_MAX_PRDT * 16u)   /* 1152 byte, 128B hizali */
-#define AHCI_CT_STRIDE    1280u
-#define AHCI_DMA_BYTES    (256u * 1024u)                  /* tek komutta azami 256 KiB */
-#define AHCI_MAX_SECTORS  (AHCI_DMA_BYTES / 512u)         /* 512 sektor */
+#define AHCI_MAX_PRDT     256u
+#define AHCI_CT_SIZE      (0x80u + AHCI_MAX_PRDT * 16u)   /* 4224 byte, 128B hizali */
+#define AHCI_CT_STRIDE    4224u
+#define AHCI_DMA_BYTES    (1024u * 1024u)                 /* tek komutta azami 1 MiB */
+#define AHCI_MAX_SECTORS  (AHCI_DMA_BYTES / 512u)         /* 2048 sektor */
 #define AHCI_PRDT_MAX_SEG (4u * 1024u * 1024u)            /* AHCI PRDT girdi limiti: 4 MiB */
 
 typedef struct {
@@ -41,6 +41,7 @@ static int        s_ctxn = 0;
  * main_kernel 0x200000 BSS sinirini zorlamaz. */
 static uint8_t   *s_dma_pool = 0;
 static uint8_t   *s_bounce = 0;      /* AHCI_DMA_BYTES, 4096B hizali */
+static ahci_sg_t *s_sg = 0;          /* AHCI_MAX_PRDT girdi (blockdev kilidi altinda) */
 
 static void *ahci_alloc_aligned(size_t size, size_t align) {
     uintptr_t raw = (uintptr_t)kmalloc(size + align);
@@ -51,8 +52,8 @@ static void *ahci_alloc_aligned(size_t size, size_t align) {
 }
 
 static int ahci_ensure_pool(void) {
-    if (s_dma_pool && s_bounce) return 0;
-    size_t per_port = 1024u + 256u + AHCI_CT_STRIDE; /* 2560 byte, hepsi >=128B hizali */
+    if (s_dma_pool && s_bounce && s_sg) return 0;
+    size_t per_port = 1024u + 256u + AHCI_CT_STRIDE; /* 5504 byte, hepsi >=128B hizali */
     if (!s_dma_pool) {
         s_dma_pool = (uint8_t *)ahci_alloc_aligned(AHCI_MAX_PORT * per_port, 4096u);
         if (!s_dma_pool) return -1;
@@ -61,15 +62,25 @@ static int ahci_ensure_pool(void) {
         s_bounce = (uint8_t *)ahci_alloc_aligned(AHCI_DMA_BYTES, 4096u);
         if (!s_bounce) return -1;
     }
+    if (!s_sg) {
+        s_sg = (ahci_sg_t *)ahci_alloc_aligned((size_t)AHCI_MAX_PRDT * sizeof(ahci_sg_t), 64u);
+        if (!s_sg) return -1;
+    }
     return 0;
 }
 
 static int ahci_port_stop(volatile uint32_t *p) {
     p[0x18/4] &= ~1u;
     long i;
-    for (i = 0; i < 1000000L; i++) if (!(p[0x18/4] & (1u << 15))) break;
+    for (i = 0; i < 1000000L; i++) {
+        if (!(p[0x18/4] & (1u << 15))) break;
+        __asm__ volatile ("pause");
+    }
     p[0x18/4] &= ~(1u << 4);
-    for (i = 0; i < 1000000L; i++) if (!(p[0x18/4] & (1u << 14))) break;
+    for (i = 0; i < 1000000L; i++) {
+        if (!(p[0x18/4] & (1u << 14))) break;
+        __asm__ volatile ("pause");
+    }
     return 0;
 }
 
@@ -83,6 +94,7 @@ static int ahci_cmd_sg(ahci_ctx_t *c, int write, uint8_t *fis, int fis_dw,
     /* bosta bekle */
     for (t = 0; t < 2000000L; t++) {
         if (!(p[0x38/4] & 1u) && !(p[0x20/4] & 0x88u)) break;
+        __asm__ volatile ("pause");
     }
     if ((p[0x38/4] & 1u) || (p[0x20/4] & 0x88u)) {
         BDBG("[ahci] busy timeout ci=%08X tfd=%08X\n", p[0x38/4], p[0x20/4]);
@@ -121,14 +133,25 @@ static int ahci_cmd_sg(ahci_ctx_t *c, int write, uint8_t *fis, int fis_dw,
     int err = 0;
     const uint32_t err_mask = (1u << 30) | (1u << 29) | (1u << 28) | (1u << 27) | (1u << 26);
     for (t = 0; t < 10000000L; t++) {
-        uint32_t is = p[0x10/4];
-        if (is & err_mask) {   /* TFES/HBFS/HBDS/IFS/INFS */
-            BDBG("[ahci] is=%08X tfd=%08X serr=%08X\n", is, p[0x20/4], p[0x30/4]);
-            p[0x10/4] = is;
-            err = -1;
+        if (!(p[0x38/4] & 1u)) {
+            uint32_t is = p[0x10/4];
+            if (is & err_mask) {
+                BDBG("[ahci] is=%08X tfd=%08X serr=%08X\n", is, p[0x20/4], p[0x30/4]);
+                p[0x10/4] = is;
+                err = -1;
+            }
             break;
         }
-        if (!(p[0x38/4] & 1u)) break;
+        if ((t & 63L) == 63L) {
+            uint32_t is = p[0x10/4];
+            if (is & err_mask) {   /* TFES/HBFS/HBDS/IFS/INFS */
+                BDBG("[ahci] is=%08X tfd=%08X serr=%08X\n", is, p[0x20/4], p[0x30/4]);
+                p[0x10/4] = is;
+                err = -1;
+                break;
+            }
+        }
+        __asm__ volatile ("pause");
     }
     if ((p[0x38/4] & 1u) && !err) {
         BDBG("[ahci] timeout ci=%08X\n", p[0x38/4]);
@@ -216,19 +239,19 @@ static uint32_t ahci_build_sg(ahci_ctx_t *c, const void *buf, uint32_t max_bytes
 static int ahci_transfer(ahci_ctx_t *c, int write, uint64_t lba, uint32_t count,
                          void *buf) {
     if (count == 0) return 0;
+    if (!s_sg && ahci_ensure_pool() != 0) return -1;
     uint8_t *p = (uint8_t *)buf;
-    ahci_sg_t sg[AHCI_MAX_PRDT];
 
     while (count) {
         uint32_t max_secs = count > AHCI_MAX_SECTORS ? AHCI_MAX_SECTORS : count;
         int sg_n = 0;
-        uint32_t sg_bytes = ahci_build_sg(c, p, max_secs * 512u, sg, &sg_n);
+        uint32_t sg_bytes = ahci_build_sg(c, p, max_secs * 512u, s_sg, &sg_n);
 
         if (sg_bytes >= 512u && sg_n > 0) {
             uint32_t chunk = sg_bytes / 512u;
             uint8_t fis[20];
             ahci_fis(fis, write ? 0x35 : 0x25, lba, (uint16_t)chunk);
-            if (ahci_cmd_sg(c, write, fis, 5, sg, sg_n) != 0) return -1;
+            if (ahci_cmd_sg(c, write, fis, 5, s_sg, sg_n) != 0) return -1;
             p += sg_bytes;
             lba += chunk;
             count -= chunk;
@@ -284,7 +307,10 @@ static int ahci_port_init(ahci_ctx_t *c) {
     memset(c->cl, 0, 1024);
     memset(c->fis, 0, 256);
     p[0x18/4] |= (1u << 4) | (1u << 2) | (1u << 1) | (1u << 28); /* FRE|POD|SUD|ICC */
-    for (long t = 0; t < 1000000L; t++) if (!(p[0x18/4] & (1u << 14))) break;
+    for (long t = 0; t < 1000000L; t++) {
+        if (!(p[0x18/4] & (1u << 14))) break;
+        __asm__ volatile ("pause");
+    }
     p[0x18/4] |= 1u;          /* ST  */
     BDBG("[ahci] clb=%08X:%08X fb=%08X:%08X s64a=%d cmd=%08X\n",
          p[0x04/4], p[0x00/4], p[0x0C/4], p[0x08/4], c->s64a, p[0x18/4]);

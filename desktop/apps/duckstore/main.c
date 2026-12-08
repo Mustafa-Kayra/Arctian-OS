@@ -22,6 +22,7 @@
  * Taban adres sabittir (DS_DEFAULT_URL).
  * ================================================================== */
 #include "app.h"
+#include "dsk.h"
 #include "wlf.h"
 #include "adl_wolf.h"
 #include "svg.h"
@@ -36,7 +37,7 @@ static uint32_t ds_icon_hash(const char *s) {
     return h ? h : 1u;
 }
 
-#define DS_MAX_APPS   32
+#define DS_MAX_APPS   48
 #define DS_MAX_WALLS  24
 #define DS_URL_MAX    288
 #define DS_ICON_MAX   1200
@@ -61,6 +62,7 @@ typedef struct {
     char pkg[DS_PKG_MAX];
     char icon[DS_ICON_MAX];
     char perm[64];
+    int  is_system;
 } ds_app_t;
 
 typedef enum {
@@ -293,14 +295,65 @@ static lv_obj_t *ds_app_icon(lv_obj_t *parent, const ds_app_t *a, int size) {
     return ds_tile(parent, a->title[0] ? a->title : a->id, ds_color_for(a->id), size, size / 5);
 }
 
-/* ---------------- Yardimci widget'lar ---------------- */
-/* Spec: ana dugme30-32 px,6 px yaricap, vurgu zemin, beyaz; ikincil
+/* ---------------- Liquid Glass tema & yardimci widget'lar ---------------- */
+static int ds_dark_glass(void) { return !adl_light() && !adl_contrast(); }
+static uint32_t ds_col_card(void)     { return ds_dark_glass() ? 0x151B28u : ADL_SURFACE; }
+static uint32_t ds_col_card_brd(void) { return ds_dark_glass() ? 0xFFFFFFu : ADL_BORDER; }
+static lv_opa_t ds_opa_card_brd(void) { return ds_dark_glass() ? 22 : (adl_contrast() ? 160 : 210); }
+static uint32_t ds_col_nav_bg(void)   { return ds_dark_glass() ? 0x111520u : ADL_SURFACE; }
+static uint32_t ds_col_nav_on(void)   { return ds_dark_glass() ? 0x1C2436u : ADL_SURFACE_2; }
+static uint32_t ds_col_inp(void)      { return ds_dark_glass() ? 0x0D111Au : ADL_SURFACE_2; }
+
+static void ds_style_card(lv_obj_t *c, int radius_dp, int pad_dp) {
+    lv_obj_set_style_radius(c, dk_s(radius_dp), 0);
+    lv_obj_set_style_bg_color(c, lv_color_hex(ds_col_card()), 0);
+    lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(c, 1, 0);
+    lv_obj_set_style_border_color(c, lv_color_hex(ds_col_card_brd()), 0);
+    lv_obj_set_style_border_opa(c, ds_opa_card_brd(), 0);
+    lv_obj_set_style_pad_all(c, dk_s(pad_dp), 0);
+}
+
+static void ds_size_fmt(char *out, int cap, const char *sz) {
+    if (!out || cap <= 0) return;
+    if (!sz || !sz[0]) { dcpy(out, cap, "?"); return; }
+    int has_unit = 0;
+    for (int i = 0; sz[i]; i++) {
+        if (sz[i] == 'B' || sz[i] == 'b') { has_unit = 1; break; }
+    }
+    dcpy(out, cap, sz);
+    if (!has_unit) dcat(out, cap, " KB");
+}
+
+static lv_obj_t *ds_badge_pill(lv_obj_t *parent, const char *txt,
+                               uint32_t bg, uint32_t fg) {
+    lv_obj_t *p = lv_obj_create(parent);
+    lv_obj_remove_style_all(p);
+    lv_obj_set_size(p, LV_SIZE_CONTENT, dk_s(26));
+    lv_obj_set_style_radius(p, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(p, lv_color_hex(bg), 0);
+    lv_obj_set_style_bg_opa(p, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(p, 1, 0);
+    lv_obj_set_style_border_color(p, lv_color_hex(ds_col_card_brd()), 0);
+    lv_obj_set_style_border_opa(p, ds_opa_card_brd(), 0);
+    lv_obj_set_style_pad_hor(p, dk_s(9), 0);
+    lv_obj_set_flex_flow(p, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(p, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_remove_flag(p, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *l = lv_label_create(p);
+    lv_label_set_text(l, txt);
+    lv_obj_set_style_text_color(l, lv_color_hex(fg), 0);
+    if (s_font_small) lv_obj_set_style_text_font(l, s_font_small, 0);
+    return p;
+}
+
+/* Spec: ana dugme 30-32 px, 6 px yaricap, vurgu zemin, beyaz; ikincil
  * dugme koyu zemin + kenarlik. */
 static lv_obj_t *ds_button(lv_obj_t *parent, const char *txt, uint32_t bg,
                            uint32_t fg, int w, int h) {
     lv_obj_t *b = lv_button_create(parent);
     lv_obj_set_size(b, w, h);
-    lv_obj_set_style_radius(b, 6, 0);
+    lv_obj_set_style_radius(b, dk_s(8), 0);
     lv_obj_set_style_bg_color(b, lv_color_hex(bg), 0);
     lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(b, 0, 0);
@@ -312,11 +365,12 @@ static lv_obj_t *ds_button(lv_obj_t *parent, const char *txt, uint32_t bg,
     return b;
 }
 
-/* Ikincil dugme: koyu zemin +1 px kenarlik (spec: #1e2129 / #333a47) */
+/* Ikincil dugme: koyu zemin + 1 px kenarlik */
 static lv_obj_t *ds_button_ol(lv_obj_t *parent, const char *txt, int w, int h) {
-    lv_obj_t *b = ds_button(parent, txt, ADL_SURFACE_2, ADL_TEXT, w, h);
+    lv_obj_t *b = ds_button(parent, txt, ds_dark_glass() ? 0x1D2536u : ADL_SURFACE_2, ADL_TEXT, w, h);
     lv_obj_set_style_border_width(b, 1, 0);
-    lv_obj_set_style_border_color(b, lv_color_hex(ADL_BORDER), 0);
+    lv_obj_set_style_border_color(b, lv_color_hex(ds_col_card_brd()), 0);
+    lv_obj_set_style_border_opa(b, ds_opa_card_brd(), 0);
     return b;
 }
 
@@ -355,8 +409,47 @@ static void ds_make_url(char *out, int cap, const char *path) {
     else { dcpy(out, cap, g_base_url); dcat(out, cap, path); }
 }
 
+static void ds_app_wlf_path(const char *id, char *out, int cap) {
+    dcpy(out, cap, "C:/apps/");
+    dcat(out, cap, id);
+    dcat(out, cap, ".wlf");
+}
+
+/* C:/apps/<id>.wlf varligini ve WLF_FLAG_SYSTEM / AFS_MODE_PROTECTED
+ * korumasini dogrudan dosya ve sicil uzerinden denetler. */
+static void ds_pkg_state(const char *id, int *out_inst, int *out_sys) {
+    int inst = (arctian_store && arctian_store->installed) ? arctian_store->installed(id) : 0;
+    int sys  = (arctian_store && arctian_store->is_system) ? arctian_store->is_system(id) : 0;
+    if (s_asi && s_asi->fs && s_asi->fs->stat && id && id[0]) {
+        char path[96];
+        ds_app_wlf_path(id, path, sizeof(path));
+        asi_stat_t st;
+        if (s_asi->fs->stat(path, &st) == 0 && !st.is_dir && st.size >= WLF_HEADER_SIZE) {
+            inst = 1;
+            if (st.mode & AFS_MODE_PROTECTED) sys = 1;
+            if (!sys && s_asi->fs->read_path) {
+                wlf_header_t hdr;
+                if (s_asi->fs->read_path(path, &hdr, (uint32_t)sizeof(hdr)) >= (uint32_t)sizeof(hdr) &&
+                    hdr.magic == WLF_MAGIC && (hdr.flags & WLF_FLAG_SYSTEM)) {
+                    sys = 1;
+                }
+            }
+        }
+    }
+    if (out_inst) *out_inst = inst;
+    if (out_sys)  *out_sys  = sys;
+}
+
 static int ds_installed(const char *id) {
-    return (arctian_store && arctian_store->installed) ? arctian_store->installed(id) : 0;
+    int inst = 0;
+    ds_pkg_state(id, &inst, 0);
+    return inst;
+}
+
+static int ds_is_system(const char *id) {
+    int sys = 0;
+    ds_pkg_state(id, 0, &sys);
+    return sys;
 }
 
 /* ---------------- Yapilandirma (C:/etc/store.cfg + wfstore.txt) ---------------- */
@@ -419,46 +512,155 @@ typedef struct {
     const char *pkg;
     const char *perm;
     const char *icon;
+    int         is_system;
 } ds_builtin_t;
 
 static const ds_builtin_t g_builtin_apps[] = {
     {
-        "safak", "Şafak", "Ofis", "0.8.4", "Arctian", "39",
+        "firefox", "Mozilla Firefox 161", "İnternet", "161.0.1", "Mozilla / Arctian", "169 MB",
+        "Tam masaüstü Firefox (Wayland, Gecko, DevTools, Türkçe).",
+        "https://github.com/withermen/Arctian-OS/releases/download/apps-v1/firefox.wlf",
+        "net,fs",
+        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#FF7139\" stroke-width=\"1.8\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M3.6 9h16.8M3.6 15h16.8M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18\"/></svg>",
+        0
+    },
+    {
+        "doom", "DOOM", "Oyunlar", "1.10", "id Software / Arctian", "513 KB",
+        "Klasik id Software birinci şahıs nişancı oyunu — Ring-3 motoru ve DOOM1.WAD desteği.",
+        "https://github.com/withermen/Arctian-OS/releases/download/apps-v1/doom.wlf",
+        "fs",
+        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#EF4444\" stroke-width=\"1.8\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 3v4M12 17v4M3 12h4M17 12h4\"/><circle cx=\"12\" cy=\"12\" r=\"2.5\"/></svg>",
+        0
+    },
+    {
+        "raycaster", "3D Raycaster", "Oyunlar", "1.0", "Arctian", "86 KB",
+        "Gerçek zamanlı 3B ışın izlemeli labirent motoru — yüksek hızlı Ring-3 framebuffer çizimi.",
+        "https://github.com/withermen/Arctian-OS/releases/download/apps-v1/raycaster.wlf",
+        "fs",
+        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#A855F7\" stroke-width=\"1.8\"><path d=\"M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z\"/><path d=\"M12 12l8-4.5M12 12v9M12 12L4 7.5\"/></svg>",
+        0
+    },
+    {
+        "medya", "Medya Oynatıcı", "Medya", "1.0", "Arctian", "207 KB",
+        "WAV, MP3, OGG ve FLAC ses/medya oynatıcı — spektrum görselleştirici ve çalma listesi.",
+        "https://github.com/withermen/Arctian-OS/releases/download/apps-v1/medya.wlf",
+        "fs",
+        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#EC4899\" stroke-width=\"1.8\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M10 8l6 4-6 4V8z\"/></svg>",
+        1
+    },
+    {
+        "safak", "Şafak", "Ofis", "0.8.4", "Arctian", "39 KB",
         "Arctian Ofis başlangıç ekranı — son belgeler, arama ve tek tıkla uygulama başlatıcı.",
         "https://github.com/withermen/Arctian-OS/releases/download/apps-v1/safak.wlf",
         "fs,exec",
-        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#93C5FD\" stroke-width=\"1.8\"><rect x=\"3\" y=\"3\" width=\"8\" height=\"8\" rx=\"1.5\"/><rect x=\"13\" y=\"3\" width=\"8\" height=\"8\" rx=\"1.5\"/><rect x=\"3\" y=\"13\" width=\"8\" height=\"8\" rx=\"1.5\"/><rect x=\"13\" y=\"13\" width=\"8\" height=\"8\" rx=\"1.5\"/></svg>"
+        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#93C5FD\" stroke-width=\"1.8\"><rect x=\"3\" y=\"3\" width=\"8\" height=\"8\" rx=\"1.5\"/><rect x=\"13\" y=\"3\" width=\"8\" height=\"8\" rx=\"1.5\"/><rect x=\"3\" y=\"13\" width=\"8\" height=\"8\" rx=\"1.5\"/><rect x=\"13\" y=\"13\" width=\"8\" height=\"8\" rx=\"1.5\"/></svg>",
+        0
     },
     {
-        "murekkep", "Mürekkep", "Ofis", "0.8.5", "Arctian", "55",
+        "murekkep", "Mürekkep", "Ofis", "0.8.5", "Arctian", "55 KB",
         "Markdown ve düz metin belge editörü. Aç / Farklı Kaydet penceresi ile tüm klasörlerde çalışır.",
         "https://github.com/withermen/Arctian-OS/releases/download/apps-v1/murekkep.wlf",
         "fs,exec",
-        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#60A5FA\" stroke-width=\"1.8\"><path d=\"M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z\"/><path d=\"M14 3v6h6M8 13h8M8 17h6\"/></svg>"
+        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#60A5FA\" stroke-width=\"1.8\"><path d=\"M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z\"/><path d=\"M14 3v6h6M8 13h8M8 17h6\"/></svg>",
+        0
     },
     {
-        "abakus", "Abaküs", "Ofis", "0.8.4", "Arctian", "66",
+        "abakus", "Abaküs", "Ofis", "0.8.4", "Arctian", "66 KB",
         "Hücreli hesap tablosu — TOPLA/ORT formülleri, iki sayfa ve CSV Aç / Farklı Kaydet desteği.",
         "https://github.com/withermen/Arctian-OS/releases/download/apps-v1/abakus.wlf",
         "fs,exec",
-        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#34D399\" stroke-width=\"1.8\"><rect x=\"3\" y=\"3\" width=\"18\" height=\"18\" rx=\"2\"/><path d=\"M3 9h18M3 15h18M9 3v18M15 3v18\"/></svg>"
+        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#34D399\" stroke-width=\"1.8\"><rect x=\"3\" y=\"3\" width=\"18\" height=\"18\" rx=\"2\"/><path d=\"M3 9h18M3 15h18M9 3v18M15 3v18\"/></svg>",
+        0
     },
     {
-        "sahne", "Sahne", "Ofis", "0.8.4", "Arctian", "61",
+        "sahne", "Sahne", "Ofis", "0.8.4", "Arctian", "61 KB",
         "Slayt sunum editörü — yerinde metin düzenleme, tema seçimi ve .sln Aç / Farklı Kaydet.",
         "https://github.com/withermen/Arctian-OS/releases/download/apps-v1/sahne.wlf",
         "fs,exec",
-        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#FB923C\" stroke-width=\"1.8\"><rect x=\"2\" y=\"4\" width=\"20\" height=\"13\" rx=\"2\"/><path d=\"M8 21h8M12 17v4M7 10h10\"/></svg>"
+        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#FB923C\" stroke-width=\"1.8\"><rect x=\"2\" y=\"4\" width=\"20\" height=\"13\" rx=\"2\"/><path d=\"M8 21h8M12 17v4M7 10h10\"/></svg>",
+        0
     },
     {
-        "mercek", "Mercek", "Ofis", "0.8.6", "Arctian", "50",
+        "mercek", "Mercek", "Ofis", "0.8.6", "Arctian", "50 KB",
         "PDF ve PNG belge görüntüleyici — sayfa gezintisi, yakınlaştırma ve FlateDecode desteği.",
         "https://github.com/withermen/Arctian-OS/releases/download/apps-v1/mercek.wlf",
         "fs,exec",
-        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#F87171\" stroke-width=\"1.8\"><circle cx=\"11\" cy=\"11\" r=\"7\"/><path d=\"M20 20l-4-4\"/></svg>"
+        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#F87171\" stroke-width=\"1.8\"><circle cx=\"11\" cy=\"11\" r=\"7\"/><path d=\"M20 20l-4-4\"/></svg>",
+        0
+    },
+    {
+        "python", "Python", "Geliştirici", "1.0", "Arctian", "615 KB",
+        "MicroPython yorumlayıcısı ve etkileşimli REPL — .py betiklerini doğrudan çalıştırır.",
+        "https://github.com/withermen/Arctian-OS/releases/download/apps-v1/python.wlf",
+        "fs,exec",
+        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#3B82F6\" stroke-width=\"1.8\"><path d=\"M8 7l-4 5 4 5M16 7l4 5-4 5M13 5l-2 14\"/></svg>",
+        1
+    },
+    {
+        "lua", "Lua 5.4", "Geliştirici", "5.4.7", "Arctian", "351 KB",
+        "Resmi Lua 5.4.7 betik dili yorumlayıcısı ve etkileşimli kabuk ortamı.",
+        "https://github.com/withermen/Arctian-OS/releases/download/apps-v1/lua.wlf",
+        "fs,exec",
+        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#60A5FA\" stroke-width=\"1.8\"><circle cx=\"11\" cy=\"13\" r=\"7\"/><circle cx=\"18\" cy=\"6\" r=\"2\"/></svg>",
+        1
+    },
+    {
+        "sqlite3", "SQLite 3", "Geliştirici", "3.54.1", "Arctian", "1.5 MB",
+        "SQLite 3 gömülü ilişkisel veritabanı motoru ve komut satırı SQL istemcisi.",
+        "https://github.com/withermen/Arctian-OS/releases/download/apps-v1/sqlite3.wlf",
+        "fs",
+        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#06B6D4\" stroke-width=\"1.8\"><ellipse cx=\"12\" cy=\"6\" rx=\"7\" ry=\"3\"/><path d=\"M5 6v12c0 1.66 3.13 3 7 3s7-1.34 7-3V6M5 12c0 1.66 3.13 3 7 3s7-1.34 7-3\"/></svg>",
+        1
+    },
+    {
+        "make", "GNU Make", "Geliştirici", "4.4.1", "GNU / Arctian", "341 KB",
+        "GNU Make 4.4.1 derleme otomasyon aracı — Makefile projelerini yerel olarak derler.",
+        "https://github.com/withermen/Arctian-OS/releases/download/apps-v1/make.wlf",
+        "fs,exec",
+        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#F59E0B\" stroke-width=\"1.8\"><path d=\"M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z\"/></svg>",
+        1
+    },
+    {
+        "nano", "Nano", "Geliştirici", "1.0", "GNU / Arctian", "67 KB",
+        "Terminal tabanlı hafif ve hızlı metin düzenleyici — kod ve yapılandırma dosyaları için.",
+        "https://github.com/withermen/Arctian-OS/releases/download/apps-v1/nano.wlf",
+        "fs",
+        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#10B981\" stroke-width=\"1.8\"><path d=\"M12 20h9M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z\"/></svg>",
+        1
+    },
+    {
+        "fetch", "Fetch", "Geliştirici", "1.0", "Arctian", "543 KB",
+        "TLS 1.3 destekli HTTPS komut satırı indiricisi ve REST API istemcisi.",
+        "https://github.com/withermen/Arctian-OS/releases/download/apps-v1/fetch.wlf",
+        "net,fs",
+        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#38BDF8\" stroke-width=\"1.8\"><path d=\"M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2\"/></svg>",
+        1
+    },
+    {
+        "tcc", "TCC", "Geliştirici", "0.9.27", "Bellard / Arctian", "367 KB",
+        "Tiny C Compiler 0.9.27 — Arctian OS üzerinde doğrudan hızlı C derleyicisi.",
+        "https://github.com/withermen/Arctian-OS/releases/download/apps-v1/tcc.wlf",
+        "fs,exec",
+        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#818CF8\" stroke-width=\"1.8\"><rect x=\"4\" y=\"4\" width=\"16\" height=\"16\" rx=\"2\"/><path d=\"M9 9h6v6H9zM9 1v3M15 1v3M9 20v3M15 20v3M1 9h3M1 15h3M20 9h3M20 15h3\"/></svg>",
+        1
+    },
+    {
+        "busybox", "BusyBox", "Geliştirici", "1.0", "Arctian", "383 KB",
+        "POSIX kabuk ve temel UNIX araç takımı (sh, ls, grep, sed, awk, cat ve daha fazlası).",
+        "https://github.com/withermen/Arctian-OS/releases/download/apps-v1/busybox.wlf",
+        "fs,exec",
+        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#94A3B8\" stroke-width=\"1.8\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"2\"/><path d=\"M7 10l3 3-3 3M13 16h4\"/></svg>",
+        1
     }
 };
 #define DS_BUILTIN_N ((int)(sizeof(g_builtin_apps) / sizeof(g_builtin_apps[0])))
+
+static int ds_find_ci(const char *id) {
+    for (int i = 0; i < g_app_count; i++) {
+        if (deq_ci(g_apps[i].id, id)) return i;
+    }
+    return -1;
+}
 
 static void ds_enrich_app(ds_app_t *a) {
     if (!a || !a->id[0]) return;
@@ -474,6 +676,7 @@ static void ds_enrich_app(ds_app_t *a) {
             if (!a->pkg[0])       dcpy(a->pkg, sizeof(a->pkg), b->pkg);
             if (!a->perm[0])      dcpy(a->perm, sizeof(a->perm), b->perm);
             if (!a->icon[0])      dcpy(a->icon, sizeof(a->icon), b->icon);
+            if (b->is_system)     a->is_system = 1;
             return;
         }
     }
@@ -482,49 +685,75 @@ static void ds_enrich_app(ds_app_t *a) {
     if (!a->publisher[0]) dcpy(a->publisher, sizeof(a->publisher), "Arctian");
 }
 
-static void ds_load_offline_catalog(void) {
+static void ds_seed_builtins(void) {
     g_app_count = 0;
     for (int i = 0; i < DS_BUILTIN_N && g_app_count < DS_MAX_APPS; i++) {
         ds_app_t *a = &g_apps[g_app_count++];
         for (unsigned k = 0; k < sizeof(*a); k++) ((char *)a)[k] = 0;
         dcpy(a->id, sizeof(a->id), g_builtin_apps[i].id);
         ds_enrich_app(a);
-        if (arctian_store && arctian_store->installed_version) {
-            const char *iv = arctian_store->installed_version(a->id);
-            if (iv && iv[0]) dcpy(a->version, sizeof(a->version), iv);
-        }
     }
-    if (arctian_store && arctian_store->count_installed) {
-        int cnt = arctian_store->count_installed();
-        for (int i = 0; i < cnt && g_app_count < DS_MAX_APPS; i++) {
-            const char *id = arctian_store->installed_id(i);
-            if (!id || !id[0]) continue;
-            int dup = 0;
-            for (int j = 0; j < g_app_count; j++) {
-                if (deq_ci(g_apps[j].id, id)) { dup = 1; break; }
-            }
-            if (dup) continue;
-            ds_app_t *a = &g_apps[g_app_count++];
-            for (unsigned k = 0; k < sizeof(*a); k++) ((char *)a)[k] = 0;
-            dcpy(a->id, sizeof(a->id), id);
-            const char *t = arctian_store->installed_title(i);
-            const char *v = arctian_store->installed_version_at(i);
-            if (t && t[0]) dcpy(a->title, sizeof(a->title), t);
-            if (v && v[0]) dcpy(a->version, sizeof(a->version), v);
-            dcpy(a->category, sizeof(a->category), "Yüklü");
-            dcpy(a->publisher, sizeof(a->publisher), "Yerel");
-            dcpy(a->desc, sizeof(a->desc), "Cihazda kurulu uygulama.");
-        }
+}
+
+static void ds_merge_installed(void) {
+    if (!arctian_store || !arctian_store->count_installed) return;
+    int cnt = arctian_store->count_installed();
+    for (int i = 0; i < cnt && g_app_count < DS_MAX_APPS; i++) {
+        const char *id = arctian_store->installed_id(i);
+        if (!id || !id[0]) continue;
+        if (ds_find_ci(id) >= 0) continue;
+        ds_app_t *a = &g_apps[g_app_count++];
+        for (unsigned k = 0; k < sizeof(*a); k++) ((char *)a)[k] = 0;
+        dcpy(a->id, sizeof(a->id), id);
+        const char *t = arctian_store->installed_title(i);
+        const char *v = arctian_store->installed_version_at(i);
+        if (t && t[0]) dcpy(a->title, sizeof(a->title), t);
+        if (v && v[0]) dcpy(a->version, sizeof(a->version), v);
+        dcpy(a->category, sizeof(a->category), "Yüklü");
+        dcpy(a->publisher, sizeof(a->publisher), "Arctian");
+        dcpy(a->desc, sizeof(a->desc), "Cihazda kurulu Ring-3 .wlf uygulaması.");
+        a->is_system = ds_is_system(id);
     }
+}
+
+static void ds_load_offline_catalog(void) {
+    ds_seed_builtins();
+    ds_merge_installed();
     g_feed_ok = g_app_count > 0;
     g_offline_fallback = 1;
     g_is_dsf = 0;
 }
 
 /* ---------------- Feed ayristirma (DSF @app + catalog.txt ad=url) ---------------- */
-static void ds_feed_parse(const char *t, uint32_t n) {
+static void ds_merge_entry(const ds_app_t *src) {
+    if (!src || !src->id[0]) return;
+    int idx = ds_find_ci(src->id);
+    ds_app_t *dst = 0;
+    if (idx >= 0) {
+        dst = &g_apps[idx];
+    } else {
+        if (g_app_count >= DS_MAX_APPS) return;
+        dst = &g_apps[g_app_count++];
+        for (unsigned k = 0; k < sizeof(*dst); k++) ((char *)dst)[k] = 0;
+        dcpy(dst->id, sizeof(dst->id), src->id);
+    }
+    if (src->title[0])     dcpy(dst->title, sizeof(dst->title), src->title);
+    if (src->category[0])  dcpy(dst->category, sizeof(dst->category), src->category);
+    if (src->version[0])   dcpy(dst->version, sizeof(dst->version), src->version);
+    if (src->publisher[0]) dcpy(dst->publisher, sizeof(dst->publisher), src->publisher);
+    if (src->size[0])      dcpy(dst->size, sizeof(dst->size), src->size);
+    if (src->desc[0])      dcpy(dst->desc, sizeof(dst->desc), src->desc);
+    if (src->pkg[0])       dcpy(dst->pkg, sizeof(dst->pkg), src->pkg);
+    if (src->icon[0])      dcpy(dst->icon, sizeof(dst->icon), src->icon);
+    if (src->perm[0])      dcpy(dst->perm, sizeof(dst->perm), src->perm);
+    ds_enrich_app(dst);
+}
+
+static void ds_feed_parse(const char *t, uint32_t n, int merge_builtins) {
     g_app_count = 0;
     g_is_dsf = 0;
+    if (merge_builtins) ds_seed_builtins();
+
     for (uint32_t i = 0; i + 4 <= n; i++) {
         if ((i == 0 || t[i - 1] == '\n' || t[i - 1] == '\r') &&
             t[i] == '@' && t[i + 1] == 'a' && t[i + 2] == 'p' && t[i + 3] == 'p') {
@@ -533,7 +762,8 @@ static void ds_feed_parse(const char *t, uint32_t n) {
         }
     }
 
-    ds_app_t *cur = 0;
+    ds_app_t tmp;
+    int has_tmp = 0;
     uint32_t i = 0;
     while (i < n) {
         uint32_t ls = i;
@@ -546,12 +776,12 @@ static void ds_feed_parse(const char *t, uint32_t n) {
         if (g_is_dsf) {
             if (ll == 4 && t[ls] == '@' && t[ls + 1] == 'a' &&
                 t[ls + 2] == 'p' && t[ls + 3] == 'p') {
-                if (g_app_count >= DS_MAX_APPS) { cur = 0; continue; }
-                cur = &g_apps[g_app_count++];
-                for (unsigned k = 0; k < sizeof(*cur); k++) ((char *)cur)[k] = 0;
+                if (has_tmp) ds_merge_entry(&tmp);
+                for (unsigned k = 0; k < sizeof(tmp); k++) ((char *)&tmp)[k] = 0;
+                has_tmp = 1;
                 continue;
             }
-            if (!cur) continue;
+            if (!has_tmp) continue;
 
             uint32_t eq = ls;
             while (eq < le && t[eq] != '=') eq++;
@@ -561,41 +791,38 @@ static void ds_feed_parse(const char *t, uint32_t n) {
             char val[DS_ICON_MAX];
             pct_dec(val, sizeof(val), t + eq + 1, (int)(le - eq - 1));
 
-            if (key_is(key, klen, "id")) dcpy(cur->id, sizeof(cur->id), val);
-            else if (key_is(key, klen, "title")) dcpy(cur->title, sizeof(cur->title), val);
-            else if (key_is(key, klen, "category")) dcpy(cur->category, sizeof(cur->category), val);
-            else if (key_is(key, klen, "version")) dcpy(cur->version, sizeof(cur->version), val);
-            else if (key_is(key, klen, "publisher")) dcpy(cur->publisher, sizeof(cur->publisher), val);
-            else if (key_is(key, klen, "size")) dcpy(cur->size, sizeof(cur->size), val);
-            else if (key_is(key, klen, "desc")) dcpy(cur->desc, sizeof(cur->desc), val);
-            else if (key_is(key, klen, "package")) dcpy(cur->pkg, sizeof(cur->pkg), val);
-            else if (key_is(key, klen, "icon")) dcpy(cur->icon, sizeof(cur->icon), val);
-            else if (key_is(key, klen, "permissions")) dcpy(cur->perm, sizeof(cur->perm), val);
+            if (key_is(key, klen, "id")) dcpy(tmp.id, sizeof(tmp.id), val);
+            else if (key_is(key, klen, "title")) dcpy(tmp.title, sizeof(tmp.title), val);
+            else if (key_is(key, klen, "category")) dcpy(tmp.category, sizeof(tmp.category), val);
+            else if (key_is(key, klen, "version")) dcpy(tmp.version, sizeof(tmp.version), val);
+            else if (key_is(key, klen, "publisher")) dcpy(tmp.publisher, sizeof(tmp.publisher), val);
+            else if (key_is(key, klen, "size")) dcpy(tmp.size, sizeof(tmp.size), val);
+            else if (key_is(key, klen, "desc")) dcpy(tmp.desc, sizeof(tmp.desc), val);
+            else if (key_is(key, klen, "package")) dcpy(tmp.pkg, sizeof(tmp.pkg), val);
+            else if (key_is(key, klen, "icon")) dcpy(tmp.icon, sizeof(tmp.icon), val);
+            else if (key_is(key, klen, "permissions")) dcpy(tmp.perm, sizeof(tmp.perm), val);
         } else {
             /* Satir bazli katalog: ad=url */
             uint32_t eq = ls;
             while (eq < le && t[eq] != '=') eq++;
             if (eq <= ls || eq >= le) continue;
-            if (g_app_count >= DS_MAX_APPS) break;
-            cur = &g_apps[g_app_count++];
-            for (unsigned k = 0; k < sizeof(*cur); k++) ((char *)cur)[k] = 0;
+            for (unsigned k = 0; k < sizeof(tmp); k++) ((char *)&tmp)[k] = 0;
 
             int idlen = (int)(eq - ls);
-            if (idlen >= (int)sizeof(cur->id)) idlen = (int)sizeof(cur->id) - 1;
-            for (int k = 0; k < idlen; k++) cur->id[k] = t[ls + (uint32_t)k];
-            cur->id[idlen] = 0;
+            if (idlen >= (int)sizeof(tmp.id)) idlen = (int)sizeof(tmp.id) - 1;
+            for (int k = 0; k < idlen; k++) tmp.id[k] = t[ls + (uint32_t)k];
+            tmp.id[idlen] = 0;
 
             int vlen = (int)(le - eq - 1);
-            if (vlen >= (int)sizeof(cur->pkg)) vlen = (int)sizeof(cur->pkg) - 1;
-            for (int k = 0; k < vlen; k++) cur->pkg[k] = t[eq + 1 + (uint32_t)k];
-            cur->pkg[vlen] = 0;
+            if (vlen >= (int)sizeof(tmp.pkg)) vlen = (int)sizeof(tmp.pkg) - 1;
+            for (int k = 0; k < vlen; k++) tmp.pkg[k] = t[eq + 1 + (uint32_t)k];
+            tmp.pkg[vlen] = 0;
 
-            ds_enrich_app(cur);
+            ds_merge_entry(&tmp);
         }
     }
-    if (g_is_dsf) {
-        for (int k = 0; k < g_app_count; k++) ds_enrich_app(&g_apps[k]);
-    }
+    if (g_is_dsf && has_tmp) ds_merge_entry(&tmp);
+    if (merge_builtins) ds_merge_installed();
 }
 
 static int ds_feed_load(void) {
@@ -612,7 +839,7 @@ static int ds_feed_load(void) {
         ds_load_offline_catalog();
         return -1;
     }
-    ds_feed_parse(body, len);
+    ds_feed_parse(body, len, 1);
     if (g_app_count == 0) {
         ds_load_offline_catalog();
         return -1;
@@ -648,7 +875,7 @@ static int ds_search_server(const char *q) {
     uint32_t len = 0;
     const char *body = ds_http_get(url, &len);
     if (!body || len == 0) return -1;
-    ds_feed_parse(body, len);
+    ds_feed_parse(body, len, 0);
     return g_app_count > 0 ? 0 : -1;
 }
 
@@ -804,15 +1031,41 @@ static void ds_walls_fetch(void) {
     }
 }
 
-/* Uygulama kurulumu: indirme fiber'de, kurulum (UI) done'da */
+/* Uygulama kurulumu: akisli indirme fiber'de (buyuk paketler dahil),
+ * RSA-2048 dogrulama + C:/apps/<id>.wlf yazimi + baslat menusu taramasi done'da. */
 static char g_inst_url[DS_PKG_MAX + DS_URL_MAX];
+static uint8_t *g_inst_alloc;
 static const char *g_inst_body;
 static uint32_t g_inst_len;
 
 static void ds_install_work(void *u) {
     (void)u;
+    g_inst_alloc = 0;
     g_inst_body = 0;
     g_inst_len = 0;
+    if (s_asi && s_asi->net && s_asi->net->download && s_asi->mem && s_asi->mem->alloc) {
+        uint32_t want = 0;
+        int probed = 0;
+        if (s_asi->net->dl_size && s_asi->net->dl_size(g_inst_url, &want) == 0 &&
+            want > WLF_HEADER_SIZE && want <= WLF_MAX_PACKAGE) {
+            probed = 1;
+        }
+        uint32_t cap_buf = probed ? want + 4096u : (2u * 1024u * 1024u);
+        if (cap_buf > WLF_MAX_PACKAGE) cap_buf = WLF_MAX_PACKAGE;
+        uint8_t *buf = (uint8_t *)s_asi->mem->alloc(cap_buf);
+        if (buf) {
+            uint32_t len = 0;
+            int drc = s_asi->net->download(g_inst_url, buf, cap_buf, &len);
+            if (drc == 0 && len >= WLF_HEADER_SIZE) {
+                g_inst_alloc = buf;
+                g_inst_body = (const char *)buf;
+                g_inst_len = len;
+                return;
+            }
+            if (s_asi->mem->free) s_asi->mem->free(buf);
+        }
+        return;
+    }
     uint32_t len = 0;
     const char *body = ds_http_get(g_inst_url, &len);
     if (body && len > 0) { g_inst_body = body; g_inst_len = len; }
@@ -821,15 +1074,28 @@ static void ds_install_work(void *u) {
 static void ds_install_done(void *u) {
     (void)u;
     if (!g_inst_body || g_inst_len == 0 || g_inst_len > WLF_MAX_PACKAGE) {
-        ds_status("Indirilemedi (ag/sunucu)", ADL_DANGER);
+        if (g_inst_alloc && s_asi && s_asi->mem && s_asi->mem->free) {
+            s_asi->mem->free(g_inst_alloc);
+        }
+        g_inst_alloc = 0; g_inst_body = 0; g_inst_len = 0;
+        ds_status("İndirilemedi (ağ/sunucu)", ADL_DANGER);
         ds_render_now();
         ds_rebuild();
         return;
     }
     char err[110];
+    err[0] = 0;
     int r = arctian_store->install(g_inst_body, g_inst_len, err, sizeof(err));
-    if (r == 0) ds_status("Kuruldu", ADL_OK);
-    else ds_status(err[0] ? err : "Kurulamadi", ADL_DANGER);
+    if (g_inst_alloc && s_asi && s_asi->mem && s_asi->mem->free) {
+        s_asi->mem->free(g_inst_alloc);
+    }
+    g_inst_alloc = 0; g_inst_body = 0; g_inst_len = 0;
+    if (r == 0) {
+        if (arctian_store->refresh) arctian_store->refresh();
+        ds_status("Kuruldu ve Başlat Menüsüne eklendi", ADL_OK);
+    } else {
+        ds_status(err[0] ? err : "Kurulamadı", ADL_DANGER);
+    }
     ds_render_now();
     ds_rebuild();
 }
@@ -850,7 +1116,7 @@ static void ds_do_install(int idx) {
         ds_status("Uygulama platformu yok", ADL_DANGER); ds_render_now(); return;
     }
     ds_make_url(g_inst_url, sizeof(g_inst_url), a->pkg);
-    ds_status("Indiriliyor...", ADL_WARN);
+    ds_status("İndiriliyor ve doğrulanıyor...", ADL_WARN);
     ds_render_now();
 
     if (!ds_async(ds_install_work, ds_install_done, 0)) {
@@ -859,31 +1125,58 @@ static void ds_do_install(int idx) {
     }
 }
 
-static int ds_is_system(const char *id) {
-    return (arctian_store && arctian_store->is_system) ? arctian_store->is_system(id) : 0;
-}
-
 static void ds_do_uninstall(int idx) {
     if (idx < 0 || idx >= g_app_count) return;
     ds_app_t *a = &g_apps[idx];
+    if (ds_is_system(a->id)) {
+        ds_status("Sistem uygulaması kaldırılamaz.", ADL_DANGER);
+        ds_render_now();
+        return;
+    }
     if (!arctian_store || !arctian_store->uninstall) return;
     int r = arctian_store->uninstall(a->id);
-    if (r == 0) ds_status("Kaldirildi", ADL_OK);
-    else if (r == -2) ds_status("Uygulama acik; once kapat", ADL_WARN);
-    else if (r == -3) ds_status("Sistem uygulamasi kaldirilamaz.", ADL_DANGER);
-    else ds_status("Kaldirilamadi", ADL_DANGER);
+    if (r == 0) {
+        if (arctian_store->refresh) arctian_store->refresh();
+        ds_status("Kaldırıldı", ADL_OK);
+    } else if (r == -2) ds_status("Uygulama açık; önce kapat", ADL_WARN);
+    else if (r == -3) ds_status("Sistem uygulaması kaldırılamaz.", ADL_DANGER);
+    else ds_status("Kaldırılamadı", ADL_DANGER);
     ds_render_now();
     ds_rebuild();
 }
 
-static void ds_do_open(int idx) {
-    if (idx < 0 || idx >= g_app_count) return;
-    ds_app_t *a = &g_apps[idx];
-    if (!arctian_store || !arctian_store->launch) return;
-    if (arctian_store->launch(a->id) != 0) {
-        ds_status("Acilamadi", ADL_DANGER);
+static void ds_sync_disk_apps(void) {
+    if (!s_asi || !s_asi->fs || !s_asi->fs->stat || !arctian_store || !arctian_store->installed) return;
+    int changed = 0;
+    for (int i = 0; i < g_app_count; i++) {
+        if (arctian_store->installed(g_apps[i].id)) continue;
+        char path[96];
+        ds_app_wlf_path(g_apps[i].id, path, sizeof(path));
+        asi_stat_t st;
+        if (s_asi->fs->stat(path, &st) == 0 && !st.is_dir && st.size >= WLF_HEADER_SIZE) {
+            if (wlf_scan_one(path) == 0) changed = 1;
+        }
+    }
+    if (changed && arctian_store->refresh) arctian_store->refresh();
+}
+
+static void ds_do_open_id(const char *id) {
+    if (!id || !id[0] || !arctian_store || !arctian_store->launch) return;
+    if (arctian_store->installed && !arctian_store->installed(id)) {
+        char path[96];
+        ds_app_wlf_path(id, path, sizeof(path));
+        wlf_scan_one(path);
+        if (arctian_store->refresh) arctian_store->refresh();
+    }
+    if (arctian_store->launch(id) != 0) {
+        ds_status("Açılamadı", ADL_DANGER);
         ds_render_now();
     }
+}
+
+static void ds_do_open(int idx) {
+    if (idx < 0 || idx >= g_app_count) return;
+    ds_do_open_id(g_apps[idx].id);
 }
 
 /* ---------------- Navigasyon ---------------- */
@@ -897,7 +1190,7 @@ static void ds_set_nav_active(void) {
         if (!g_nav_btns[i]) continue;
         int active = (g_page == map[i]);
         lv_obj_set_style_bg_color(g_nav_btns[i],
-            lv_color_hex(active ? 0x1E2330 : ADL_SURFACE), 0);
+            lv_color_hex(active ? ds_col_nav_on() : ds_col_nav_bg()), 0);
         if (g_nav_rod[i]) {
             if (active) lv_obj_remove_flag(g_nav_rod[i], LV_OBJ_FLAG_HIDDEN);
             else        lv_obj_add_flag(g_nav_rod[i], LV_OBJ_FLAG_HIDDEN);
@@ -995,17 +1288,24 @@ static void ds_uninstall_cb(lv_event_t *e) {
 /* Kitapliktaki kurulu uygulamalar icin id tabanli islemler (feed'de olmasa da calisir). */
 static void ds_open_id_cb(lv_event_t *e) {
     const char *id = (const char *)lv_event_get_user_data(e);
-    if (arctian_store && arctian_store->launch) arctian_store->launch(id);
+    ds_do_open_id(id);
 }
 
 static void ds_uninstall_id_cb(lv_event_t *e) {
     const char *id = (const char *)lv_event_get_user_data(e);
+    if (ds_is_system(id)) {
+        ds_status("Sistem uygulaması kaldırılamaz.", ADL_DANGER);
+        ds_render_now();
+        return;
+    }
     if (!arctian_store || !arctian_store->uninstall) return;
     int r = arctian_store->uninstall(id);
-    if (r == 0) ds_status("Kaldirildi", ADL_OK);
-    else if (r == -2) ds_status("Uygulama acik; once kapat", ADL_WARN);
-    else if (r == -3) ds_status("Sistem uygulamasi kaldirilamaz.", ADL_DANGER);
-    else ds_status("Kaldirilamadi", ADL_DANGER);
+    if (r == 0) {
+        if (arctian_store->refresh) arctian_store->refresh();
+        ds_status("Kaldırıldı", ADL_OK);
+    } else if (r == -2) ds_status("Uygulama açık; önce kapat", ADL_WARN);
+    else if (r == -3) ds_status("Sistem uygulaması kaldırılamaz.", ADL_DANGER);
+    else ds_status("Kaldırılamadı", ADL_DANGER);
     ds_render_now();
     ds_rebuild();
 }
@@ -1078,25 +1378,69 @@ static int ds_app_matches(const ds_app_t *a) {
     return ok;
 }
 
-/* Spec kartlari:1 px #262b35 kenarlik, #181b22 zemin,8 px yaricap,
- *12 px ic bosluk;36 px ikon, ad,12 px meta,26 px kucuk dugme. */
+static lv_obj_t *ds_action_row(lv_obj_t *parent, int idx, int h_dp) {
+    ds_app_t *a = &g_apps[idx];
+    int inst = 0, sys = 0;
+    ds_pkg_state(a->id, &inst, &sys);
+
+    lv_obj_t *br = lv_obj_create(parent);
+    lv_obj_remove_style_all(br);
+    lv_obj_set_size(br, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(br, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(br, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(br, dk_s(6), 0);
+    lv_obj_remove_flag(br, LV_OBJ_FLAG_SCROLLABLE);
+
+    if (inst && sys) {
+        lv_obj_t *ob = ds_button(br, "Aç", ADL_OK, 0xFFFFFF, dk_s(54), dk_s(h_dp));
+        if (s_font_small) lv_obj_set_style_text_font(ob, s_font_small, 0);
+        lv_obj_add_event_cb(ob, ds_open_cb, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
+        ds_badge_pill(br, "Sistem (Korumalı)",
+                      ds_dark_glass() ? 0x1E293Bu : ADL_SURFACE_2, 0x94A3B8u);
+    } else if (inst) {
+        lv_obj_t *ob = ds_button(br, "Aç", ADL_OK, 0xFFFFFF, dk_s(60), dk_s(h_dp));
+        if (s_font_small) lv_obj_set_style_text_font(ob, s_font_small, 0);
+        lv_obj_add_event_cb(ob, ds_open_cb, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
+
+        lv_obj_t *db = ds_button_ol(br, "Kaldır", dk_s(70), dk_s(h_dp));
+        if (s_font_small) lv_obj_set_style_text_font(db, s_font_small, 0);
+        lv_obj_add_event_cb(db, ds_uninstall_cb, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
+    } else {
+        lv_obj_t *ib = ds_button(br, "Kur", ADL_ACCENT, 0xFFFFFF, dk_s(76), dk_s(h_dp));
+        if (s_font_small) lv_obj_set_style_text_font(ib, s_font_small, 0);
+        lv_obj_add_event_cb(ib, ds_install_cb, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
+    }
+    return br;
+}
+
+/* Liquid Glass uygulama karti: radius = dk_s(14), #151B28 / ADL_SURFACE,
+ * 1 px #FFFFFF kenarlik (opa 22). */
 static lv_obj_t *ds_card(lv_obj_t *parent, int idx) {
     ds_app_t *a = &g_apps[idx];
     lv_obj_t *c = lv_obj_create(parent);
     lv_obj_remove_style_all(c);
-    lv_obj_set_size(c, 208, LV_SIZE_CONTENT);
-    lv_obj_set_style_radius(c, 8, 0);
-    lv_obj_set_style_bg_color(c, lv_color_hex(ADL_SURFACE), 0);
-    lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(c, 1, 0);
-    lv_obj_set_style_border_color(c, lv_color_hex(ADL_BORDER), 0);
-    lv_obj_set_style_pad_all(c, 12, 0);
-    lv_obj_set_style_pad_row(c, 6, 0);
+    lv_obj_set_size(c, dk_s(244), LV_SIZE_CONTENT);
+    ds_style_card(c, 14, 14);
+    lv_obj_set_style_pad_row(c, dk_s(7), 0);
     lv_obj_set_flex_flow(c, LV_FLEX_FLOW_COLUMN);
     lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(c, LV_OBJ_FLAG_CLICKABLE);
 
-    lv_obj_t *ic = ds_app_icon(c, a, 36);
+    lv_obj_t *top = lv_obj_create(c);
+    lv_obj_remove_style_all(top);
+    lv_obj_set_size(top, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(top, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(top, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_remove_flag(top, LV_OBJ_FLAG_SCROLLABLE);
+
+    (void)ds_app_icon(top, a, dk_s(36));
+
+    char sbuf[24];
+    ds_size_fmt(sbuf, sizeof(sbuf), a->size);
+    lv_obj_t *sz = lv_label_create(top);
+    lv_label_set_text(sz, sbuf);
+    lv_obj_set_style_text_color(sz, lv_color_hex(ADL_TEXT_DIM), 0);
+    if (s_font_small) lv_obj_set_style_text_font(sz, s_font_small, 0);
 
     lv_obj_t *t = lv_label_create(c);
     lv_label_set_text(t, a->title[0] ? a->title : a->id);
@@ -1105,7 +1449,7 @@ static lv_obj_t *ds_card(lv_obj_t *parent, int idx) {
     lv_obj_set_style_text_color(t, lv_color_hex(ADL_TEXT), 0);
 
     lv_obj_t *cat = lv_label_create(c);
-    lv_label_set_text_fmt(cat, "%s  -  %s",
+    lv_label_set_text_fmt(cat, "%s  -  v%s",
         a->category[0] ? a->category : "Genel",
         a->version[0] ? a->version : "-");
     lv_obj_set_width(cat, LV_PCT(100));
@@ -1113,12 +1457,8 @@ static lv_obj_t *ds_card(lv_obj_t *parent, int idx) {
     lv_obj_set_style_text_color(cat, lv_color_hex(ADL_TEXT_DIM), 0);
     if (s_font_small) lv_obj_set_style_text_font(cat, s_font_small, 0);
 
-    int inst = ds_installed(a->id);
-    lv_obj_t *b = ds_button(c, inst ? "Aç" : "Yükle",
-                            inst ? ADL_OK : ADL_ACCENT, 0xFFFFFF, 76, 26);
-    if (s_font_small) lv_obj_set_style_text_font(b, s_font_small, 0);
-    if (inst) lv_obj_add_event_cb(b, ds_open_cb, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
-    else      lv_obj_add_event_cb(b, ds_install_cb, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
+    lv_obj_t *br = ds_action_row(c, idx, 26);
+    lv_obj_set_style_pad_top(br, dk_s(2), 0);
 
     lv_obj_add_event_cb(c, ds_detail_cb, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
     return c;
@@ -1129,8 +1469,8 @@ static lv_obj_t *ds_section(lv_obj_t *parent, const char *title) {
     lv_label_set_text(l, title);
     lv_obj_set_style_text_color(l, lv_color_hex(ADL_TEXT), 0);
     if (s_font_sec) lv_obj_set_style_text_font(l, s_font_sec, 0);
-    lv_obj_set_style_pad_top(l, 14, 0);
-    lv_obj_set_style_pad_bottom(l, 6, 0);
+    lv_obj_set_style_pad_top(l, dk_s(14), 0);
+    lv_obj_set_style_pad_bottom(l, dk_s(6), 0);
     return l;
 }
 
@@ -1141,40 +1481,34 @@ static lv_obj_t *ds_grid(lv_obj_t *parent) {
     lv_obj_set_height(g, LV_SIZE_CONTENT);
     lv_obj_set_flex_flow(g, LV_FLEX_FLOW_ROW_WRAP);
     lv_obj_set_flex_align(g, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
-    lv_obj_set_style_pad_column(g, 10, 0);
-    lv_obj_set_style_pad_row(g, 10, 0);
+    lv_obj_set_style_pad_column(g, dk_s(10), 0);
+    lv_obj_set_style_pad_row(g, dk_s(10), 0);
     lv_obj_remove_flag(g, LV_OBJ_FLAG_SCROLLABLE);
     return g;
 }
 
-/* Spec:150 px one cikan kart — koyu panel + kenarlik,88 px ikon kutusu,
- * "BU HAFTA SECILDI" etiketi,22 px baslik, meta ve iki dugme. */
+/* One cikan uygulama (Liquid Glass hero karti) */
 static lv_obj_t *ds_hero(lv_obj_t *parent, int idx) {
     ds_app_t *a = &g_apps[idx];
     lv_obj_t *hero = lv_obj_create(parent);
     lv_obj_remove_style_all(hero);
-    /* Spec 150 px hero "Populer" satirini kirpiyordu (bilinen sorun);
-     * spec'in onerdigi gibi kisaltildi: 124 px. */
-    lv_obj_set_size(hero, LV_PCT(100), 124);
-    lv_obj_set_style_radius(hero, 10, 0);
-    lv_obj_set_style_bg_color(hero, lv_color_hex(0x1A2233), 0);
-    lv_obj_set_style_bg_opa(hero, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(hero, 1, 0);
-    lv_obj_set_style_border_color(hero, lv_color_hex(0x243047), 0);
-    lv_obj_set_style_pad_all(hero, 14, 0);
+    lv_obj_set_size(hero, LV_PCT(100), LV_SIZE_CONTENT);
+    ds_style_card(hero, 14, 16);
     lv_obj_set_flex_flow(hero, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(hero, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(hero, 20, 0);
+    lv_obj_set_style_pad_column(hero, dk_s(18), 0);
     lv_obj_remove_flag(hero, LV_OBJ_FLAG_SCROLLABLE);
 
-    /*60 px ikon kutusu (14 px yaricap, #2b3a5c) */
     lv_obj_t *ibox = lv_obj_create(hero);
     lv_obj_remove_style_all(ibox);
-    lv_obj_set_size(ibox, 60, 60);
-    lv_obj_set_style_radius(ibox, 14, 0);
-    lv_obj_set_style_bg_color(ibox, lv_color_hex(0x2B3A5C), 0);
+    lv_obj_set_size(ibox, dk_s(64), dk_s(64));
+    lv_obj_set_style_radius(ibox, dk_s(14), 0);
+    lv_obj_set_style_bg_color(ibox, lv_color_hex(ds_dark_glass() ? 0x1E293Bu : 0x2B3A5Cu), 0);
     lv_obj_set_style_bg_opa(ibox, LV_OPA_COVER, 0);
-    lv_obj_t *ic = ds_app_icon(ibox, a, 32);
+    lv_obj_set_style_border_width(ibox, 1, 0);
+    lv_obj_set_style_border_color(ibox, lv_color_hex(ds_col_card_brd()), 0);
+    lv_obj_set_style_border_opa(ibox, ds_opa_card_brd(), 0);
+    lv_obj_t *ic = ds_app_icon(ibox, a, dk_s(36));
     if (ic) lv_obj_center(ic);
 
     lv_obj_t *col = lv_obj_create(hero);
@@ -1182,7 +1516,7 @@ static lv_obj_t *ds_hero(lv_obj_t *parent, int idx) {
     lv_obj_set_height(col, LV_SIZE_CONTENT);
     lv_obj_set_flex_grow(col, 1);
     lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(col, 2, 0);
+    lv_obj_set_style_pad_row(col, dk_s(3), 0);
     lv_obj_remove_flag(col, LV_OBJ_FLAG_SCROLLABLE);
 
     lv_obj_t *kick = lv_label_create(col);
@@ -1198,51 +1532,39 @@ static lv_obj_t *ds_hero(lv_obj_t *parent, int idx) {
     lv_obj_set_style_text_color(ttl, lv_color_hex(ADL_TEXT), 0);
     if (s_font_big) lv_obj_set_style_text_font(ttl, s_font_big, 0);
 
+    char sbuf[24];
+    ds_size_fmt(sbuf, sizeof(sbuf), a->size);
     lv_obj_t *meta = lv_label_create(col);
-    lv_label_set_text_fmt(meta, "%s  -  %s  -  %s KB",
-        a->publisher[0] ? a->publisher : "Bilinmiyor",
+    lv_label_set_text_fmt(meta, "%s  -  %s  -  v%s  -  %s",
+        a->publisher[0] ? a->publisher : "Arctian",
         a->category[0] ? a->category : "Genel",
-        a->size[0] ? a->size : "?");
+        a->version[0] ? a->version : "-",
+        sbuf);
     lv_obj_set_style_text_color(meta, lv_color_hex(ADL_TEXT_DIM), 0);
     if (s_font_small) lv_obj_set_style_text_font(meta, s_font_small, 0);
 
-    int inst = ds_installed(a->id);
-    lv_obj_t *br = lv_obj_create(col);
-    lv_obj_remove_style_all(br);
-    lv_obj_set_size(br, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-    lv_obj_set_flex_flow(br, LV_FLEX_FLOW_ROW);
-    lv_obj_set_style_pad_column(br, 8, 0);
-    lv_obj_set_style_pad_top(br, 4, 0);
-    lv_obj_remove_flag(br, LV_OBJ_FLAG_SCROLLABLE);
-
-    lv_obj_t *b1 = ds_button(br, inst ? "Aç" : "Al",
-                             inst ? ADL_OK : ADL_ACCENT, 0xFFFFFF, 88, 28);
-    if (inst) lv_obj_add_event_cb(b1, ds_open_cb, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
-    else      lv_obj_add_event_cb(b1, ds_install_cb, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
-    lv_obj_t *b2 = ds_button_ol(br, "Ayrıntılar", 88, 28);
+    lv_obj_t *br = ds_action_row(col, idx, 28);
+    lv_obj_set_style_pad_top(br, dk_s(4), 0);
+    lv_obj_t *b2 = ds_button_ol(br, "Ayrıntılar", dk_s(88), dk_s(28));
+    if (s_font_small) lv_obj_set_style_text_font(b2, s_font_small, 0);
     lv_obj_add_event_cb(b2, ds_detail_cb, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
     return hero;
 }
 
-/* Spec "Onerilenler" karti: esnek genislik,36 px ikon, ad, meta,26 px Al */
+/* "Onerilenler" Liquid Glass karti */
 static lv_obj_t *ds_rec_card(lv_obj_t *parent, int idx) {
     ds_app_t *a = &g_apps[idx];
     lv_obj_t *c = lv_obj_create(parent);
     lv_obj_remove_style_all(c);
     lv_obj_set_height(c, LV_SIZE_CONTENT);
     lv_obj_set_flex_grow(c, 1);
-    lv_obj_set_style_radius(c, 8, 0);
-    lv_obj_set_style_bg_color(c, lv_color_hex(ADL_SURFACE), 0);
-    lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(c, 1, 0);
-    lv_obj_set_style_border_color(c, lv_color_hex(ADL_BORDER), 0);
-    lv_obj_set_style_pad_all(c, 12, 0);
-    lv_obj_set_style_pad_row(c, 6, 0);
+    ds_style_card(c, 14, 14);
+    lv_obj_set_style_pad_row(c, dk_s(6), 0);
     lv_obj_set_flex_flow(c, LV_FLEX_FLOW_COLUMN);
     lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(c, LV_OBJ_FLAG_CLICKABLE);
 
-    lv_obj_t *ic = ds_app_icon(c, a, 36);
+    (void)ds_app_icon(c, a, dk_s(36));
 
     lv_obj_t *t = lv_label_create(c);
     lv_label_set_text(t, a->title[0] ? a->title : a->id);
@@ -1250,50 +1572,47 @@ static lv_obj_t *ds_rec_card(lv_obj_t *parent, int idx) {
     lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_color(t, lv_color_hex(ADL_TEXT), 0);
 
+    char sbuf[24];
+    ds_size_fmt(sbuf, sizeof(sbuf), a->size);
     lv_obj_t *mt = lv_label_create(c);
-    lv_label_set_text_fmt(mt, "%s  -  %s",
+    lv_label_set_text_fmt(mt, "%s  -  v%s  -  %s",
         a->category[0] ? a->category : "Genel",
-        a->version[0] ? a->version : "-");
+        a->version[0] ? a->version : "-",
+        sbuf);
     lv_obj_set_width(mt, LV_PCT(100));
     lv_label_set_long_mode(mt, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_color(mt, lv_color_hex(ADL_TEXT_DIM), 0);
     if (s_font_small) lv_obj_set_style_text_font(mt, s_font_small, 0);
 
-    int inst = ds_installed(a->id);
-    lv_obj_t *b = ds_button(c, inst ? "Aç" : "Al",
-                            inst ? ADL_OK : ADL_ACCENT, 0xFFFFFF, 76, 26);
-    if (s_font_small) lv_obj_set_style_text_font(b, s_font_small, 0);
-    lv_obj_set_style_pad_top(b, 4, 0);
-    if (inst) lv_obj_add_event_cb(b, ds_open_cb, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
-    else      lv_obj_add_event_cb(b, ds_install_cb, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
+    lv_obj_t *br = ds_action_row(c, idx, 26);
+    lv_obj_set_style_pad_top(br, dk_s(2), 0);
     lv_obj_add_event_cb(c, ds_detail_cb, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
     return c;
 }
 
-/* Spec "Populer" listesi:50 px satir,1 px alt cizgi, sira no,30 px ikon,
- * ad + meta, boyut sutunu (70 px),28 px Al dugmesi. */
+/* "Populer" listesi satiri */
 static void ds_pop_row(lv_obj_t *parent, int idx, int rank) {
     ds_app_t *a = &g_apps[idx];
     lv_obj_t *row = lv_obj_create(parent);
     lv_obj_remove_style_all(row);
-    lv_obj_set_size(row, LV_PCT(100), 50);
+    lv_obj_set_size(row, LV_PCT(100), dk_s(52));
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(row, 10, 0);
+    lv_obj_set_style_pad_column(row, dk_s(10), 0);
     lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_border_width(row, 1, 0);
     lv_obj_set_style_border_side(row, LV_BORDER_SIDE_BOTTOM, 0);
-    lv_obj_set_style_border_color(row, lv_color_hex(0x1F232B), 0);
-    lv_obj_set_style_border_opa(row, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(row, lv_color_hex(ds_col_card_brd()), 0);
+    lv_obj_set_style_border_opa(row, ds_dark_glass() ? 14 : 60, 0);
     lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
 
     lv_obj_t *no = lv_label_create(row);
     lv_label_set_text_fmt(no, "%d", rank);
     lv_obj_set_style_text_color(no, lv_color_hex(ADL_TEXT_DIM), 0);
-    lv_obj_set_width(no, 20);
+    lv_obj_set_width(no, dk_s(20));
     if (s_font_small) lv_obj_set_style_text_font(no, s_font_small, 0);
 
-    lv_obj_t *ic = ds_app_icon(row, a, 30);
+    (void)ds_app_icon(row, a, dk_s(30));
 
     lv_obj_t *col = lv_obj_create(row);
     lv_obj_remove_style_all(col);
@@ -1319,19 +1638,16 @@ static void ds_pop_row(lv_obj_t *parent, int idx, int rank) {
     lv_obj_set_style_text_color(mt, lv_color_hex(ADL_TEXT_DIM), 0);
     if (s_font_small) lv_obj_set_style_text_font(mt, s_font_small, 0);
 
+    char sbuf[24];
+    ds_size_fmt(sbuf, sizeof(sbuf), a->size);
     lv_obj_t *sz = lv_label_create(row);
-    lv_label_set_text_fmt(sz, "%s KB", a->size[0] ? a->size : "?");
-    lv_obj_set_width(sz, 70);
+    lv_label_set_text(sz, sbuf);
+    lv_obj_set_width(sz, dk_s(72));
     lv_label_set_long_mode(sz, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_color(sz, lv_color_hex(ADL_TEXT_DIM), 0);
     if (s_font_small) lv_obj_set_style_text_font(sz, s_font_small, 0);
 
-    int inst = ds_installed(a->id);
-    lv_obj_t *b = ds_button(row, inst ? "Aç" : "Al",
-                            inst ? ADL_OK : ADL_ACCENT, 0xFFFFFF, 74, 28);
-    if (s_font_small) lv_obj_set_style_text_font(b, s_font_small, 0);
-    if (inst) lv_obj_add_event_cb(b, ds_open_cb, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
-    else      lv_obj_add_event_cb(b, ds_install_cb, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
+    (void)ds_action_row(row, idx, 28);
 
     lv_obj_add_event_cb(row, ds_detail_cb, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
 }
@@ -1343,17 +1659,17 @@ static void ds_page_home(void) {
     }
 
     if (g_app_count == 0) {
-        ds_section(g_content, "MAGAZA");
+        ds_section(g_content, "MAĞAZA");
         lv_obj_t *m = lv_label_create(g_content);
-        lv_label_set_text(m, "Henuz uygulama yok.");
+        lv_label_set_text(m, "Henüz uygulama yok.");
         lv_obj_set_style_text_color(m, lv_color_hex(ADL_TEXT_DIM), 0);
         return;
     }
 
-    /*1. One cikan uygulama (spec hero) */
+    /* 1. One cikan uygulama (Mozilla Firefox 161) */
     ds_hero(g_content, 0);
 
-    /*2. Onerilenler: uc esit kart + "Tumunu gor" */
+    /* 2. Onerilenler: uc esit kart + tiklanabilir "Tumunu gor >" */
     if (g_app_count > 1) {
         lv_obj_t *hdr = lv_obj_create(g_content);
         lv_obj_remove_style_all(hdr);
@@ -1361,7 +1677,7 @@ static void ds_page_home(void) {
         lv_obj_set_flex_flow(hdr, LV_FLEX_FLOW_ROW);
         lv_obj_set_flex_align(hdr, LV_FLEX_ALIGN_SPACE_BETWEEN,
                               LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_style_pad_top(hdr, 10, 0);
+        lv_obj_set_style_pad_top(hdr, dk_s(10), 0);
         lv_obj_remove_flag(hdr, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_t *ht = lv_label_create(hdr);
         lv_label_set_text(ht, "Önerilenler");
@@ -1369,31 +1685,39 @@ static void ds_page_home(void) {
         if (s_font_sec) lv_obj_set_style_text_font(ht, s_font_sec, 0);
         lv_obj_t *more = lv_label_create(hdr);
         lv_label_set_text(more, "Tümünü gör >");
-        lv_obj_set_style_text_color(more, lv_color_hex(ADL_TEXT_DIM), 0);
+        lv_obj_set_style_text_color(more, lv_color_hex(0x7FA8F0), 0);
         if (s_font_small) lv_obj_set_style_text_font(more, s_font_small, 0);
+        lv_obj_add_flag(more, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(more, ds_cat_cb, LV_EVENT_CLICKED, (void *)"");
 
         lv_obj_t *row = lv_obj_create(g_content);
         lv_obj_remove_style_all(row);
         lv_obj_set_size(row, LV_PCT(100), LV_SIZE_CONTENT);
         lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-        lv_obj_set_style_pad_column(row, 10, 0);
+        lv_obj_set_style_pad_column(row, dk_s(10), 0);
         lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
         int n = g_app_count < 4 ? g_app_count : 4;
         for (int i = 1; i < n; i++) ds_rec_card(row, i);
     }
 
-    /*3. Populer: uygulamalarin sirali listesi (ilk alti) */
+    /* 3. Populer: uygulamalarin sirali listesi (ilk alti) */
     if (g_app_count > 0) {
         ds_section(g_content, "Popüler");
         lv_obj_t *col = lv_obj_create(g_content);
         lv_obj_remove_style_all(col);
         lv_obj_set_size(col, LV_PCT(100), LV_SIZE_CONTENT);
+        ds_style_card(col, 14, 10);
         lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
         lv_obj_remove_flag(col, LV_OBJ_FLAG_SCROLLABLE);
         int rank = 1;
         int lim = g_app_count < 6 ? g_app_count : 6;
         for (int i = 0; i < lim; i++) ds_pop_row(col, i, rank++);
     }
+
+    /* 4. Tum Ring-3 & Ofis uygulamalari izgarasi */
+    ds_section(g_content, "Tüm Uygulamalar");
+    lv_obj_t *grid = ds_grid(g_content);
+    for (int i = 0; i < g_app_count; i++) ds_card(grid, i);
 }
 
 static void ds_page_search(void) {
@@ -1401,7 +1725,7 @@ static void ds_page_search(void) {
      * bu sayfa yalnizca sonuclari gosterir. */
     if (g_search_ta && g_query[0]) lv_textarea_set_text(g_search_ta, g_query);
 
-    ds_section(g_content, g_query[0] ? "Sonuclar" : "Tum Uygulamalar");
+    ds_section(g_content, g_query[0] ? "Sonuçlar" : "Tüm Uygulamalar");
     lv_obj_t *grid = ds_grid(g_content);
     int shown = 0;
     for (int i = 0; i < g_app_count; i++) {
@@ -1411,9 +1735,29 @@ static void ds_page_search(void) {
     }
     if (shown == 0) {
         lv_obj_t *m = lv_label_create(g_content);
-        lv_label_set_text(m, "Sonuc bulunamadi.");
+        lv_label_set_text(m, "Sonuç bulunamadı.");
         lv_obj_set_style_text_color(m, lv_color_hex(ADL_TEXT_DIM), 0);
     }
+}
+
+static lv_obj_t *ds_cat_pill(lv_obj_t *parent, const char *txt, int active) {
+    lv_obj_t *b = lv_button_create(parent);
+    lv_obj_set_size(b, LV_SIZE_CONTENT, dk_s(32));
+    lv_obj_set_style_radius(b, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(active ? ADL_ACCENT : ds_col_card()), 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(b, active ? 0 : 1, 0);
+    lv_obj_set_style_border_color(b, lv_color_hex(ds_col_card_brd()), 0);
+    lv_obj_set_style_border_opa(b, ds_opa_card_brd(), 0);
+    lv_obj_set_style_shadow_width(b, 0, 0);
+    lv_obj_set_style_pad_hor(b, dk_s(14), 0);
+    lv_obj_set_style_pad_ver(b, dk_s(4), 0);
+    lv_obj_t *l = lv_label_create(b);
+    lv_label_set_text(l, txt);
+    lv_obj_set_style_text_color(l, lv_color_hex(active ? 0xFFFFFFu : ADL_TEXT), 0);
+    if (s_font_small) lv_obj_set_style_text_font(l, s_font_small, 0);
+    lv_obj_center(l);
+    return b;
 }
 
 static void ds_page_cats(void) {
@@ -1421,16 +1765,16 @@ static void ds_page_cats(void) {
     lv_obj_t *row = lv_obj_create(g_content);
     lv_obj_remove_style_all(row);
     lv_obj_set_width(row, LV_PCT(100));
-    lv_obj_set_height(row, 46);
-    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_style_pad_column(row, 8, 0);
-    lv_obj_set_scroll_dir(row, LV_DIR_HOR);
+    lv_obj_set_height(row, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_style_pad_column(row, dk_s(8), 0);
+    lv_obj_set_style_pad_row(row, dk_s(8), 0);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *all = ds_button(row, "Tumu", g_filter_cat[0] ? ADL_SURFACE_2 : ADL_ACCENT,
-                              0xFFFFFF, 90, 36);
+    lv_obj_t *all = ds_cat_pill(row, "Tümü", g_filter_cat[0] == 0);
     lv_obj_add_event_cb(all, ds_cat_cb, LV_EVENT_CLICKED, (void *)"");
 
-    /* Kategorileri feed'den topla (tekil). */
+    /* Kategorileri katalogdan topla (tekil). */
     for (int i = 0; i < g_app_count; i++) {
         const char *cat = g_apps[i].category[0] ? g_apps[i].category : "Genel";
         int seen = 0;
@@ -1439,13 +1783,12 @@ static void ds_page_cats(void) {
             if (deq_ci(cj, cat)) { seen = 1; break; }
         }
         if (seen) continue;
-        lv_obj_t *b = ds_button(row, cat,
-            deq_ci(g_filter_cat, cat) ? ADL_ACCENT : ADL_SURFACE_2, 0xFFFFFF, 120, 36);
+        lv_obj_t *b = ds_cat_pill(row, cat, deq_ci(g_filter_cat, cat));
         /* user_data: kalici isaretci gerekir; g_apps icindeki kategori dizisi sabit. */
         lv_obj_add_event_cb(b, ds_cat_cb, LV_EVENT_CLICKED, (void *)cat);
     }
 
-    ds_section(g_content, g_filter_cat[0] ? g_filter_cat : "Tum Uygulamalar");
+    ds_section(g_content, g_filter_cat[0] ? g_filter_cat : "Tüm Uygulamalar");
     lv_obj_t *grid = ds_grid(g_content);
     for (int i = 0; i < g_app_count; i++) {
         if (!ds_app_matches(&g_apps[i])) continue;
@@ -1454,17 +1797,17 @@ static void ds_page_cats(void) {
 }
 
 static ds_app_t *ds_find_feed(const char *id) {
-    for (int i = 0; i < g_app_count; i++) if (deq(g_apps[i].id, id)) return &g_apps[i];
+    for (int i = 0; i < g_app_count; i++) if (deq_ci(g_apps[i].id, id)) return &g_apps[i];
     return 0;
 }
 
 static void ds_page_lib(void) {
     int cnt = arctian_store && arctian_store->count_installed
               ? arctian_store->count_installed() : 0;
-    ds_section(g_content, "Kitapligim");
+    ds_section(g_content, "Kitaplığım");
     if (cnt == 0) {
         lv_obj_t *m = lv_label_create(g_content);
-        lv_label_set_text(m, "Henuz yuklu uygulama yok.");
+        lv_label_set_text(m, "Henüz yüklü uygulama yok.");
         lv_obj_set_style_text_color(m, lv_color_hex(ADL_TEXT_DIM), 0);
         return;
     }
@@ -1472,6 +1815,7 @@ static void ds_page_lib(void) {
     lv_obj_remove_style_all(list);
     lv_obj_set_width(list, LV_PCT(100));
     lv_obj_set_height(list, LV_SIZE_CONTENT);
+    ds_style_card(list, 14, 10);
     lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
     lv_obj_remove_flag(list, LV_OBJ_FLAG_SCROLLABLE);
 
@@ -1482,22 +1826,21 @@ static void ds_page_lib(void) {
         const char *ver = arctian_store->installed_version_at(i);
         ds_app_t *fa = ds_find_feed(id);
 
-        /* Spec satiri:50 px,1 px alt cizgi,30 px ikon, ad + meta,28 px dugmeler */
         lv_obj_t *row = lv_obj_create(list);
         lv_obj_remove_style_all(row);
-        lv_obj_set_size(row, LV_PCT(100), 50);
+        lv_obj_set_size(row, LV_PCT(100), dk_s(52));
         lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
         lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_style_pad_column(row, 10, 0);
+        lv_obj_set_style_pad_column(row, dk_s(10), 0);
         lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_set_style_border_width(row, 1, 0);
         lv_obj_set_style_border_side(row, LV_BORDER_SIDE_BOTTOM, 0);
-        lv_obj_set_style_border_color(row, lv_color_hex(0x1F232B), 0);
-        lv_obj_set_style_border_opa(row, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_color(row, lv_color_hex(ds_col_card_brd()), 0);
+        lv_obj_set_style_border_opa(row, ds_dark_glass() ? 14 : 60, 0);
 
-        lv_obj_t *ic = fa ? ds_app_icon(row, fa, 30)
-                          : ds_tile(row, title ? title : id, ds_color_for(id), 30, 7);
-    
+        (void)(fa ? ds_app_icon(row, fa, dk_s(30))
+                  : ds_tile(row, title ? title : id, ds_color_for(id), dk_s(30), dk_s(7)));
+
         lv_obj_t *col = lv_obj_create(row);
         lv_obj_remove_style_all(col);
         lv_obj_set_flex_grow(col, 1);
@@ -1514,21 +1857,19 @@ static void ds_page_lib(void) {
         lv_label_set_long_mode(tl, LV_LABEL_LONG_DOT);
 
         lv_obj_t *vl = lv_label_create(col);
-        lv_label_set_text_fmt(vl, "Surum %s", ver && ver[0] ? ver : "-");
+        lv_label_set_text_fmt(vl, "Sürüm %s", ver && ver[0] ? ver : "-");
         lv_obj_set_style_text_color(vl, lv_color_hex(ADL_TEXT_DIM), 0);
         if (s_font_small) lv_obj_set_style_text_font(vl, s_font_small, 0);
 
-        lv_obj_t *ob = ds_button(row, "Ac", ADL_OK, 0xFFFFFF, 60, 28);
+        lv_obj_t *ob = ds_button(row, "Aç", ADL_OK, 0xFFFFFF, dk_s(56), dk_s(28));
         if (s_font_small) lv_obj_set_style_text_font(ob, s_font_small, 0);
         lv_obj_add_event_cb(ob, ds_open_id_cb, LV_EVENT_CLICKED, (void *)id);
 
         if (ds_is_system(id)) {
-            lv_obj_t *sb = ds_button_ol(row, "Sistem", 74, 28);
-            if (s_font_small) lv_obj_set_style_text_font(sb, s_font_small, 0);
-            lv_obj_add_state(sb, LV_STATE_DISABLED);
-            lv_obj_set_style_opa(sb, LV_OPA_50, 0);
+            ds_badge_pill(row, "Sistem (Korumalı)",
+                          ds_dark_glass() ? 0x1E293Bu : ADL_SURFACE_2, 0x94A3B8u);
         } else {
-            lv_obj_t *db = ds_button_ol(row, "Kaldir", 74, 28);
+            lv_obj_t *db = ds_button_ol(row, "Kaldır", dk_s(72), dk_s(28));
             if (s_font_small) lv_obj_set_style_text_font(db, s_font_small, 0);
             lv_obj_add_event_cb(db, ds_uninstall_id_cb, LV_EVENT_CLICKED, (void *)id);
         }
@@ -1545,9 +1886,10 @@ static void ds_page_updates(void) {
     lv_obj_remove_flag(hdr, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_pad_bottom(hdr, 6, 0);
     lv_obj_t *ht = lv_label_create(hdr);
-    lv_label_set_text(ht, "Guncellemeler");
+    lv_label_set_text(ht, "Güncellemeler");
     lv_obj_set_style_text_color(ht, lv_color_hex(ADL_TEXT), 0);
-    lv_obj_t *rb = ds_button_ol(hdr, "Yenile", 76, 28);
+    if (s_font_sec) lv_obj_set_style_text_font(ht, s_font_sec, 0);
+    lv_obj_t *rb = ds_button_ol(hdr, "Yenile", dk_s(80), dk_s(28));
     if (s_font_small) lv_obj_set_style_text_font(rb, s_font_small, 0);
     lv_obj_add_event_cb(rb, ds_refresh_cb, LV_EVENT_CLICKED, 0);
 
@@ -1568,7 +1910,7 @@ static void ds_page_updates(void) {
     }
     if (!found) {
         lv_obj_t *m = lv_label_create(g_content);
-        lv_label_set_text(m, "Tum uygulamalar guncel.");
+        lv_label_set_text(m, "Tüm uygulamalar güncel.");
         lv_obj_set_style_text_color(m, lv_color_hex(ADL_OK), 0);
     }
 }
@@ -1843,39 +2185,37 @@ static void ds_page_detail(void) {
     if (idx < 0 || idx >= g_app_count) { g_page = PAGE_HOME; ds_page_home(); return; }
     ds_app_t *a = &g_apps[idx];
 
-    lv_obj_t *back = ds_button_ol(g_content, "< Geri", 78, 30);
+    lv_obj_t *back = ds_button_ol(g_content, "< Geri", dk_s(82), dk_s(30));
     if (s_font_small) lv_obj_set_style_text_font(back, s_font_small, 0);
     lv_obj_add_event_cb(back, ds_back_cb, LV_EVENT_CLICKED, 0);
 
-    /* Baslik paneli (spec hero dili: koyu panel,88 px ikon kutusu,22 px ad) */
+    /* Baslik paneli (Liquid Glass hero karti) */
     lv_obj_t *head = lv_obj_create(g_content);
     lv_obj_remove_style_all(head);
-    lv_obj_set_size(head, LV_PCT(100), 140);
-    lv_obj_set_style_radius(head, 10, 0);
-    lv_obj_set_style_bg_color(head, lv_color_hex(0x1A2233), 0);
-    lv_obj_set_style_bg_opa(head, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(head, 1, 0);
-    lv_obj_set_style_border_color(head, lv_color_hex(0x243047), 0);
-    lv_obj_set_style_pad_all(head, 20, 0);
+    lv_obj_set_size(head, LV_PCT(100), LV_SIZE_CONTENT);
+    ds_style_card(head, 14, 18);
     lv_obj_set_flex_flow(head, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(head, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(head, 20, 0);
+    lv_obj_set_flex_align(head, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(head, dk_s(20), 0);
     lv_obj_remove_flag(head, LV_OBJ_FLAG_SCROLLABLE);
 
     lv_obj_t *ibox = lv_obj_create(head);
     lv_obj_remove_style_all(ibox);
-    lv_obj_set_size(ibox, 88, 88);
-    lv_obj_set_style_radius(ibox, 20, 0);
-    lv_obj_set_style_bg_color(ibox, lv_color_hex(0x2B3A5C), 0);
+    lv_obj_set_size(ibox, dk_s(84), dk_s(84));
+    lv_obj_set_style_radius(ibox, dk_s(18), 0);
+    lv_obj_set_style_bg_color(ibox, lv_color_hex(ds_dark_glass() ? 0x1E293Bu : 0x2B3A5Cu), 0);
     lv_obj_set_style_bg_opa(ibox, LV_OPA_COVER, 0);
-    lv_obj_t *ic = ds_app_icon(ibox, a, 44);
+    lv_obj_set_style_border_width(ibox, 1, 0);
+    lv_obj_set_style_border_color(ibox, lv_color_hex(ds_col_card_brd()), 0);
+    lv_obj_set_style_border_opa(ibox, ds_opa_card_brd(), 0);
+    lv_obj_t *ic = ds_app_icon(ibox, a, dk_s(44));
     if (ic) lv_obj_center(ic);
 
     lv_obj_t *col = lv_obj_create(head);
     lv_obj_remove_style_all(col);
     lv_obj_set_flex_grow(col, 1);
     lv_obj_set_height(col, LV_SIZE_CONTENT);
-    lv_obj_set_style_pad_row(col, 3, 0);
+    lv_obj_set_style_pad_row(col, dk_s(4), 0);
     lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
     lv_obj_remove_flag(col, LV_OBJ_FLAG_SCROLLABLE);
 
@@ -1887,70 +2227,67 @@ static void ds_page_detail(void) {
     lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
 
     lv_obj_t *pub = lv_label_create(col);
-    lv_label_set_text_fmt(pub, "%s  -  %s", a->publisher[0] ? a->publisher : "Bilinmiyor",
+    lv_label_set_text_fmt(pub, "%s  -  %s", a->publisher[0] ? a->publisher : "Arctian",
                           a->category[0] ? a->category : "Genel");
     lv_obj_set_style_text_color(pub, lv_color_hex(ADL_TEXT_DIM), 0);
     if (s_font_small) lv_obj_set_style_text_font(pub, s_font_small, 0);
 
+    char sbuf[24];
+    ds_size_fmt(sbuf, sizeof(sbuf), a->size);
     lv_obj_t *meta = lv_label_create(col);
-    lv_label_set_text_fmt(meta, "Surum %s   Boyut %s KB",
+    lv_label_set_text_fmt(meta, "Sürüm %s   Boyut %s",
                           a->version[0] ? a->version : "-",
-                          a->size[0] ? a->size : "?");
+                          sbuf);
     lv_obj_set_style_text_color(meta, lv_color_hex(ADL_TEXT_DIM), 0);
     if (s_font_small) lv_obj_set_style_text_font(meta, s_font_small, 0);
 
-    lv_obj_t *br = lv_obj_create(col);
-    lv_obj_remove_style_all(br);
-    lv_obj_set_size(br, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-    lv_obj_set_flex_flow(br, LV_FLEX_FLOW_ROW);
-    lv_obj_set_style_pad_column(br, 8, 0);
-    lv_obj_set_style_pad_top(br, 6, 0);
-    lv_obj_remove_flag(br, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *br = ds_action_row(col, idx, 32);
+    lv_obj_set_style_pad_top(br, dk_s(6), 0);
 
-    int inst = ds_installed(a->id);
-    lv_obj_t *ob = ds_button(br, inst ? "Ac" : "Yukle",
-                             inst ? ADL_OK : ADL_ACCENT, 0xFFFFFF, 92, 32);
-    if (inst) lv_obj_add_event_cb(ob, ds_open_cb, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
-    else      lv_obj_add_event_cb(ob, ds_install_cb, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
+    if (g_confirm_idx == idx) {
+        lv_obj_t *cbox = lv_obj_create(g_content);
+        lv_obj_remove_style_all(cbox);
+        lv_obj_set_size(cbox, LV_PCT(100), LV_SIZE_CONTENT);
+        ds_style_card(cbox, 14, 14);
+        lv_obj_set_flex_flow(cbox, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_pad_row(cbox, dk_s(8), 0);
+        lv_obj_remove_flag(cbox, LV_OBJ_FLAG_SCROLLABLE);
 
-    if (inst) {
-        if (ds_is_system(a->id)) {
-            lv_obj_t *sb = ds_button_ol(br, "Sistem", 92, 32);
-            lv_obj_add_state(sb, LV_STATE_DISABLED);
-            lv_obj_set_style_opa(sb, LV_OPA_50, 0);
-        } else {
-            lv_obj_t *db = ds_button_ol(br, "Kaldir", 92, 32);
-            lv_obj_add_event_cb(db, ds_uninstall_cb, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
-        }
+        lv_obj_t *warn = lv_label_create(cbox);
+        lv_obj_set_width(warn, LV_PCT(100));
+        lv_label_set_long_mode(warn, LV_LABEL_LONG_WRAP);
+        lv_label_set_text_fmt(warn,
+            "Kurulum onayı — İstenen izinler: %s. RSA-2048 imzası doğrulanarak kurulacak.",
+            a->perm);
+        lv_obj_set_style_text_color(warn, lv_color_hex(ADL_WARN), 0);
+
+        lv_obj_t *brow = lv_obj_create(cbox);
+        lv_obj_remove_style_all(brow);
+        lv_obj_set_size(brow, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(brow, LV_FLEX_FLOW_ROW);
+        lv_obj_set_style_pad_column(brow, dk_s(10), 0);
+        lv_obj_remove_flag(brow, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *yes = ds_button(brow, "Onayla ve Kur", ADL_OK, 0xFFFFFF, dk_s(150), dk_s(34));
+        lv_obj_add_event_cb(yes, ds_confirm_yes_cb, LV_EVENT_CLICKED, 0);
+        lv_obj_t *no = ds_button_ol(brow, "Vazgeç", dk_s(100), dk_s(34));
+        lv_obj_add_event_cb(no, ds_confirm_no_cb, LV_EVENT_CLICKED, 0);
     }
 
-    ds_section(g_content, "Aciklama");
+    ds_section(g_content, "Açıklama");
     lv_obj_t *d = lv_label_create(g_content);
     lv_obj_set_width(d, LV_PCT(96));
     lv_label_set_long_mode(d, LV_LABEL_LONG_WRAP);
-    lv_label_set_text(d, a->desc[0] ? a->desc : "Aciklama yok.");
+    lv_label_set_text(d, a->desc[0] ? a->desc : "Açıklama yok.");
     lv_obj_set_style_text_color(d, lv_color_hex(ADL_TEXT), 0);
 
     if (a->perm[0]) {
-        ds_section(g_content, "Istenen izinler");
+        ds_section(g_content, "İstenen İzinler");
         lv_obj_t *p = lv_label_create(g_content);
         lv_obj_set_width(p, LV_PCT(96));
         lv_label_set_long_mode(p, LV_LABEL_LONG_WRAP);
         lv_label_set_text_fmt(p, "%s", a->perm);
         lv_obj_set_style_text_color(p, lv_color_hex(ADL_WARN), 0);
-    }
-
-    if (g_confirm_idx == idx) {
-        ds_section(g_content, "Kurulum onayi");
-        lv_obj_t *warn = lv_label_create(g_content);
-        lv_obj_set_width(warn, LV_PCT(96));
-        lv_label_set_long_mode(warn, LV_LABEL_LONG_WRAP);
-        lv_label_set_text(warn, "Bu uygulama yukaridaki izinleri istiyor. Kurulumu onayliyor musun?");
-        lv_obj_set_style_text_color(warn, lv_color_hex(ADL_TEXT), 0);
-        lv_obj_t *yes = ds_button(g_content, "Onayla ve Kur", ADL_OK, 0xFFFFFF, 170, 40);
-        lv_obj_add_event_cb(yes, ds_confirm_yes_cb, LV_EVENT_CLICKED, 0);
-        lv_obj_t *no = ds_button(g_content, "Vazgec", ADL_SURFACE_2, 0xFFFFFF, 130, 40);
-        lv_obj_add_event_cb(no, ds_confirm_no_cb, LV_EVENT_CLICKED, 0);
     }
 }
 
@@ -1984,21 +2321,21 @@ static const char *g_nav_labels[6] = {
 static void ds_build_nav(void) {
     g_nav = lv_obj_create(g_body);
     lv_obj_remove_style_all(g_nav);
-    lv_obj_set_size(g_nav, 184, LV_PCT(100));
-    lv_obj_set_style_bg_color(g_nav, lv_color_hex(ADL_SURFACE), 0);
+    lv_obj_set_size(g_nav, dk_s(188), LV_PCT(100));
+    lv_obj_set_style_bg_color(g_nav, lv_color_hex(ds_col_nav_bg()), 0);
     lv_obj_set_style_bg_opa(g_nav, LV_OPA_COVER, 0);
-    lv_obj_set_style_pad_all(g_nav, 10, 0);
-    lv_obj_set_style_pad_row(g_nav, 2, 0);
+    lv_obj_set_style_pad_all(g_nav, dk_s(10), 0);
+    lv_obj_set_style_pad_row(g_nav, dk_s(3), 0);
     lv_obj_set_flex_flow(g_nav, LV_FLEX_FLOW_COLUMN);
     lv_obj_remove_flag(g_nav, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_border_width(g_nav, 1, 0);
     lv_obj_set_style_border_side(g_nav, LV_BORDER_SIDE_RIGHT, 0);
-    lv_obj_set_style_border_color(g_nav, lv_color_hex(0x262A33), 0);
-    lv_obj_set_style_border_opa(g_nav, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(g_nav, lv_color_hex(ds_col_card_brd()), 0);
+    lv_obj_set_style_border_opa(g_nav, ds_opa_card_brd(), 0);
 
-    /* Bolum basligi (spec:11 px, #7d8491) */
+    /* Bolum basligi (spec: 11 px, #7d8491) */
     lv_obj_t *sec = lv_label_create(g_nav);
-    lv_label_set_text(sec, "MAGAZA");
+    lv_label_set_text(sec, "MAĞAZA");
     lv_obj_set_style_text_color(sec, lv_color_hex(0x7D8491), 0);
     if (s_font_small) lv_obj_set_style_text_font(sec, s_font_small, 0);
     lv_obj_set_style_pad_top(sec, 2, 0);
@@ -2008,24 +2345,22 @@ static void ds_build_nav(void) {
         g_navctx[i].page = i;
         lv_obj_t *b = lv_obj_create(g_nav);
         lv_obj_remove_style_all(b);
-        lv_obj_set_size(b, LV_PCT(100), 34);
-        lv_obj_set_style_radius(b, 6, 0);
-        lv_obj_set_style_bg_color(b, lv_color_hex(ADL_SURFACE), 0);
+        lv_obj_set_size(b, LV_PCT(100), dk_s(34));
+        lv_obj_set_style_radius(b, dk_s(8), 0);
+        lv_obj_set_style_bg_color(b, lv_color_hex(ds_col_nav_bg()), 0);
         lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
         lv_obj_set_flex_flow(b, LV_FLEX_FLOW_ROW);
         lv_obj_set_flex_align(b, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_style_pad_column(b, 10, 0);
-        lv_obj_set_style_pad_left(b, 10, 0);
+        lv_obj_set_style_pad_column(b, dk_s(10), 0);
+        lv_obj_set_style_pad_left(b, dk_s(10), 0);
         lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(b, ds_nav_cb, LV_EVENT_CLICKED, &g_navctx[i]);
         adl_focus_ring_attach(b);
 
-        /* Sol aktiflik cubugu (3 px, #60a5fa; sol kenara yapisik, ilk anda gizli).
-         * Flex akisindan cikarilir, aksi halde ic bosluga duser. */
         lv_obj_t *rod = lv_obj_create(b);
         lv_obj_remove_style_all(rod);
-        lv_obj_set_size(rod, 3, 16);
+        lv_obj_set_size(rod, 3, dk_s(16));
         lv_obj_set_style_radius(rod, 2, 0);
         lv_obj_set_style_bg_color(rod, lv_color_hex(0x60A5FA), 0);
         lv_obj_set_style_bg_opa(rod, LV_OPA_COVER, 0);
@@ -2033,8 +2368,8 @@ static void ds_build_nav(void) {
         lv_obj_align(rod, LV_ALIGN_LEFT_MID, 1, 0);
         lv_obj_add_flag(rod, LV_OBJ_FLAG_HIDDEN);
 
-        lv_obj_t *ic = ds_svg_icon(b, DS_NAV_IC[i][0], 16);
-    
+        (void)ds_svg_icon(b, DS_NAV_IC[i][0], dk_s(16));
+
         lv_obj_t *l = lv_label_create(b);
         lv_label_set_text(l, g_nav_labels[i]);
         lv_obj_set_style_text_color(l, lv_color_hex(0xB4BAC5), 0);
@@ -2045,30 +2380,29 @@ static void ds_build_nav(void) {
         g_nav_lbl[i] = l;
     }
 
-    /* Durum satiri: normalde bos; yalnizca islem geri bildirimi yazar
-     * (spec'te ayri durum cubugu yok, bu yuzden sessiz ve soluk). */
     g_status = lv_label_create(g_nav);
     lv_obj_set_width(g_status, LV_PCT(100));
     lv_label_set_long_mode(g_status, LV_LABEL_LONG_WRAP);
     lv_label_set_text(g_status, "");
     lv_obj_set_style_text_color(g_status, lv_color_hex(ADL_TEXT_DIM), 0);
     if (s_font_small) lv_obj_set_style_text_font(g_status, s_font_small, 0);
-    lv_obj_set_style_pad_top(g_status, 12, 0);
+    lv_obj_set_style_pad_top(g_status, dk_s(12), 0);
 }
 
-/* Spec:50 px arac satiri — sol iki30 px gezinme dugmesi, sagda300x32
- * arama kutusu ve30 px daire avatar. */
+/* Spec: 50 px arac satiri — sol iki 30 px gezinme dugmesi, sagda 300x32
+ * arama kutusu ve 30 px daire avatar. */
 static lv_obj_t *ds_toolbar_icon_btn(lv_obj_t *parent, const char *svg) {
     lv_obj_t *b = lv_obj_create(parent);
     lv_obj_remove_style_all(b);
-    lv_obj_set_size(b, 30, 30);
-    lv_obj_set_style_radius(b, 6, 0);
-    lv_obj_set_style_bg_color(b, lv_color_hex(ADL_SURFACE), 0);
+    lv_obj_set_size(b, dk_s(30), dk_s(30));
+    lv_obj_set_style_radius(b, dk_s(8), 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(ds_col_card()), 0);
     lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(b, 1, 0);
-    lv_obj_set_style_border_color(b, lv_color_hex(0x2C313B), 0);
+    lv_obj_set_style_border_color(b, lv_color_hex(ds_col_card_brd()), 0);
+    lv_obj_set_style_border_opa(b, ds_opa_card_brd(), 0);
     lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_t *ic = ds_icon(b, svg, 16);
+    lv_obj_t *ic = ds_icon(b, svg, dk_s(16));
     if (ic) lv_obj_center(ic);
     return b;
 }
@@ -2076,14 +2410,14 @@ static lv_obj_t *ds_toolbar_icon_btn(lv_obj_t *parent, const char *svg) {
 static void ds_build_toolbar(void) {
     g_toolbar = lv_obj_create(g_win);
     lv_obj_remove_style_all(g_toolbar);
-    lv_obj_set_size(g_toolbar, LV_PCT(100), 50);
+    lv_obj_set_size(g_toolbar, LV_PCT(100), dk_s(50));
     lv_obj_set_style_bg_color(g_toolbar, lv_color_hex(ADL_BG), 0);
     lv_obj_set_style_bg_opa(g_toolbar, LV_OPA_COVER, 0);
     lv_obj_set_flex_flow(g_toolbar, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(g_toolbar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(g_toolbar, 10, 0);
-    lv_obj_set_style_pad_left(g_toolbar, 14, 0);
-    lv_obj_set_style_pad_right(g_toolbar, 14, 0);
+    lv_obj_set_style_pad_column(g_toolbar, dk_s(10), 0);
+    lv_obj_set_style_pad_left(g_toolbar, dk_s(14), 0);
+    lv_obj_set_style_pad_right(g_toolbar, dk_s(14), 0);
     lv_obj_remove_flag(g_toolbar, LV_OBJ_FLAG_SCROLLABLE);
 
     g_back_btn = ds_toolbar_icon_btn(g_toolbar,
@@ -2098,16 +2432,17 @@ static void ds_build_toolbar(void) {
     lv_obj_set_size(sp, 0, 1);
     lv_obj_set_flex_grow(sp, 1);
 
-    /* Arama kutusu:300x32, #0f1115 zemin, lupe + yer tutucu */
+    /* Arama kutusu: 300x32, #0D111A zemin */
     g_search_ta = lv_textarea_create(g_toolbar);
     lv_textarea_set_one_line(g_search_ta, true);
-    lv_textarea_set_placeholder_text(g_search_ta, "Uygulamalar, oyunlar, daha fazlasi");
-    lv_obj_set_size(g_search_ta, 300, 32);
-    lv_obj_set_style_radius(g_search_ta, 6, 0);
-    lv_obj_set_style_bg_color(g_search_ta, lv_color_hex(0x0F1115), 0);
+    lv_textarea_set_placeholder_text(g_search_ta, "Uygulamalar, oyunlar, daha fazlası");
+    lv_obj_set_size(g_search_ta, dk_s(300), dk_s(32));
+    lv_obj_set_style_radius(g_search_ta, dk_s(8), 0);
+    lv_obj_set_style_bg_color(g_search_ta, lv_color_hex(ds_col_inp()), 0);
     lv_obj_set_style_border_width(g_search_ta, 1, 0);
-    lv_obj_set_style_border_color(g_search_ta, lv_color_hex(0x2C313B), 0);
-    lv_obj_set_style_pad_all(g_search_ta, 6, 0);
+    lv_obj_set_style_border_color(g_search_ta, lv_color_hex(ds_col_card_brd()), 0);
+    lv_obj_set_style_border_opa(g_search_ta, ds_opa_card_brd(), 0);
+    lv_obj_set_style_pad_all(g_search_ta, dk_s(6), 0);
     lv_obj_add_event_cb(g_search_ta, ds_search_cb, LV_EVENT_READY, 0);
 
     /* Avatar:30 px daire, "K" (spec: #2a3550 / #dbe7ff) */
@@ -2173,6 +2508,7 @@ void app_entry(lv_obj_t *win, asi_t *asi) {
 
     ds_cfg_load();
     ds_load_offline_catalog();
+    ds_sync_disk_apps();
     ds_build_toolbar();
 
     g_body = lv_obj_create(win);

@@ -5,7 +5,7 @@
 #include "svg.h"
 #include <stdint.h>
 
-#define S_NAV_W   200
+#define S_NAV_W   220
 #define S_POOL    64
 #define S_NPAGES  7
 
@@ -21,6 +21,10 @@ static int       g_page = 0;
 static lv_obj_t   *g_search_ta;
 static lv_group_t *g_search_grp;
 static char        s_search_q[48];
+
+static lv_obj_t   *g_bright_lbl;
+static lv_obj_t   *g_vol_lbl;
+static lv_obj_t   *g_scale_lbl;
 
 static lv_obj_t   *g_crypt_ta;
 static lv_group_t *g_crypt_group;
@@ -74,32 +78,52 @@ static const char *const g_nav_labels[S_NPAGES] = {
 };
 
 static const char *const g_nav_icons[S_NPAGES] = {
-    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#B4BAC5\" stroke-width=\"1.8\"><circle cx=\"12\" cy=\"12\" r=\"4\"/><path d=\"M12 2v2M12 20v2M2 12h2M20 12h2\"/></svg>",
-    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#B4BAC5\" stroke-width=\"1.8\"><path d=\"M2 9a15 15 0 0 1 20 0M5 13a10 10 0 0 1 14 0M8.5 16.5a5 5 0 0 1 7 0\"/></svg>",
-    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#B4BAC5\" stroke-width=\"1.8\"><path d=\"M6 8a6 6 0 0 1 12 0c0 7 3 8 3 8H3s3-1 3-8M10 20a2 2 0 0 0 4 0\"/></svg>",
-    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#B4BAC5\" stroke-width=\"1.8\"><rect x=\"5\" y=\"11\" width=\"14\" height=\"10\" rx=\"2\"/><path d=\"M8 11V7a4 4 0 0 1 8 0v4\"/></svg>",
-    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#B4BAC5\" stroke-width=\"1.8\"><path d=\"M4 12a8 8 0 0 1 14-5M20 12a8 8 0 0 1-14 5M18 3v4h-4M6 21v-4h4\"/></svg>",
-    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#B4BAC5\" stroke-width=\"1.8\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 11v5M12 8h.01\"/></svg>",
-    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#B4BAC5\" stroke-width=\"1.8\"><circle cx=\"12\" cy=\"8\" r=\"4\"/><path d=\"M4 20a8 8 0 0 1 16 0\"/></svg>",
+    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#94A3B8\" stroke-width=\"1.8\"><circle cx=\"12\" cy=\"12\" r=\"4\"/><path d=\"M12 2v2M12 20v2M2 12h2M20 12h2\"/></svg>",
+    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#94A3B8\" stroke-width=\"1.8\"><path d=\"M2 9a15 15 0 0 1 20 0M5 13a10 10 0 0 1 14 0M8.5 16.5a5 5 0 0 1 7 0\"/></svg>",
+    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#94A3B8\" stroke-width=\"1.8\"><path d=\"M6 8a6 6 0 0 1 12 0c0 7 3 8 3 8H3s3-1 3-8M10 20a2 2 0 0 0 4 0\"/></svg>",
+    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#94A3B8\" stroke-width=\"1.8\"><rect x=\"5\" y=\"11\" width=\"14\" height=\"10\" rx=\"2\"/><path d=\"M8 11V7a4 4 0 0 1 8 0v4\"/></svg>",
+    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#94A3B8\" stroke-width=\"1.8\"><path d=\"M4 12a8 8 0 0 1 14-5M20 12a8 8 0 0 1-14 5M18 3v4h-4M6 21v-4h4\"/></svg>",
+    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#94A3B8\" stroke-width=\"1.8\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 11v5M12 8h.01\"/></svg>",
+    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#94A3B8\" stroke-width=\"1.8\"><circle cx=\"12\" cy=\"8\" r=\"4\"/><path d=\"M4 20a8 8 0 0 1 16 0\"/></svg>",
 };
 
-#define SC_CARD    0x181B22
-#define SC_CARDBRD 0x262B35
-#define SC_HAIR    0x222731
-#define SC_NAVON   0x1E2330
-#define SC_NAVBAR  0x60A5FA
-#define SC_NAVFG   0xB4BAC5
-#define SC_INP     0x0F1115
-#define SC_BTNBRD  0x333A47
-#define SC_ACC     0x3B82F6
+static const char *const g_hdr_icons[S_NPAGES + 1] = {
+    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#60A5FA\" stroke-width=\"1.9\"><circle cx=\"12\" cy=\"12\" r=\"4\"/><path d=\"M12 2v2M12 20v2M2 12h2M20 12h2\"/></svg>",
+    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#60A5FA\" stroke-width=\"1.9\"><path d=\"M2 9a15 15 0 0 1 20 0M5 13a10 10 0 0 1 14 0M8.5 16.5a5 5 0 0 1 7 0\"/></svg>",
+    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#60A5FA\" stroke-width=\"1.9\"><path d=\"M6 8a6 6 0 0 1 12 0c0 7 3 8 3 8H3s3-1 3-8M10 20a2 2 0 0 0 4 0\"/></svg>",
+    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#60A5FA\" stroke-width=\"1.9\"><rect x=\"5\" y=\"11\" width=\"14\" height=\"10\" rx=\"2\"/><path d=\"M8 11V7a4 4 0 0 1 8 0v4\"/></svg>",
+    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#60A5FA\" stroke-width=\"1.9\"><path d=\"M4 12a8 8 0 0 1 14-5M20 12a8 8 0 0 1-14 5M18 3v4h-4M6 21v-4h4\"/></svg>",
+    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#60A5FA\" stroke-width=\"1.9\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 11v5M12 8h.01\"/></svg>",
+    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#60A5FA\" stroke-width=\"1.9\"><circle cx=\"12\" cy=\"8\" r=\"4\"/><path d=\"M4 20a8 8 0 0 1 16 0\"/></svg>",
+    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#60A5FA\" stroke-width=\"2\"><circle cx=\"11\" cy=\"11\" r=\"7\"/><path d=\"M20 20l-4-4\"/></svg>",
+};
+
+static const char *const s_check_svg =
+    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#FFFFFF\" stroke-width=\"3\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M5 13l4 4L19 7\"/></svg>";
+
+/* Tema duyarli renk ve olcek yardimcilari */
+static int s_dark_glass(void) { return !adl_light() && !adl_contrast(); }
+static int s_nav_w(void) { int w = dk_s(232); return w < 204 ? 204 : w; }
+static uint32_t s_col_card(void)     { return s_dark_glass() ? 0x151B28u : ADL_SURFACE; }
+static uint32_t s_col_card_brd(void) { return s_dark_glass() ? 0xFFFFFFu : ADL_BORDER; }
+static lv_opa_t s_opa_card_brd(void) { return s_dark_glass() ? 22 : (adl_contrast() ? 160 : 210); }
+static uint32_t s_col_hair(void)     { return s_dark_glass() ? 0xFFFFFFu : ADL_BORDER; }
+static lv_opa_t s_opa_hair(void)     { return s_dark_glass() ? 16 : 95; }
+static uint32_t s_col_nav_bg(void)   { return s_dark_glass() ? 0x111520u : ADL_SURFACE_2; }
+static uint32_t s_col_nav_on(void)   { return s_dark_glass() ? 0x1C2436u : ADL_SURFACE; }
+static uint32_t s_col_nav_hov(void)  { return s_dark_glass() ? 0xFFFFFFu : 0x000000u; }
+static uint32_t s_col_inp(void)      { return s_dark_glass() ? 0x0D111Au : ADL_SURFACE_2; }
+static uint32_t s_col_btn_sec(void)  { return s_dark_glass() ? 0x1E2638u : ADL_SURFACE_2; }
+static uint32_t s_col_acc(void)      { return ADL_ACCENT; }
 
 extern const unsigned char font_ttf[];
 extern const unsigned int  font_ttf_len;
 static lv_font_t *f22, *f13, *f12;
 
-#define S_ICON_MAX 32
+#define S_ICON_MAX 64
 static uint32_t *s_icon_buf[S_ICON_MAX];
 static int s_icon_n;
+static int s_nav_icon_n;
 
 static lv_obj_t *s_svg_icon(lv_obj_t *parent, const char *svg, int size) {
     if (!svg[0] || !s_asi || !s_asi->mem) return 0;
@@ -171,14 +195,15 @@ static lv_obj_t *scard(lv_obj_t *parent) {
     lv_obj_remove_style_all(c);
     lv_obj_set_width(c, LV_PCT(100));
     lv_obj_set_height(c, LV_SIZE_CONTENT);
-    lv_obj_set_style_bg_color(c, lv_color_hex(SC_CARD), 0);
+    lv_obj_set_style_bg_color(c, lv_color_hex(s_col_card()), 0);
     lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(c, 8, 0);
+    lv_obj_set_style_radius(c, dk_s(14), 0);
     lv_obj_set_style_border_width(c, 1, 0);
-    lv_obj_set_style_border_color(c, lv_color_hex(SC_CARDBRD), 0);
-    lv_obj_set_style_pad_all(c, 16, 0);
-    lv_obj_set_style_pad_row(c, 8, 0);
-    lv_obj_set_style_pad_column(c, 8, 0);
+    lv_obj_set_style_border_color(c, lv_color_hex(s_col_card_brd()), 0);
+    lv_obj_set_style_border_opa(c, s_opa_card_brd(), 0);
+    lv_obj_set_style_pad_all(c, dk_s(16), 0);
+    lv_obj_set_style_pad_row(c, dk_s(12), 0);
+    lv_obj_set_style_pad_column(c, dk_s(10), 0);
     lv_obj_set_flex_flow(c, LV_FLEX_FLOW_COLUMN);
     lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLLABLE);
     return c;
@@ -206,7 +231,7 @@ static lv_obj_t *srow(lv_obj_t *parent, int h) {
     lv_obj_set_width(r, LV_PCT(100));
     lv_obj_set_height(r, h);
     lv_obj_remove_flag(r, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_pad_column(r, 8, 0);
+    lv_obj_set_style_pad_column(r, dk_s(10), 0);
     lv_obj_set_flex_flow(r, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(r, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     return r;
@@ -218,7 +243,7 @@ static lv_obj_t *srow_start(lv_obj_t *parent, int h) {
     lv_obj_set_width(r, LV_PCT(100));
     lv_obj_set_height(r, h);
     lv_obj_remove_flag(r, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_pad_column(r, 8, 0);
+    lv_obj_set_style_pad_column(r, dk_s(10), 0);
     lv_obj_set_flex_flow(r, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(r, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     return r;
@@ -227,9 +252,15 @@ static lv_obj_t *srow_start(lv_obj_t *parent, int h) {
 static lv_obj_t *sbutton(lv_obj_t *parent, const char *txt, uint32_t bg, uint32_t fg, int w, int h) {
     lv_obj_t *b = lv_button_create(parent);
     lv_obj_set_size(b, w, h);
-    lv_obj_set_style_radius(b, 8, 0);
+    lv_obj_set_style_radius(b, dk_s(9), 0);
     lv_obj_set_style_bg_color(b, lv_color_hex(bg), 0);
-    lv_obj_set_style_border_width(b, 0, 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(b, bg == s_col_btn_sec() ? 1 : 0, 0);
+    lv_obj_set_style_border_color(b, lv_color_hex(s_col_card_brd()), 0);
+    lv_obj_set_style_border_opa(b, s_opa_card_brd(), 0);
+    lv_obj_set_style_shadow_width(b, 0, 0);
+    lv_obj_set_style_bg_opa(b, 220, LV_STATE_HOVERED);
+    lv_obj_set_style_bg_opa(b, 190, LV_STATE_PRESSED);
     lv_obj_t *l = lv_label_create(b);
     lv_label_set_text(l, txt);
     lv_obj_set_style_text_color(l, lv_color_hex(fg), 0);
@@ -238,8 +269,27 @@ static lv_obj_t *sbutton(lv_obj_t *parent, const char *txt, uint32_t bg, uint32_
     return b;
 }
 
+static void s_style_input(lv_obj_t *ta) {
+    if (!ta) return;
+    lv_obj_set_style_radius(ta, dk_s(9), 0);
+    lv_obj_set_style_bg_color(ta, lv_color_hex(s_col_inp()), 0);
+    lv_obj_set_style_bg_opa(ta, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(ta, 1, 0);
+    lv_obj_set_style_border_color(ta, lv_color_hex(s_col_card_brd()), 0);
+    lv_obj_set_style_border_opa(ta, s_dark_glass() ? 34 : 190, 0);
+    lv_obj_set_style_border_color(ta, lv_color_hex(s_col_acc()), LV_STATE_FOCUSED);
+    lv_obj_set_style_border_opa(ta, LV_OPA_COVER, LV_STATE_FOCUSED);
+    lv_obj_set_style_text_color(ta, lv_color_hex(ADL_TEXT), 0);
+    lv_obj_set_style_text_color(ta, lv_color_hex(ADL_TEXT_DIM), LV_PART_TEXTAREA_PLACEHOLDER);
+    if (f12) lv_obj_set_style_text_font(ta, f12, 0);
+}
+
 static void skv(lv_obj_t *parent, const char *k, const char *v) {
-    lv_obj_t *r = srow(parent, 30);
+    lv_obj_t *r = srow(parent, 32);
+    lv_obj_set_style_border_width(r, 1, 0);
+    lv_obj_set_style_border_side(r, LV_BORDER_SIDE_BOTTOM, 0);
+    lv_obj_set_style_border_color(r, lv_color_hex(s_col_hair()), 0);
+    lv_obj_set_style_border_opa(r, s_opa_hair(), 0);
     lv_obj_t *kl = lv_label_create(r);
     lv_label_set_text(kl, k);
     lv_obj_set_style_text_color(kl, lv_color_hex(ADL_TEXT_DIM), 0);
@@ -251,6 +301,11 @@ static void skv(lv_obj_t *parent, const char *k, const char *v) {
 }
 
 static void s_content_clear(void) {
+    for (int i = s_nav_icon_n; i < s_icon_n; i++) {
+        if (s_icon_buf[i] && s_asi && s_asi->mem) s_asi->mem->free(s_icon_buf[i]);
+        s_icon_buf[i] = 0;
+    }
+    s_icon_n = s_nav_icon_n;
     if (g_content) lv_obj_clean(g_content);
 }
 
@@ -258,13 +313,18 @@ static void s_nav_active(void) {
     for (int i = 0; i < S_NPAGES; i++) {
         if (!g_nav_btns[i]) continue;
         int on = (i == g_page);
-        lv_obj_set_style_bg_color(g_nav_btns[i], lv_color_hex(on ? SC_NAVON : 0x000000), 0);
+        lv_obj_set_style_bg_color(g_nav_btns[i], lv_color_hex(on ? s_col_nav_on() : 0x000000), 0);
         lv_obj_set_style_bg_opa(g_nav_btns[i], on ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(g_nav_btns[i], on ? 1 : 0, 0);
+        lv_obj_set_style_border_color(g_nav_btns[i], lv_color_hex(s_col_card_brd()), 0);
+        lv_obj_set_style_border_opa(g_nav_btns[i], on ? (s_dark_glass() ? 22 : 160) : 0, 0);
         if (g_nav_lbl[i])
             lv_obj_set_style_text_color(g_nav_lbl[i],
-                lv_color_hex(on ? 0xFFFFFF : SC_NAVFG), 0);
-        if (g_nav_rod[i])
+                lv_color_hex(on ? ADL_TEXT : ADL_TEXT_DIM), 0);
+        if (g_nav_rod[i]) {
+            lv_obj_set_style_bg_color(g_nav_rod[i], lv_color_hex(s_col_acc()), 0);
             lv_obj_set_style_bg_opa(g_nav_rod[i], on ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        }
     }
 }
 
@@ -279,22 +339,67 @@ static void s_nav_cb(lv_event_t *e) {
 
 static void s_toggle_cb(lv_event_t *e);
 
-static void s_phead(const char *crumb, const char *title) {
-    lv_obj_t *c = lv_label_create(g_content);
-    lv_label_set_text(c, crumb);
-    lv_obj_set_style_text_color(c, lv_color_hex(ADL_TEXT_DIM), 0);
-    if (f12) lv_obj_set_style_text_font(c, f12, 0);
-    lv_obj_t *t = lv_label_create(g_content);
+static void s_phead(int icon_idx, const char *crumb, const char *title, const char *subtitle) {
+    lv_obj_t *hdr = lv_obj_create(g_content);
+    lv_obj_remove_style_all(hdr);
+    lv_obj_set_width(hdr, LV_PCT(100));
+    lv_obj_set_height(hdr, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_color(hdr, lv_color_hex(s_col_card()), 0);
+    lv_obj_set_style_bg_opa(hdr, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(hdr, dk_s(14), 0);
+    lv_obj_set_style_border_width(hdr, 1, 0);
+    lv_obj_set_style_border_color(hdr, lv_color_hex(s_col_card_brd()), 0);
+    lv_obj_set_style_border_opa(hdr, s_opa_card_brd(), 0);
+    lv_obj_set_style_pad_ver(hdr, dk_s(14), 0);
+    lv_obj_set_style_pad_hor(hdr, dk_s(16), 0);
+    lv_obj_set_style_pad_column(hdr, dk_s(14), 0);
+    lv_obj_set_flex_flow(hdr, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(hdr, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_remove_flag(hdr, LV_OBJ_FLAG_SCROLLABLE);
+
+    if (icon_idx >= 0 && icon_idx <= S_NPAGES) {
+        lv_obj_t *badge = lv_obj_create(hdr);
+        lv_obj_remove_style_all(badge);
+        lv_obj_set_size(badge, dk_s(42), dk_s(42));
+        lv_obj_set_style_radius(badge, dk_s(12), 0);
+        lv_obj_set_style_bg_color(badge, lv_color_hex(s_col_acc()), 0);
+        lv_obj_set_style_bg_opa(badge, s_dark_glass() ? 32 : 26, 0);
+        lv_obj_set_style_border_width(badge, 1, 0);
+        lv_obj_set_style_border_color(badge, lv_color_hex(s_col_acc()), 0);
+        lv_obj_set_style_border_opa(badge, 72, 0);
+        lv_obj_remove_flag(badge, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_t *ic = s_svg_icon(badge, g_hdr_icons[icon_idx], 20);
+        if (ic) lv_obj_center(ic);
+    }
+
+    lv_obj_t *col = lv_obj_create(hdr);
+    lv_obj_remove_style_all(col);
+    lv_obj_set_height(col, LV_SIZE_CONTENT);
+    lv_obj_set_flex_grow(col, 1);
+    lv_obj_set_style_pad_row(col, dk_s(2), 0);
+    lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+    lv_obj_remove_flag(col, LV_OBJ_FLAG_SCROLLABLE);
+
+    if (crumb && crumb[0]) {
+        lv_obj_t *c = lv_label_create(col);
+        lv_label_set_text(c, crumb);
+        lv_obj_set_style_text_color(c, lv_color_hex(ADL_TEXT_DIM), 0);
+        if (f12) lv_obj_set_style_text_font(c, f12, 0);
+    }
+
+    lv_obj_t *t = lv_label_create(col);
     lv_label_set_text(t, title);
     lv_obj_set_style_text_color(t, lv_color_hex(ADL_TEXT), 0);
     if (f22) lv_obj_set_style_text_font(t, f22, 0);
-}
 
-static void s_sect(const char *txt) {
-    lv_obj_t *l = lv_label_create(g_content);
-    lv_label_set_text(l, txt);
-    lv_obj_set_style_text_color(l, lv_color_hex(ADL_TEXT), 0);
-    if (f13) lv_obj_set_style_text_font(l, f13, 0);
+    if (subtitle && subtitle[0]) {
+        lv_obj_t *s = lv_label_create(col);
+        lv_label_set_text(s, subtitle);
+        lv_obj_set_style_text_color(s, lv_color_hex(ADL_TEXT_DIM), 0);
+        if (f12) lv_obj_set_style_text_font(s, f12, 0);
+        lv_label_set_long_mode(s, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(s, LV_PCT(100));
+    }
 }
 
 static lv_obj_t *s_gcard(void) {
@@ -302,11 +407,12 @@ static lv_obj_t *s_gcard(void) {
     lv_obj_remove_style_all(c);
     lv_obj_set_width(c, LV_PCT(100));
     lv_obj_set_height(c, LV_SIZE_CONTENT);
-    lv_obj_set_style_bg_color(c, lv_color_hex(SC_CARD), 0);
+    lv_obj_set_style_bg_color(c, lv_color_hex(s_col_card()), 0);
     lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(c, 8, 0);
+    lv_obj_set_style_radius(c, dk_s(14), 0);
     lv_obj_set_style_border_width(c, 1, 0);
-    lv_obj_set_style_border_color(c, lv_color_hex(SC_CARDBRD), 0);
+    lv_obj_set_style_border_color(c, lv_color_hex(s_col_card_brd()), 0);
+    lv_obj_set_style_border_opa(c, s_opa_card_brd(), 0);
     lv_obj_set_style_pad_all(c, 0, 0);
     lv_obj_set_style_pad_row(c, 0, 0);
     lv_obj_set_flex_flow(c, LV_FLEX_FLOW_COLUMN);
@@ -320,15 +426,16 @@ static lv_obj_t *s_grow(lv_obj_t *card, int last) {
     lv_obj_set_width(r, LV_PCT(100));
     lv_obj_set_height(r, LV_SIZE_CONTENT);
     lv_obj_remove_flag(r, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_pad_ver(r, 14, 0);
-    lv_obj_set_style_pad_hor(r, 16, 0);
-    lv_obj_set_style_pad_column(r, 12, 0);
+    lv_obj_set_style_pad_ver(r, dk_s(13), 0);
+    lv_obj_set_style_pad_hor(r, dk_s(16), 0);
+    lv_obj_set_style_pad_column(r, dk_s(12), 0);
     lv_obj_set_flex_flow(r, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(r, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     if (!last) {
         lv_obj_set_style_border_width(r, 1, 0);
         lv_obj_set_style_border_side(r, LV_BORDER_SIDE_BOTTOM, 0);
-        lv_obj_set_style_border_color(r, lv_color_hex(SC_HAIR), 0);
+        lv_obj_set_style_border_color(r, lv_color_hex(s_col_hair()), 0);
+        lv_obj_set_style_border_opa(r, s_opa_hair(), 0);
     }
     return r;
 }
@@ -338,7 +445,7 @@ static void s_gtexts(lv_obj_t *row, const char *label, const char *sub) {
     lv_obj_remove_style_all(col);
     lv_obj_set_height(col, LV_SIZE_CONTENT);
     lv_obj_set_flex_grow(col, 1);
-    lv_obj_set_style_pad_row(col, 2, 0);
+    lv_obj_set_style_pad_row(col, dk_s(2), 0);
     lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(col, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
     lv_obj_remove_flag(col, LV_OBJ_FLAG_SCROLLABLE);
@@ -351,35 +458,47 @@ static void s_gtexts(lv_obj_t *row, const char *label, const char *sub) {
         lv_label_set_text(d, sub);
         lv_obj_set_style_text_color(d, lv_color_hex(ADL_TEXT_DIM), 0);
         if (f12) lv_obj_set_style_text_font(d, f12, 0);
+        lv_label_set_long_mode(d, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(d, LV_PCT(100));
     }
 }
 
-static lv_obj_t *s_gswitch(lv_obj_t *row, const char *key, int def,
-                           lv_event_cb_t cb) {
-    lv_obj_t *sw = lv_switch_create(row);
-    lv_obj_set_size(sw, 38, 20);
-    lv_obj_set_style_radius(sw, 10, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(sw, lv_color_hex(0x3A4150), LV_PART_MAIN);
-    lv_obj_set_style_bg_color(sw, lv_color_hex(SC_ACC), LV_PART_MAIN | LV_STATE_CHECKED);
+static lv_obj_t *s_mk_switch(lv_obj_t *parent, int checked, lv_event_cb_t cb, void *ud) {
+    lv_obj_t *sw = lv_switch_create(parent);
+    lv_obj_set_size(sw, 40, 22);
+    lv_obj_set_style_radius(sw, 11, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(sw, lv_color_hex(s_dark_glass() ? 0x2F374A : 0xCBD5E1), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(sw, lv_color_hex(s_col_acc()), LV_PART_MAIN | LV_STATE_CHECKED);
+    lv_obj_set_style_bg_color(sw, lv_color_hex(s_col_acc()), LV_PART_INDICATOR | LV_STATE_CHECKED);
     lv_obj_set_style_pad_all(sw, 0, LV_PART_KNOB);
     lv_obj_set_style_bg_color(sw, lv_color_hex(0xFFFFFF), LV_PART_KNOB);
     lv_obj_set_style_bg_opa(sw, LV_OPA_COVER, LV_PART_KNOB);
     lv_obj_set_style_radius(sw, LV_RADIUS_CIRCLE, LV_PART_KNOB);
-    lv_obj_set_style_width(sw, 12, LV_PART_KNOB);
-    lv_obj_set_style_height(sw, 12, LV_PART_KNOB);
+    lv_obj_set_style_width(sw, 14, LV_PART_KNOB);
+    lv_obj_set_style_height(sw, 14, LV_PART_KNOB);
     lv_obj_set_style_pad_all(sw, 0, LV_PART_INDICATOR);
-    if (arctian_settings && arctian_settings->get_int &&
-        arctian_settings->get_int(key, def)) lv_obj_add_state(sw, LV_STATE_CHECKED);
-    if (cb) lv_obj_add_event_cb(sw, cb, LV_EVENT_VALUE_CHANGED, (void *)key);
+    if (checked) lv_obj_add_state(sw, LV_STATE_CHECKED);
+    if (cb) lv_obj_add_event_cb(sw, cb, LV_EVENT_VALUE_CHANGED, ud);
     return sw;
 }
 
+static lv_obj_t *s_gswitch(lv_obj_t *row, const char *key, int def, lv_event_cb_t cb) {
+    int on = (arctian_settings && arctian_settings->get_int &&
+              arctian_settings->get_int(key, def)) ? 1 : 0;
+    return s_mk_switch(row, on, cb, (void *)key);
+}
+
 static void s_theme_cb(lv_event_t *e) {
-    int mode = (int)(intptr_t)lv_event_get_user_data(e); /* 0=Acik, 1=Koyu, 2=Sistem */
-    int light = (mode == 0) ? 1 : 0;
+    int mode = (int)(intptr_t)lv_event_get_user_data(e); /* 0=Koyu Cam, 1=Acik, 2=Yuksek Kontrast */
+    int want_light = (mode == 1) ? 1 : 0;
+    int want_contrast = (mode == 2) ? 1 : 0;
+    int tmode = (mode == 1) ? 0 : (mode == 2 ? 2 : 1);
     if (arctian_settings && arctian_settings->set_int) {
-        arctian_settings->set_int("theme_mode", mode);
-        arctian_settings->set_int("light", light);
+        int cur_contrast = arctian_settings->get_int ? arctian_settings->get_int("contrast", 0) : adl_contrast();
+        int cur_light = arctian_settings->get_int ? arctian_settings->get_int("light", 0) : adl_light();
+        arctian_settings->set_int("theme_mode", tmode);
+        if (cur_contrast != want_contrast) arctian_settings->set_int("contrast", want_contrast);
+        if (cur_light != want_light) arctian_settings->set_int("light", want_light);
     }
     s_page(g_page);
 }
@@ -397,6 +516,14 @@ static void s_scale_slider_cb(lv_event_t *e) {
     int i = lv_slider_get_value(lv_event_get_target(e));
     if (i < 0) i = 0;
     if (i > 2) i = 2;
+    if (g_scale_lbl) {
+        char b[12];
+        scpy(b, sizeof(b), "%");
+        char nb[8];
+        snum(nb, sizeof(nb), (unsigned)opts[i]);
+        scat(b, sizeof(b), nb);
+        lv_label_set_text(g_scale_lbl, b);
+    }
     if (opts[i] == s_fontscale()) return;
     if (arctian_settings && arctian_settings->set_int) {
         arctian_settings->set_int("fontscale", opts[i]);
@@ -420,6 +547,13 @@ static void s_bright_cb(lv_event_t *e) {
     int v = lv_slider_get_value(lv_event_get_target(e));
     if (v < 30) v = 30;
     if (v > 100) v = 100;
+    if (g_bright_lbl) {
+        char b[12], nb[8];
+        snum(nb, sizeof(nb), (unsigned)v);
+        scpy(b, sizeof(b), "%");
+        scat(b, sizeof(b), nb);
+        lv_label_set_text(g_bright_lbl, b);
+    }
     if (arctian_settings && arctian_settings->set_int) arctian_settings->set_int("bright", v);
     else if (s_asi && s_asi->power && s_asi->power->brightness_set) s_asi->power->brightness_set(v);
     qc_apply_overlays();
@@ -429,6 +563,13 @@ static void s_vol_cb(lv_event_t *e) {
     int v = lv_slider_get_value(lv_event_get_target(e));
     if (v < 0) v = 0;
     if (v > 100) v = 100;
+    if (g_vol_lbl) {
+        char b[12], nb[8];
+        snum(nb, sizeof(nb), (unsigned)v);
+        scpy(b, sizeof(b), "%");
+        scat(b, sizeof(b), nb);
+        lv_label_set_text(g_vol_lbl, b);
+    }
     if (arctian_settings && arctian_settings->set_int) arctian_settings->set_int("volume", v);
     if (s_asi && s_asi->audio && s_asi->audio->set_volume) s_asi->audio->set_volume(v);
 }
@@ -440,16 +581,12 @@ static void s_toggle_cb(lv_event_t *e) {
     if (arctian_settings && arctian_settings->set_int) arctian_settings->set_int(key, on);
 }
 
-static void s_add_toggle(lv_obj_t *card, const char *label, const char *key, int def) {
-    lv_obj_t *r = srow(card, 40);
-    lv_obj_t *l = lv_label_create(r);
-    lv_label_set_text(l, label);
-    lv_obj_set_style_text_color(l, lv_color_hex(ADL_TEXT), 0);
-    if (f13) lv_obj_set_style_text_font(l, f13, 0);
-    lv_obj_t *sw = lv_switch_create(r);
-    if (arctian_settings && arctian_settings->get_int &&
-        arctian_settings->get_int(key, def)) lv_obj_add_state(sw, LV_STATE_CHECKED);
-    lv_obj_add_event_cb(sw, s_toggle_cb, LV_EVENT_VALUE_CHANGED, (void *)key);
+static void s_add_toggle_desc(lv_obj_t *card, const char *label, const char *sub,
+                              const char *key, int def) {
+    lv_obj_t *r = srow(card, sub && sub[0] ? LV_SIZE_CONTENT : 40);
+    if (sub && sub[0]) lv_obj_set_style_pad_ver(r, dk_s(4), 0);
+    s_gtexts(r, label, sub);
+    s_gswitch(r, key, def, s_toggle_cb);
 }
 
 static void s_motion_cb(lv_event_t *e) {
@@ -459,16 +596,13 @@ static void s_motion_cb(lv_event_t *e) {
         arctian_settings->set_int("motion", on ? 0 : 1);
 }
 
-static void s_add_motion_toggle(lv_obj_t *card, const char *label) {
-    lv_obj_t *r = srow(card, 40);
-    lv_obj_t *l = lv_label_create(r);
-    lv_label_set_text(l, label);
-    lv_obj_set_style_text_color(l, lv_color_hex(ADL_TEXT), 0);
-    if (f13) lv_obj_set_style_text_font(l, f13, 0);
-    lv_obj_t *sw = lv_switch_create(r);
-    if (arctian_settings && arctian_settings->get_int &&
-        arctian_settings->get_int("motion", 1) == 0) lv_obj_add_state(sw, LV_STATE_CHECKED);
-    lv_obj_add_event_cb(sw, s_motion_cb, LV_EVENT_VALUE_CHANGED, 0);
+static void s_add_motion_toggle(lv_obj_t *card, const char *label, const char *sub) {
+    lv_obj_t *r = srow(card, sub && sub[0] ? LV_SIZE_CONTENT : 40);
+    if (sub && sub[0]) lv_obj_set_style_pad_ver(r, dk_s(4), 0);
+    s_gtexts(r, label, sub);
+    int checked = (arctian_settings && arctian_settings->get_int &&
+                   arctian_settings->get_int("motion", 1) == 0) ? 1 : 0;
+    s_mk_switch(r, checked, s_motion_cb, 0);
 }
 
 static void s_choice_text(char *out, int cap, const char *unit, int v) {
@@ -526,6 +660,14 @@ static void s_kbd_cycle_cb(lv_event_t *e) {
     if (l) lv_label_set_text(l, names[idx]);
 }
 
+static void s_kbd_select_cb(lv_event_t *e) {
+    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+    if (idx < 0 || idx > 2) idx = 0;
+    if (arctian_settings && arctian_settings->set_int)
+        arctian_settings->set_int("kbdlayout", idx);
+    s_page(g_page);
+}
+
 typedef struct { int mins; const char *label; } tz_opt_t;
 static const tz_opt_t s_tz_opts[6] = {
     {  180, "UTC+3 (İstanbul)" },
@@ -557,19 +699,20 @@ static void s_tz_cycle_cb(lv_event_t *e) {
     if (l) lv_label_set_text(l, s_tz_opts[idx].label);
 }
 
-static void s_add_choice(lv_obj_t *card, const char *label, const char *cur,
-                         lv_event_cb_t cb, int w) {
-    lv_obj_t *r = srow(card, 40);
-    lv_obj_t *l = lv_label_create(r);
-    lv_label_set_text(l, label);
-    lv_obj_set_style_text_color(l, lv_color_hex(ADL_TEXT), 0);
-    if (f13) lv_obj_set_style_text_font(l, f13, 0);
+static void s_add_choice(lv_obj_t *card, const char *label, const char *sub,
+                         const char *cur, lv_event_cb_t cb, int w) {
+    lv_obj_t *r = srow(card, sub && sub[0] ? LV_SIZE_CONTENT : 40);
+    if (sub && sub[0]) lv_obj_set_style_pad_ver(r, dk_s(4), 0);
+    s_gtexts(r, label, sub);
     lv_obj_t *b = lv_button_create(r);
-    lv_obj_set_size(b, w > 0 ? w : 108, 32);
-    lv_obj_set_style_radius(b, 8, 0);
-    lv_obj_set_style_bg_color(b, lv_color_hex(ADL_SURFACE_2), 0);
+    lv_obj_set_size(b, w > 0 ? w : 114, 32);
+    lv_obj_set_style_radius(b, dk_s(9), 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(s_col_btn_sec()), 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(b, 1, 0);
-    lv_obj_set_style_border_color(b, lv_color_hex(ADL_BORDER), 0);
+    lv_obj_set_style_border_color(b, lv_color_hex(s_col_card_brd()), 0);
+    lv_obj_set_style_border_opa(b, s_opa_card_brd(), 0);
+    lv_obj_set_style_shadow_width(b, 0, 0);
     lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, 0);
     lv_obj_t *bl = lv_label_create(b);
     lv_label_set_text(bl, cur);
@@ -581,6 +724,7 @@ static void s_add_choice(lv_obj_t *card, const char *label, const char *cur,
 static void s_accent_cb(lv_event_t *e) {
     int i = (int)(intptr_t)lv_event_get_user_data(e);
     if (arctian_settings && arctian_settings->accent_set) arctian_settings->accent_set(i);
+    s_nav_active();
     s_page(g_page);
 }
 
@@ -861,12 +1005,9 @@ static void s_page_firewall(lv_obj_t *c) {
     if (!fw) { sdesc(c, "Güvenlik duvarı servisi yok."); return; }
 
     lv_obj_t *tr = srow(c, 40);
-    lv_obj_t *tl = lv_label_create(tr);
-    lv_label_set_text(tl, "Etkin");
-    lv_obj_set_style_text_color(tl, lv_color_hex(ADL_TEXT), 0);
-    lv_obj_t *sw = lv_switch_create(tr);
-    if (fw->enabled && fw->enabled()) lv_obj_add_state(sw, LV_STATE_CHECKED);
-    lv_obj_add_event_cb(sw, s_fw_toggle_cb, LV_EVENT_VALUE_CHANGED, 0);
+    s_gtexts(tr, "Güvenlik Duvarı Etkin", "Gelen ve giden ağ bağlantılarını kural tablosuyla denetle");
+    int fw_on = (fw->enabled && fw->enabled()) ? 1 : 0;
+    s_mk_switch(tr, fw_on, s_fw_toggle_cb, 0);
 
     int n = fw->count ? fw->count() : 0;
     if (n <= 0) {
@@ -926,10 +1067,11 @@ static void s_page_firewall(lv_obj_t *c) {
             lv_obj_set_flex_grow(l, 1);
             lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
             lv_obj_set_style_text_color(l, lv_color_hex(r.enabled ? ADL_TEXT : ADL_TEXT_DIM), 0);
+            if (f12) lv_obj_set_style_text_font(l, f12, 0);
             lv_obj_t *bt = sbutton(row, r.enabled ? "Kapat" : "Aç",
-                                   ADL_SURFACE_2, r.enabled ? ADL_TEXT : SC_ACC, 66, 30);
+                                   s_col_btn_sec(), r.enabled ? ADL_TEXT : s_col_acc(), 66, 30);
             lv_obj_add_event_cb(bt, s_fw_rule_toggle_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
-            lv_obj_t *bd = sbutton(row, "Kaldır", ADL_SURFACE_2, ADL_DANGER, 76, 30);
+            lv_obj_t *bd = sbutton(row, "Kaldır", s_col_btn_sec(), ADL_DANGER, 76, 30);
             lv_obj_add_event_cb(bd, s_fw_del_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
         }
     }
@@ -941,6 +1083,7 @@ static void s_page_firewall(lv_obj_t *c) {
     lv_textarea_set_one_line(g_fw_name, true);
     lv_textarea_set_max_length(g_fw_name, ASI_FW_NAME_MAX - 1);
     lv_textarea_set_placeholder_text(g_fw_name, "Ad");
+    s_style_input(g_fw_name);
 
     g_fw_dir = lv_dropdown_create(f1);
     lv_dropdown_set_options(g_fw_dir, "Gelen\nGiden\nHer ikisi");
@@ -959,6 +1102,7 @@ static void s_page_firewall(lv_obj_t *c) {
     lv_textarea_set_one_line(g_fw_port, true);
     lv_textarea_set_max_length(g_fw_port, 12);
     lv_textarea_set_placeholder_text(g_fw_port, "Port (80)");
+    s_style_input(g_fw_port);
 
     lv_obj_t *f2 = srow_start(c, 44);
     g_fw_ip = lv_textarea_create(f2);
@@ -966,8 +1110,9 @@ static void s_page_firewall(lv_obj_t *c) {
     lv_textarea_set_one_line(g_fw_ip, true);
     lv_textarea_set_max_length(g_fw_ip, 20);
     lv_textarea_set_placeholder_text(g_fw_ip, "IP/CIDR (ör. 10.0.2.0/24)");
+    s_style_input(g_fw_ip);
 
-    lv_obj_t *addb = sbutton(f2, "Kural Ekle", ADL_ACCENT, 0xFFFFFF, 140, 38);
+    lv_obj_t *addb = sbutton(f2, "Kural Ekle", s_col_acc(), 0xFFFFFF, 140, 38);
     lv_obj_add_event_cb(addb, s_fw_add_cb, LV_EVENT_CLICKED, 0);
     if (s_fw_msg[0]) sdesc(c, s_fw_msg);
 }
@@ -1023,48 +1168,200 @@ static void s_shutdown_cb(lv_event_t *e) { (void)e; if (s_asi && s_asi->system &
 static void s_power_cb(lv_event_t *e) { (void)e; arctian_shell_power_dialog(); }
 
 static lv_obj_t *s_mk_slider(lv_obj_t *parent, int minv, int maxv, int val, lv_event_cb_t cb) {
-    lv_obj_t *sl = lv_slider_create(parent);
-    lv_obj_set_size(sl, 150, 6);
+    lv_obj_t *wrap = lv_obj_create(parent);
+    lv_obj_remove_style_all(wrap);
+    lv_obj_set_size(wrap, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_hor(wrap, dk_s(8), 0);
+    lv_obj_set_style_pad_ver(wrap, dk_s(6), 0);
+    lv_obj_remove_flag(wrap, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(wrap, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+
+    lv_obj_t *sl = lv_slider_create(wrap);
+    lv_obj_set_size(sl, dk_s(156), 6);
     lv_slider_set_range(sl, minv, maxv);
     lv_slider_set_value(sl, val, LV_ANIM_OFF);
-    lv_obj_set_style_bg_color(sl, lv_color_hex(0x2C313B), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(sl, lv_color_hex(s_dark_glass() ? 0x2C354A : 0xCBD5E1), LV_PART_MAIN);
     lv_obj_set_style_radius(sl, 3, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(sl, lv_color_hex(SC_ACC), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(sl, lv_color_hex(s_col_acc()), LV_PART_INDICATOR);
     lv_obj_set_style_bg_color(sl, lv_color_hex(0xFFFFFF), LV_PART_KNOB);
+    lv_obj_set_style_border_width(sl, s_dark_glass() ? 0 : 1, LV_PART_KNOB);
+    lv_obj_set_style_border_color(sl, lv_color_hex(ADL_BORDER), LV_PART_KNOB);
     lv_obj_set_style_pad_all(sl, 4, LV_PART_KNOB);
     lv_obj_set_style_shadow_width(sl, 0, LV_PART_KNOB);
+    lv_obj_add_flag(sl, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
     lv_obj_add_event_cb(sl, cb, LV_EVENT_VALUE_CHANGED, 0);
     return sl;
 }
 
+static lv_obj_t *s_mk_pill_lbl(lv_obj_t *parent, const char *txt) {
+    lv_obj_t *pill = lv_obj_create(parent);
+    lv_obj_remove_style_all(pill);
+    lv_obj_set_size(pill, dk_s(50), dk_s(26));
+    lv_obj_set_style_radius(pill, dk_s(8), 0);
+    lv_obj_set_style_bg_color(pill, lv_color_hex(s_col_inp()), 0);
+    lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(pill, 1, 0);
+    lv_obj_set_style_border_color(pill, lv_color_hex(s_col_card_brd()), 0);
+    lv_obj_set_style_border_opa(pill, s_opa_card_brd(), 0);
+    lv_obj_remove_flag(pill, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *l = lv_label_create(pill);
+    lv_label_set_text(l, txt);
+    lv_obj_set_style_text_color(l, lv_color_hex(ADL_TEXT), 0);
+    if (f12) lv_obj_set_style_text_font(l, f12, 0);
+    lv_obj_center(l);
+    return l;
+}
+
+static void s_wall_palette(const char *nm, uint32_t *c1, uint32_t *c2, uint32_t *acc) {
+    static const uint32_t pal[6][3] = {
+        { 0x0F2027u, 0x2C5364u, 0x38BDF8u },
+        { 0x1E1B4Bu, 0x4C1D95u, 0xA78BFAu },
+        { 0x1B1F3Bu, 0x6D28D9u, 0xF472B6u },
+        { 0x0F2922u, 0x134E4Au, 0x34D399u },
+        { 0x2A1810u, 0x7C2D12u, 0xFB923Cu },
+        { 0x111827u, 0x1E3A8Au, 0x60A5FAu },
+    };
+    unsigned h = 0;
+    for (int i = 0; nm && nm[i]; i++) h = h * 33u + (unsigned char)nm[i];
+    unsigned idx = h % 6u;
+    *c1 = pal[idx][0];
+    *c2 = pal[idx][1];
+    *acc = pal[idx][2];
+}
+
+static void s_wall_card(lv_obj_t *grid, const char *title, const char *sub,
+                        uint32_t bg1, uint32_t bg2, uint32_t acc,
+                        int active, lv_event_cb_t cb, void *ud) {
+    lv_obj_t *card = lv_obj_create(grid);
+    lv_obj_remove_style_all(card);
+    lv_obj_set_width(card, dk_s(154));
+    lv_obj_set_height(card, LV_SIZE_CONTENT);
+    lv_obj_set_style_radius(card, dk_s(12), 0);
+    lv_obj_set_style_bg_color(card, lv_color_hex(active ? s_col_nav_on() : s_col_inp()), 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(card, active ? 2 : 1, 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(active ? s_col_acc() : s_col_card_brd()), 0);
+    lv_obj_set_style_border_opa(card, active ? LV_OPA_COVER : s_opa_card_brd(), 0);
+    lv_obj_set_style_pad_all(card, dk_s(8), 0);
+    lv_obj_set_style_pad_row(card, dk_s(6), 0);
+    lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+    if (cb) lv_obj_add_event_cb(card, cb, LV_EVENT_CLICKED, ud);
+
+    lv_obj_t *pv = lv_obj_create(card);
+    lv_obj_remove_style_all(pv);
+    lv_obj_set_size(pv, LV_PCT(100), dk_s(66));
+    lv_obj_set_style_radius(pv, dk_s(8), 0);
+    lv_obj_set_style_bg_color(pv, lv_color_hex(bg1), 0);
+    lv_obj_set_style_bg_grad_color(pv, lv_color_hex(bg2), 0);
+    lv_obj_set_style_bg_grad_dir(pv, LV_GRAD_DIR_VER, 0);
+    lv_obj_set_style_bg_opa(pv, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(pv, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(pv, LV_OBJ_FLAG_CLICKABLE);
+
+    /* Mini masaustu ufuk ve dock silueti */
+    lv_obj_t *orb = lv_obj_create(pv);
+    lv_obj_remove_style_all(orb);
+    lv_obj_set_size(orb, dk_s(36), dk_s(36));
+    lv_obj_align(orb, LV_ALIGN_TOP_LEFT, dk_s(10), dk_s(8));
+    lv_obj_set_style_radius(orb, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(orb, lv_color_hex(acc), 0);
+    lv_obj_set_style_bg_opa(orb, 90, 0);
+    lv_obj_remove_flag(orb, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t *winm = lv_obj_create(pv);
+    lv_obj_remove_style_all(winm);
+    lv_obj_set_size(winm, dk_s(68), dk_s(34));
+    lv_obj_align(winm, LV_ALIGN_CENTER, 0, -dk_s(2));
+    lv_obj_set_style_radius(winm, dk_s(5), 0);
+    lv_obj_set_style_bg_color(winm, lv_color_hex(0x0F172A), 0);
+    lv_obj_set_style_bg_opa(winm, 165, 0);
+    lv_obj_set_style_border_width(winm, 1, 0);
+    lv_obj_set_style_border_color(winm, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_border_opa(winm, 45, 0);
+    lv_obj_remove_flag(winm, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t *dock = lv_obj_create(pv);
+    lv_obj_remove_style_all(dock);
+    lv_obj_set_size(dock, dk_s(48), dk_s(6));
+    lv_obj_align(dock, LV_ALIGN_BOTTOM_MID, 0, -dk_s(5));
+    lv_obj_set_style_radius(dock, dk_s(3), 0);
+    lv_obj_set_style_bg_color(dock, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_bg_opa(dock, 140, 0);
+    lv_obj_remove_flag(dock, LV_OBJ_FLAG_CLICKABLE);
+
+    if (active) {
+        lv_obj_t *chk = lv_obj_create(pv);
+        lv_obj_remove_style_all(chk);
+        lv_obj_set_size(chk, dk_s(20), dk_s(20));
+        lv_obj_align(chk, LV_ALIGN_TOP_RIGHT, -dk_s(6), dk_s(6));
+        lv_obj_set_style_radius(chk, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(chk, lv_color_hex(s_col_acc()), 0);
+        lv_obj_set_style_bg_opa(chk, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(chk, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(chk, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_t *ic = s_svg_icon(chk, s_check_svg, 12);
+        if (ic) lv_obj_center(ic);
+    }
+
+    lv_obj_t *tl = lv_label_create(card);
+    lv_label_set_text(tl, title);
+    lv_label_set_long_mode(tl, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(tl, LV_PCT(100));
+    lv_obj_set_style_text_color(tl, lv_color_hex(active ? ADL_TEXT : ADL_TEXT), 0);
+    if (f13) lv_obj_set_style_text_font(tl, f13, 0);
+
+    lv_obj_t *sl = lv_label_create(card);
+    lv_label_set_text(sl, active ? "Aktif duvar kağıdı" : sub);
+    lv_obj_set_style_text_color(sl, lv_color_hex(active ? s_col_acc() : ADL_TEXT_DIM), 0);
+    if (f12) lv_obj_set_style_text_font(sl, f12, 0);
+}
+
 static void s_page_view(void) {
-    s_phead("Sistem \xe2\x80\xba Görünüm", "Görünüm");
+    s_phead(0, "Sistem \xe2\x80\xba Görünüm", "Görünüm",
+            "Tema, duvar kağıdı, klavye düzeni ve ekran ölçeği");
 
-    int light = (arctian_settings && arctian_settings->get_int)
-                ? arctian_settings->get_int("light", 0) : 0;
-    int tmode = (arctian_settings && arctian_settings->get_int)
-                ? arctian_settings->get_int("theme_mode", -1) : -1;
-    int sel = (tmode >= 0 && tmode <= 2) ? tmode : (light ? 0 : 1);
+    int sel = adl_contrast() ? 2 : (adl_light() ? 1 : 0);
 
-    s_sect("Uygulama teması");
+    /* 1. Mini Tema Onizleme Kartlari */
+    lv_obj_t *tc = scard(g_content);
+    stitle(tc, "Uygulama Teması");
+    sdesc(tc, "Masaüstü ve pencere yüzeylerinin kontrast ve cam görünümünü seçin.");
 
-    lv_obj_t *tr = lv_obj_create(g_content);
+    lv_obj_t *tr = lv_obj_create(tc);
     lv_obj_remove_style_all(tr);
     lv_obj_set_width(tr, LV_PCT(100));
     lv_obj_set_height(tr, LV_SIZE_CONTENT);
     lv_obj_remove_flag(tr, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_pad_column(tr, 12, 0);
+    lv_obj_set_style_pad_column(tr, dk_s(12), 0);
     lv_obj_set_flex_flow(tr, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(tr, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
 
-    static const uint32_t cardbg[3] = { 0xEEF1F5, 0x0F1115, 0xEEF1F5 };
-    static const char *const cardnm[3] = { "Açık", "Koyu", "Sistem" };
+    static const uint32_t th_bg1[3] = { 0x0E1525u, 0xDCE6F5u, 0x000000u };
+    static const uint32_t th_bg2[3] = { 0x1C2742u, 0xF8FAFCu, 0x0B0B0Du };
+    static const uint32_t th_win[3] = { 0x161F33u, 0xFFFFFFu, 0x0E0E12u };
+    static const uint32_t th_side[3] = { 0x111828u, 0xEEF2F7u, 0x050507u };
+    static const uint32_t th_brd[3] = { 0x3B4A6Bu, 0xCBD5E1u, 0xFFFFFFu };
+    static const char *const th_nm[3] = { "Koyu Cam", "Açık", "Yüksek Kontrast" };
+    static const char *const th_sub[3] = {
+        "Derin cam koyu", "Aydınlık yüzey", "Maksimum okunabilirlik"
+    };
+
     for (int i = 0; i < 3; i++) {
+        int on = (i == sel);
         lv_obj_t *col = lv_obj_create(tr);
         lv_obj_remove_style_all(col);
         lv_obj_set_height(col, LV_SIZE_CONTENT);
         lv_obj_set_flex_grow(col, 1);
-        lv_obj_set_style_pad_row(col, 6, 0);
+        lv_obj_set_style_radius(col, dk_s(12), 0);
+        lv_obj_set_style_bg_color(col, lv_color_hex(on ? s_col_nav_on() : s_col_inp()), 0);
+        lv_obj_set_style_bg_opa(col, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(col, on ? 2 : 1, 0);
+        lv_obj_set_style_border_color(col, lv_color_hex(on ? s_col_acc() : s_col_card_brd()), 0);
+        lv_obj_set_style_border_opa(col, on ? LV_OPA_COVER : s_opa_card_brd(), 0);
+        lv_obj_set_style_pad_all(col, dk_s(8), 0);
+        lv_obj_set_style_pad_row(col, dk_s(8), 0);
         lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
         lv_obj_remove_flag(col, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(col, LV_OBJ_FLAG_CLICKABLE);
@@ -1072,117 +1369,264 @@ static void s_page_view(void) {
 
         lv_obj_t *pv = lv_obj_create(col);
         lv_obj_remove_style_all(pv);
-        lv_obj_set_size(pv, LV_PCT(100), 76);
-        lv_obj_set_style_radius(pv, 8, 0);
-        lv_obj_set_style_bg_color(pv, lv_color_hex(cardbg[i]), 0);
+        lv_obj_set_size(pv, LV_PCT(100), dk_s(78));
+        lv_obj_set_style_radius(pv, dk_s(8), 0);
+        lv_obj_set_style_bg_color(pv, lv_color_hex(th_bg1[i]), 0);
+        lv_obj_set_style_bg_grad_color(pv, lv_color_hex(th_bg2[i]), 0);
+        lv_obj_set_style_bg_grad_dir(pv, LV_GRAD_DIR_VER, 0);
         lv_obj_set_style_bg_opa(pv, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(pv, (i == sel) ? 2 : 1, 0);
-        lv_obj_set_style_border_color(pv, lv_color_hex((i == sel) ? SC_ACC : 0x2C313B), 0);
-        lv_obj_set_style_pad_all(pv, 8, 0);
+        lv_obj_set_style_border_width(pv, 1, 0);
+        lv_obj_set_style_border_color(pv, lv_color_hex(th_brd[i]), 0);
+        lv_obj_set_style_border_opa(pv, i == 2 ? 160 : 70, 0);
         lv_obj_remove_flag(pv, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_add_flag(pv, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(pv, s_theme_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
-        if (i == 2) {
-            lv_obj_t *half = lv_obj_create(pv);
-            lv_obj_remove_style_all(half);
-            lv_obj_set_size(half, LV_PCT(50), LV_PCT(100));
-            lv_obj_align(half, LV_ALIGN_RIGHT_MID, 0, 0);
-            lv_obj_set_style_bg_color(half, lv_color_hex(0x0F1115), 0);
-            lv_obj_set_style_bg_opa(half, LV_OPA_COVER, 0);
-        } else {
-            lv_obj_t *bar = lv_obj_create(pv);
-            lv_obj_remove_style_all(bar);
-            lv_obj_set_size(bar, LV_PCT(40), 8);
-            lv_obj_align(bar, LV_ALIGN_TOP_LEFT, 0, 0);
-            lv_obj_set_style_radius(bar, 3, 0);
-            lv_obj_set_style_bg_color(bar, lv_color_hex(i == 0 ? 0xCFD6E2 : 0x2A2E37), 0);
-            lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(pv, LV_OBJ_FLAG_CLICKABLE);
+
+        /* Mini pencere onizlemesi */
+        lv_obj_t *mw = lv_obj_create(pv);
+        lv_obj_remove_style_all(mw);
+        lv_obj_set_size(mw, LV_PCT(76), dk_s(50));
+        lv_obj_align(mw, LV_ALIGN_CENTER, 0, -dk_s(3));
+        lv_obj_set_style_radius(mw, dk_s(6), 0);
+        lv_obj_set_style_bg_color(mw, lv_color_hex(th_win[i]), 0);
+        lv_obj_set_style_bg_opa(mw, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(mw, 1, 0);
+        lv_obj_set_style_border_color(mw, lv_color_hex(th_brd[i]), 0);
+        lv_obj_set_style_border_opa(mw, i == 2 ? 200 : 120, 0);
+        lv_obj_set_flex_flow(mw, LV_FLEX_FLOW_ROW);
+        lv_obj_remove_flag(mw, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(mw, LV_OBJ_FLAG_CLICKABLE);
+
+        lv_obj_t *ms = lv_obj_create(mw);
+        lv_obj_remove_style_all(ms);
+        lv_obj_set_size(ms, LV_PCT(32), LV_PCT(100));
+        lv_obj_set_style_bg_color(ms, lv_color_hex(th_side[i]), 0);
+        lv_obj_set_style_bg_opa(ms, LV_OPA_COVER, 0);
+        lv_obj_set_style_pad_all(ms, dk_s(5), 0);
+        lv_obj_set_style_pad_row(ms, dk_s(4), 0);
+        lv_obj_set_flex_flow(ms, LV_FLEX_FLOW_COLUMN);
+        lv_obj_remove_flag(ms, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(ms, LV_OBJ_FLAG_CLICKABLE);
+
+        lv_obj_t *pill = lv_obj_create(ms);
+        lv_obj_remove_style_all(pill);
+        lv_obj_set_size(pill, LV_PCT(100), dk_s(6));
+        lv_obj_set_style_radius(pill, 3, 0);
+        lv_obj_set_style_bg_color(pill, lv_color_hex(s_col_acc()), 0);
+        lv_obj_set_style_bg_opa(pill, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(pill, LV_OBJ_FLAG_CLICKABLE);
+
+        lv_obj_t *mb = lv_obj_create(mw);
+        lv_obj_remove_style_all(mb);
+        lv_obj_set_flex_grow(mb, 1);
+        lv_obj_set_height(mb, LV_PCT(100));
+        lv_obj_set_style_pad_all(mb, dk_s(6), 0);
+        lv_obj_set_style_pad_row(mb, dk_s(4), 0);
+        lv_obj_set_flex_flow(mb, LV_FLEX_FLOW_COLUMN);
+        lv_obj_remove_flag(mb, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(mb, LV_OBJ_FLAG_CLICKABLE);
+
+        lv_obj_t *l1 = lv_obj_create(mb);
+        lv_obj_remove_style_all(l1);
+        lv_obj_set_size(l1, LV_PCT(65), dk_s(5));
+        lv_obj_set_style_radius(l1, 2, 0);
+        lv_obj_set_style_bg_color(l1, lv_color_hex(i == 1 ? 0x334155 : 0xE2E8F0), 0);
+        lv_obj_set_style_bg_opa(l1, 180, 0);
+        lv_obj_remove_flag(l1, LV_OBJ_FLAG_CLICKABLE);
+
+        lv_obj_t *l2 = lv_obj_create(mb);
+        lv_obj_remove_style_all(l2);
+        lv_obj_set_size(l2, LV_PCT(90), dk_s(12));
+        lv_obj_set_style_radius(l2, 4, 0);
+        lv_obj_set_style_bg_color(l2, lv_color_hex(i == 1 ? 0xE2E8F0 : (i == 2 ? 0x1F1F24 : 0x24304A)), 0);
+        lv_obj_set_style_bg_opa(l2, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(l2, LV_OBJ_FLAG_CLICKABLE);
+
+        /* Mini alt dock */
+        lv_obj_t *dkb = lv_obj_create(pv);
+        lv_obj_remove_style_all(dkb);
+        lv_obj_set_size(dkb, dk_s(44), dk_s(5));
+        lv_obj_align(dkb, LV_ALIGN_BOTTOM_MID, 0, -dk_s(4));
+        lv_obj_set_style_radius(dkb, 3, 0);
+        lv_obj_set_style_bg_color(dkb, lv_color_hex(i == 1 ? 0x0F172A : 0xFFFFFF), 0);
+        lv_obj_set_style_bg_opa(dkb, 140, 0);
+        lv_obj_remove_flag(dkb, LV_OBJ_FLAG_CLICKABLE);
+
+        if (on) {
+            lv_obj_t *chk = lv_obj_create(pv);
+            lv_obj_remove_style_all(chk);
+            lv_obj_set_size(chk, dk_s(18), dk_s(18));
+            lv_obj_align(chk, LV_ALIGN_TOP_RIGHT, -dk_s(5), dk_s(5));
+            lv_obj_set_style_radius(chk, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_color(chk, lv_color_hex(s_col_acc()), 0);
+            lv_obj_set_style_bg_opa(chk, LV_OPA_COVER, 0);
+            lv_obj_remove_flag(chk, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_remove_flag(chk, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_t *ic = s_svg_icon(chk, s_check_svg, 11);
+            if (ic) lv_obj_center(ic);
         }
 
-        lv_obj_t *l = lv_label_create(col);
-        char lt[32];
-        scpy(lt, sizeof(lt), cardnm[i]);
-        if (i == sel) scat(lt, sizeof(lt), " \xc2\xb7 Seçili");
-        lv_label_set_text(l, lt);
-        lv_obj_set_style_text_color(l, lv_color_hex(i == sel ? ADL_TEXT : ADL_TEXT_DIM), 0);
+        lv_obj_t *meta = lv_obj_create(col);
+        lv_obj_remove_style_all(meta);
+        lv_obj_set_width(meta, LV_PCT(100));
+        lv_obj_set_height(meta, LV_SIZE_CONTENT);
+        lv_obj_set_style_pad_row(meta, 1, 0);
+        lv_obj_set_flex_flow(meta, LV_FLEX_FLOW_COLUMN);
+        lv_obj_remove_flag(meta, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(meta, LV_OBJ_FLAG_CLICKABLE);
+
+        lv_obj_t *l = lv_label_create(meta);
+        lv_label_set_text(l, th_nm[i]);
+        lv_obj_set_style_text_color(l, lv_color_hex(on ? ADL_TEXT : ADL_TEXT_DIM), 0);
         if (f13) lv_obj_set_style_text_font(l, f13, 0);
+
+        lv_obj_t *sl = lv_label_create(meta);
+        lv_label_set_text(sl, on ? "Etkin tema" : th_sub[i]);
+        lv_obj_set_style_text_color(sl, lv_color_hex(on ? s_col_acc() : ADL_TEXT_DIM), 0);
+        if (f12) lv_obj_set_style_text_font(sl, f12, 0);
     }
 
+    /* 2. Vurgu rengi, olcek ve pencere ayarlari */
     lv_obj_t *gc = s_gcard();
 
     {
         lv_obj_t *r = s_grow(gc, 0);
-        s_gtexts(r, "Vurgu rengi", "Seçimler ve düğmeler için");
+        s_gtexts(r, "Vurgu rengi", "Etkin seçimler, anahtarlar ve düğmeler için sistem rengi");
         lv_obj_t *wrap = lv_obj_create(r);
         lv_obj_remove_style_all(wrap);
-        lv_obj_set_height(wrap, 22);
+        lv_obj_set_height(wrap, dk_s(30));
         lv_obj_set_width(wrap, LV_SIZE_CONTENT);
         lv_obj_remove_flag(wrap, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_set_style_pad_column(wrap, 8, 0);
+        lv_obj_set_style_pad_column(wrap, dk_s(8), 0);
         lv_obj_set_flex_flow(wrap, LV_FLEX_FLOW_ROW);
         lv_obj_set_flex_align(wrap, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
         int n = (arctian_settings && arctian_settings->accent_count) ? arctian_settings->accent_count() : 0;
         int cur = (arctian_settings && arctian_settings->accent_current) ? arctian_settings->accent_current() : 0;
         for (int i = 0; i < n; i++) {
+            int on = (i == cur);
+            uint32_t c1 = arctian_settings->accent_color(i);
+            uint32_t c2 = (arctian_settings->accent_color_2) ? arctian_settings->accent_color_2(i) : c1;
+
             lv_obj_t *b = lv_button_create(wrap);
-            lv_obj_set_size(b, 22, 22);
+            lv_obj_set_size(b, dk_s(28), dk_s(28));
             lv_obj_set_style_radius(b, LV_RADIUS_CIRCLE, 0);
             lv_obj_set_style_bg_opa(b, LV_OPA_TRANSP, 0);
-            lv_obj_set_style_border_width(b, (i == cur) ? 2 : 0, 0);
-            lv_obj_set_style_border_color(b, lv_color_hex(0xE8EAEE), 0);
+            lv_obj_set_style_border_width(b, on ? 2 : 1, 0);
+            lv_obj_set_style_border_color(b, lv_color_hex(on ? (s_dark_glass() || adl_contrast() ? 0xFFFFFF : ADL_TEXT) : s_col_card_brd()), 0);
+            lv_obj_set_style_border_opa(b, on ? LV_OPA_COVER : s_opa_card_brd(), 0);
             lv_obj_set_style_shadow_width(b, 0, 0);
             lv_obj_set_style_pad_all(b, 0, 0);
             lv_obj_add_event_cb(b, s_accent_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+
             lv_obj_t *dot = lv_obj_create(b);
             lv_obj_remove_style_all(dot);
-            lv_obj_set_size(dot, 18, 18);
+            lv_obj_set_size(dot, dk_s(20), dk_s(20));
             lv_obj_center(dot);
             lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
-            lv_obj_set_style_bg_color(dot, lv_color_hex(arctian_settings->accent_color(i)), 0);
+            lv_obj_set_style_bg_color(dot, lv_color_hex(c1), 0);
+            lv_obj_set_style_bg_grad_color(dot, lv_color_hex(c2), 0);
+            lv_obj_set_style_bg_grad_dir(dot, LV_GRAD_DIR_VER, 0);
             lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
+            lv_obj_remove_flag(dot, LV_OBJ_FLAG_SCROLLABLE);
             lv_obj_remove_flag(dot, LV_OBJ_FLAG_CLICKABLE);
+            if (on) {
+                lv_obj_t *chk = s_svg_icon(dot, s_check_svg, 12);
+                if (chk) lv_obj_center(chk);
+            }
         }
     }
 
     {
         lv_obj_t *r = s_grow(gc, 0);
-        s_gtexts(r, "Yuvarlak pencere köşeleri", "Pencere kenarlarında yumuşak köşeler");
+        s_gtexts(r, "Yuvarlak pencere köşeleri", "Pencere ve panel kenarlarında yumuşak köşeler");
         s_gswitch(r, "roundwin", 1, s_roundwin_cb);
     }
 
     {
         lv_obj_t *r = s_grow(gc, 0);
-        s_gtexts(r, "Yazı boyutu", "Sistem genelindeki metinler");
+        s_gtexts(r, "Yazı boyutu", "Sistem genelindeki metin ve arayüz ölçeği");
         int fs = s_fontscale();
-        s_mk_slider(r, 0, 2, fs >= 150 ? 2 : (fs >= 125 ? 1 : 0), s_scale_slider_cb);
+        lv_obj_t *ctrl = lv_obj_create(r);
+        lv_obj_remove_style_all(ctrl);
+        lv_obj_set_size(ctrl, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+        lv_obj_set_style_pad_column(ctrl, dk_s(10), 0);
+        lv_obj_set_flex_flow(ctrl, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(ctrl, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_remove_flag(ctrl, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(ctrl, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+        s_mk_slider(ctrl, 0, 2, fs >= 150 ? 2 : (fs >= 125 ? 1 : 0), s_scale_slider_cb);
+        char sb[12], nb[8];
+        snum(nb, sizeof(nb), (unsigned)fs);
+        scpy(sb, sizeof(sb), "%");
+        scat(sb, sizeof(sb), nb);
+        g_scale_lbl = s_mk_pill_lbl(ctrl, sb);
     }
 
     {
-        lv_obj_t *r = s_grow(gc, 1);
-        s_gtexts(r, "Yoğunluk", "Liste satırlarının yüksekliği");
+        lv_obj_t *r = s_grow(gc, 0);
+        s_gtexts(r, "Yoğunluk", "Liste satırları ve kart aralıklarının yüksekliği");
         int fs = s_fontscale();
         const char *dn = fs >= 150 ? "Sıkı" : (fs >= 125 ? "Orta" : "Rahat");
         lv_obj_t *b = lv_button_create(r);
-        lv_obj_set_size(b, LV_SIZE_CONTENT, 30);
-        lv_obj_set_style_radius(b, 6, 0);
-        lv_obj_set_style_bg_color(b, lv_color_hex(SC_INP), 0);
+        lv_obj_set_size(b, LV_SIZE_CONTENT, dk_s(30));
+        lv_obj_set_style_radius(b, dk_s(9), 0);
+        lv_obj_set_style_bg_color(b, lv_color_hex(s_col_btn_sec()), 0);
         lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
         lv_obj_set_style_border_width(b, 1, 0);
-        lv_obj_set_style_border_color(b, lv_color_hex(SC_BTNBRD), 0);
+        lv_obj_set_style_border_color(b, lv_color_hex(s_col_card_brd()), 0);
+        lv_obj_set_style_border_opa(b, s_opa_card_brd(), 0);
         lv_obj_set_style_shadow_width(b, 0, 0);
-        lv_obj_set_style_pad_hor(b, 12, 0);
-        lv_obj_set_style_pad_column(b, 20, 0);
+        lv_obj_set_style_pad_hor(b, dk_s(12), 0);
+        lv_obj_set_style_pad_column(b, dk_s(14), 0);
         lv_obj_set_flex_flow(b, LV_FLEX_FLOW_ROW);
         lv_obj_set_flex_align(b, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_t *dl = lv_label_create(b);
         lv_label_set_text(dl, dn);
         lv_obj_set_style_text_color(dl, lv_color_hex(ADL_TEXT), 0);
-        if (f13) lv_obj_set_style_text_font(dl, f13, 0);
-        s_svg_icon(b, "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#7D8491\" stroke-width=\"2\"><path d=\"M6 9l6 6 6-6\"/></svg>", 14);
+        if (f12) lv_obj_set_style_text_font(dl, f12, 0);
+        s_svg_icon(b, "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#94A3B8\" stroke-width=\"2\"><path d=\"M6 9l6 6 6-6\"/></svg>", 14);
         lv_obj_add_event_cb(b, s_density_cb, LV_EVENT_CLICKED, 0);
     }
 
-    /* Ses ve Ekran Parlakligi */
+    {
+        lv_obj_t *r = s_grow(gc, 1);
+        s_gtexts(r, "Klavye düzeni", "Sistem genelinde kullanılan aktif tuş yerleşimi");
+        int ki = (arctian_settings && arctian_settings->get_int)
+                 ? arctian_settings->get_int("kbdlayout", 0) : 0;
+        lv_obj_t *seg = lv_obj_create(r);
+        lv_obj_remove_style_all(seg);
+        lv_obj_set_size(seg, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+        lv_obj_set_style_radius(seg, dk_s(9), 0);
+        lv_obj_set_style_bg_color(seg, lv_color_hex(s_col_inp()), 0);
+        lv_obj_set_style_bg_opa(seg, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(seg, 1, 0);
+        lv_obj_set_style_border_color(seg, lv_color_hex(s_col_card_brd()), 0);
+        lv_obj_set_style_border_opa(seg, s_opa_card_brd(), 0);
+        lv_obj_set_style_pad_all(seg, 3, 0);
+        lv_obj_set_style_pad_column(seg, 3, 0);
+        lv_obj_set_flex_flow(seg, LV_FLEX_FLOW_ROW);
+        lv_obj_remove_flag(seg, LV_OBJ_FLAG_SCROLLABLE);
+
+        static const char *const kn[3] = { "TR Q", "TR F", "EN Q" };
+        for (int i = 0; i < 3; i++) {
+            int on = (i == ki);
+            lv_obj_t *kb = lv_button_create(seg);
+            lv_obj_set_size(kb, dk_s(52), dk_s(26));
+            lv_obj_set_style_radius(kb, dk_s(7), 0);
+            lv_obj_set_style_bg_color(kb, lv_color_hex(on ? s_col_acc() : 0x000000), 0);
+            lv_obj_set_style_bg_opa(kb, on ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+            lv_obj_set_style_border_width(kb, 0, 0);
+            lv_obj_set_style_shadow_width(kb, 0, 0);
+            lv_obj_add_event_cb(kb, s_kbd_select_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+            lv_obj_t *kl = lv_label_create(kb);
+            lv_label_set_text(kl, kn[i]);
+            lv_obj_set_style_text_color(kl, lv_color_hex(on ? 0xFFFFFF : ADL_TEXT_DIM), 0);
+            if (f12) lv_obj_set_style_text_font(kl, f12, 0);
+            lv_obj_center(kl);
+        }
+    }
+
+    /* 3. Ses ve Ekran Parlakligi */
     lv_obj_t *c_av = s_gcard();
     {
         lv_obj_t *r = s_grow(c_av, 0);
@@ -1193,7 +1637,20 @@ static void s_page_view(void) {
             int hb = s_asi->power->brightness_get();
             if (hb >= 30 && hb <= 100) br = hb;
         }
-        s_mk_slider(r, 30, 100, br, s_bright_cb);
+        lv_obj_t *ctrl = lv_obj_create(r);
+        lv_obj_remove_style_all(ctrl);
+        lv_obj_set_size(ctrl, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+        lv_obj_set_style_pad_column(ctrl, dk_s(10), 0);
+        lv_obj_set_flex_flow(ctrl, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(ctrl, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_remove_flag(ctrl, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(ctrl, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+        s_mk_slider(ctrl, 30, 100, br, s_bright_cb);
+        char bb[12], nb[8];
+        snum(nb, sizeof(nb), (unsigned)br);
+        scpy(bb, sizeof(bb), "%");
+        scat(bb, sizeof(bb), nb);
+        g_bright_lbl = s_mk_pill_lbl(ctrl, bb);
     }
     {
         lv_obj_t *r = s_grow(c_av, 1);
@@ -1204,23 +1661,55 @@ static void s_page_view(void) {
             int av = s_asi->audio->volume();
             if (av >= 0 && av <= 100) vol = av;
         }
-        s_mk_slider(r, 0, 100, vol, s_vol_cb);
+        lv_obj_t *ctrl = lv_obj_create(r);
+        lv_obj_remove_style_all(ctrl);
+        lv_obj_set_size(ctrl, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+        lv_obj_set_style_pad_column(ctrl, dk_s(10), 0);
+        lv_obj_set_flex_flow(ctrl, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(ctrl, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_remove_flag(ctrl, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(ctrl, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+        s_mk_slider(ctrl, 0, 100, vol, s_vol_cb);
+        char vb[12], nb[8];
+        snum(nb, sizeof(nb), (unsigned)vol);
+        scpy(vb, sizeof(vb), "%");
+        scat(vb, sizeof(vb), nb);
+        g_vol_lbl = s_mk_pill_lbl(ctrl, vb);
     }
 
+    /* 4. Erisilebilirlik */
     lv_obj_t *c2 = scard(g_content);
     stitle(c2, "Erişilebilirlik");
-    sdesc(c2, "Yazı ölçeği yukarıdaki kaydır çubuğuyla ayarlanır.");
-    s_add_toggle(c2, "Yüksek kontrast", "contrast", 0);
-    s_add_toggle(c2, "Klavye odak halkası", "focusring", 0);
-    s_add_toggle(c2, "Büyük simgeler", "bigicons", 0);
-    s_add_motion_toggle(c2, "Hareketi azalt");
+    sdesc(c2, "Kontrast, klavye odak halkası, simge boyutu ve animasyon tercihleri.");
+    s_add_toggle_desc(c2, "Yüksek kontrast",
+                      "Metin ve kenarlıklar için yüksek kontrastlı renk paleti", "contrast", 0);
+    s_add_toggle_desc(c2, "Klavye odak halkası",
+                      "Tab ve ok tuşlarıyla gezinirken belirgin odak çerçevesi göster", "focusring", 0);
+    s_add_toggle_desc(c2, "Büyük simgeler",
+                      "Masaüstü ve başlat menüsü simgelerini büyüt", "bigicons", 0);
+    s_add_motion_toggle(c2, "Hareketi azalt",
+                        "Pencere açılış ve geçiş animasyonlarını devre dışı bırak");
 
+    /* 5. Gorsel Duvar Kagidi Kartlari */
     lv_obj_t *c3 = scard(g_content);
     stitle(c3, "Arka plan");
-    sdesc(c3, "AFS'te kurulu .wp görselleri. Yenilerini DuckStore'dan indirebilirsiniz.");
+    sdesc(c3, "Masaüstü duvar kağıdını seçin. AFS'teki .wp görsellerini veya varsayılan temayı uygulayın.");
     {
         const char *active = (arctian_store && arctian_store->wallpaper_active && arctian_store->wallpaper_active())
                              ? arctian_store->wallpaper_name() : "";
+        lv_obj_t *grid = lv_obj_create(c3);
+        lv_obj_remove_style_all(grid);
+        lv_obj_set_width(grid, LV_PCT(100));
+        lv_obj_set_height(grid, LV_SIZE_CONTENT);
+        lv_obj_set_style_pad_column(grid, dk_s(10), 0);
+        lv_obj_set_style_pad_row(grid, dk_s(10), 0);
+        lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_ROW_WRAP);
+        lv_obj_remove_flag(grid, LV_OBJ_FLAG_SCROLLABLE);
+
+        s_wall_card(grid, "Varsayılan", "Beyaz Kurt teması",
+                    0x0B1324u, 0x1D3557u, 0x60A5FAu,
+                    !active[0], s_wall_reset_cb, 0);
+
         int found = 0;
         if (s_asi && s_asi->fs && s_asi->fs->count) {
             int fc = s_asi->fs->count();
@@ -1229,22 +1718,19 @@ static void s_page_view(void) {
                 int L = slen(nm);
                 if (L <= 3 || nm[L - 3] != '.' || nm[L - 2] != 'w' || nm[L - 1] != 'p') continue;
                 found = 1;
-                lv_obj_t *r = srow_start(c3, 36);
-                lv_obj_t *l = lv_label_create(r);
-                char txt[48];
-                scpy(txt, sizeof(txt), nm);
-                if (active[0] && seq(active, nm)) scat(txt, sizeof(txt), "  (aktif)");
-                lv_label_set_text(l, txt);
-                lv_obj_set_style_text_color(l, lv_color_hex(ADL_TEXT), 0);
-                lv_obj_t *b = sbutton(r, "Uygula", SC_ACC, 0xFFFFFF, 90, 32);
-                lv_obj_add_event_cb(b, s_wall_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+                uint32_t w1, w2, wa;
+                s_wall_palette(nm, &w1, &w2, &wa);
+                int is_on = (active[0] && seq(active, nm)) ? 1 : 0;
+                s_wall_card(grid, nm, "AFS duvar kağıdı",
+                            w1, w2, wa, is_on, s_wall_cb, (void *)(intptr_t)i);
             }
         }
-        if (!found) sdesc(c3, "Henüz .wp görseli yok.");
-        lv_obj_t *rb = sbutton(c3, "Varsayılan Arka Plan", 0x1E2129, ADL_TEXT, 190, 36);
-        lv_obj_add_event_cb(rb, s_wall_reset_cb, LV_EVENT_CLICKED, 0);
+        if (!found) {
+            sdesc(c3, "Henüz özel .wp görseli bulunamadı; yenilerini DuckStore'dan indirebilirsiniz.");
+        }
     }
 
+    /* 6. Cozunurluk */
     lv_obj_t *c4 = scard(g_content);
     stitle(c4, "Çözünürlük");
     sdesc(c4, "Değişiklik anında uygulanır; açık pencereler kapanır.");
@@ -1256,12 +1742,13 @@ static void s_page_view(void) {
             lv_obj_t *r = srow(c4, 42);
             lv_obj_t *l = lv_label_create(r);
             lv_label_set_text(l, arctian_settings->resolution_name(i));
-            lv_obj_set_style_text_color(l, lv_color_hex(i == cur ? SC_ACC : ADL_TEXT), 0);
+            lv_obj_set_style_text_color(l, lv_color_hex(i == cur ? s_col_acc() : ADL_TEXT), 0);
+            if (f13) lv_obj_set_style_text_font(l, f13, 0);
             if (i == cur) {
-                lv_obj_t *b = sbutton(r, "Aktif", 0x1E2129, SC_ACC, 96, 34);
+                lv_obj_t *b = sbutton(r, "Aktif", s_col_btn_sec(), s_col_acc(), 96, 32);
                 lv_obj_remove_flag(b, LV_OBJ_FLAG_CLICKABLE);
             } else {
-                lv_obj_t *b = sbutton(r, "Uygula", SC_ACC, 0xFFFFFF, 96, 34);
+                lv_obj_t *b = sbutton(r, "Uygula", s_col_acc(), 0xFFFFFF, 96, 32);
                 lv_obj_add_event_cb(b, s_res_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
             }
         }
@@ -1269,44 +1756,56 @@ static void s_page_view(void) {
 }
 
 static void s_page_notify(void) {
-    s_phead("Sistem \xe2\x80\xba Bildirimler", "Bildirimler");
+    s_phead(2, "Sistem \xe2\x80\xba Bildirimler", "Bildirimler",
+            "Görev çubuğu, saat dilimi, çalışma alanları ve klavye düzeni");
     lv_obj_t *c = scard(g_content);
     stitle(c, "Görev Çubuğu ve Saat");
-    s_add_toggle(c, "Masaüstü kısayollarını göster", "dicons", 1);
-    s_add_toggle(c, "Görev çubuğunda saati göster", "clockshow", 1);
-    s_add_toggle(c, "24 saat biçimi", "clock24", 1);
-    s_add_toggle(c, "Boştayken kilitle", "idle_lock", 0);
+    sdesc(c, "Masaüstü görünürlüğü, saat biçimi, otomatik kilitleme ve bölge tercihleri.");
+    s_add_toggle_desc(c, "Masaüstü kısayollarını göster",
+                      "Masaüstünde uygulama ve dosya simgelerini listele", "dicons", 1);
+    s_add_toggle_desc(c, "Görev çubuğunda saati göster",
+                      "Sağ alt köşede saat ve tarih göstergesini görüntüle", "clockshow", 1);
+    s_add_toggle_desc(c, "24 saat biçimi",
+                      "12 saat (ÖÖ/ÖS) yerine 24 saatlik zaman biçimi kullan", "clock24", 1);
+    s_add_toggle_desc(c, "Boştayken kilitle",
+                      "Belirlenen süre boyunca etkinlik olmazsa oturumu kilitle", "idle_lock", 0);
 
     {
         int tz = (arctian_settings && arctian_settings->get_int)
                  ? arctian_settings->get_int("tz_minutes", 180) : 180;
-        s_add_choice(c, "Saat Dilimi", s_tz_label(tz), s_tz_cycle_cb, 152);
+        s_add_choice(c, "Saat Dilimi", "Sistem saatinin kullanacağı UTC zaman dilimi",
+                     s_tz_label(tz), s_tz_cycle_cb, 158);
 
         int mi = (arctian_settings && arctian_settings->get_int)
                  ? arctian_settings->get_int("idle_lock_min", 0) : 0;
         char t[24];
         s_choice_text(t, sizeof(t), "dk", mi);
-        s_add_choice(c, "Boşta kilit süresi", t, s_idle_cycle_cb, 108);
+        s_add_choice(c, "Boşta kilit süresi", "Otomatik ekran kilidi için bekleme süresi",
+                     t, s_idle_cycle_cb, 114);
 
         int ws = (arctian_settings && arctian_settings->get_int)
                  ? arctian_settings->get_int("ws_count", 3) : 3;
         s_choice_text(t, sizeof(t), "alan", ws);
-        s_add_choice(c, "Çalışma alanı sayısı", t, s_ws_cycle_cb, 108);
+        s_add_choice(c, "Çalışma alanı sayısı", "Sanal masaüstü çalışma alanı adedi (1–4)",
+                     t, s_ws_cycle_cb, 114);
 
         const char *kname = "Türkçe Q";
         if (arctian_settings && arctian_settings->get_int) {
             int ki = arctian_settings->get_int("kbdlayout", 0);
             kname = (ki == 2) ? "İngilizce Q" : (ki == 1 ? "Türkçe F" : "Türkçe Q");
         }
-        s_add_choice(c, "Klavye düzeni", kname, s_kbd_cycle_cb, 116);
+        s_add_choice(c, "Klavye düzeni", "Etkin donanım klavye tuş haritası",
+                     kname, s_kbd_cycle_cb, 120);
     }
 }
 
 static void s_page_network(void) {
     char v[48];
-    s_phead("Sistem \xe2\x80\xba Ağ ve internet", "Ağ ve internet");
+    s_phead(1, "Sistem \xe2\x80\xba Ağ ve internet", "Ağ ve internet",
+            "Bağlantı durumu, IP yapılandırması ve Wi-Fi yönetimi");
     lv_obj_t *c = scard(g_content);
     stitle(c, "Bağlantı Durumu");
+    sdesc(c, "Etkin ağ arayüzü, IPv4 adresi, ağ geçidi ve DNS sunucusu bilgileri.");
     asi_net_t *n = (s_asi ? s_asi->net : 0);
     int lt = (n && n->link_type) ? n->link_type() : 0;
     skv(c, "Bağlantı", lt == ASI_LINK_ETHERNET ? "Ethernet" : lt == ASI_LINK_WIFI ? "Wi-Fi" : "yok");
@@ -1327,9 +1826,9 @@ static void s_page_network(void) {
     stitle(c2, "İşlemler");
     sdesc(c2, "IP adresini DHCP ile yenile veya kablosuz ağları yönet.");
     lv_obj_t *r = srow_start(c2, 44);
-    lv_obj_t *b1 = sbutton(r, "IP Yenile (DHCP)", SC_ACC, 0xFFFFFF, 180, 38);
+    lv_obj_t *b1 = sbutton(r, "IP Yenile (DHCP)", s_col_acc(), 0xFFFFFF, 180, 38);
     lv_obj_add_event_cb(b1, s_dhcp_cb, LV_EVENT_CLICKED, 0);
-    lv_obj_t *b2 = sbutton(r, "Ağ Paneli", 0x1E2129, ADL_TEXT, 150, 38);
+    lv_obj_t *b2 = sbutton(r, "Ağ Paneli", s_col_btn_sec(), ADL_TEXT, 150, 38);
     lv_obj_add_event_cb(b2, s_netpanel_cb, LV_EVENT_CLICKED, 0);
 }
 
@@ -1349,13 +1848,16 @@ static void s_apps_card(void) {
         scat(txt, sizeof(txt), cat);
         scat(txt, sizeof(txt), "]");
         lv_label_set_text(l, txt);
+        lv_obj_set_flex_grow(l, 1);
         lv_obj_set_style_text_color(l, lv_color_hex(ADL_TEXT), 0);
-        lv_obj_t *b = sbutton(r, "Aç", ADL_ACCENT, 0xFFFFFF, 70, 32);
+        if (f13) lv_obj_set_style_text_font(l, f13, 0);
+        lv_obj_t *b = sbutton(r, "Aç", s_col_acc(), 0xFFFFFF, 70, 32);
         lv_obj_add_event_cb(b, s_open_cb, LV_EVENT_CLICKED, (void *)spool(name));
     }
 
     lv_obj_t *c2 = scard(g_content);
     stitle(c2, "Kurulu Paketler");
+    sdesc(c2, "DuckStore üzerinden yüklenen DPK uygulamaları.");
     int ic = (arctian_store && arctian_store->count_installed) ? arctian_store->count_installed() : 0;
     if (ic <= 0) {
         sdesc(c2, "Henüz ek paket kurulmadı. DuckStore'dan uygulama kurabilirsiniz.");
@@ -1371,15 +1873,17 @@ static void s_apps_card(void) {
             scat(txt, sizeof(txt), "  ");
             scat(txt, sizeof(txt), ver ? ver : "");
             lv_label_set_text(l, txt);
+            lv_obj_set_flex_grow(l, 1);
             lv_obj_set_style_text_color(l, lv_color_hex(ADL_TEXT), 0);
-            lv_obj_t *bo = sbutton(r, "Aç", ADL_ACCENT, 0xFFFFFF, 60, 32);
+            if (f13) lv_obj_set_style_text_font(l, f13, 0);
+            lv_obj_t *bo = sbutton(r, "Aç", s_col_acc(), 0xFFFFFF, 60, 32);
             lv_obj_add_event_cb(bo, s_inst_open_cb, LV_EVENT_CLICKED, (void *)spool(id));
             if (arctian_store->is_system && arctian_store->is_system(id)) {
-                lv_obj_t *bs = sbutton(r, "Sistem", ADL_SURFACE_2, ADL_TEXT_DIM, 76, 32);
+                lv_obj_t *bs = sbutton(r, "Sistem", s_col_btn_sec(), ADL_TEXT_DIM, 76, 32);
                 lv_obj_add_state(bs, LV_STATE_DISABLED);
                 lv_obj_set_style_opa(bs, LV_OPA_50, 0);
             } else {
-                lv_obj_t *bd = sbutton(r, "Kaldır", ADL_SURFACE_2, ADL_DANGER, 76, 32);
+                lv_obj_t *bd = sbutton(r, "Kaldır", s_col_btn_sec(), ADL_DANGER, 76, 32);
                 lv_obj_add_event_cb(bd, s_inst_del_cb, LV_EVENT_CLICKED, (void *)spool(id));
             }
         }
@@ -1584,8 +2088,33 @@ static void s_shield_enable_cb(lv_event_t *e) {
     s_page(3);
 }
 
+static void s_status_pill(lv_obj_t *row, const char *label, int on) {
+    lv_obj_t *kl = lv_label_create(row);
+    lv_label_set_text(kl, label);
+    lv_obj_set_style_text_color(kl, lv_color_hex(ADL_TEXT_DIM), 0);
+    if (f12) lv_obj_set_style_text_font(kl, f12, 0);
+
+    lv_obj_t *pill = lv_obj_create(row);
+    lv_obj_remove_style_all(pill);
+    lv_obj_set_size(pill, dk_s(72), dk_s(22));
+    lv_obj_set_style_radius(pill, dk_s(11), 0);
+    lv_obj_set_style_bg_color(pill, lv_color_hex(on ? 0x34D399 : 0xF87171), 0);
+    lv_obj_set_style_bg_opa(pill, s_dark_glass() ? 32 : 28, 0);
+    lv_obj_set_style_border_width(pill, 1, 0);
+    lv_obj_set_style_border_color(pill, lv_color_hex(on ? 0x34D399 : 0xF87171), 0);
+    lv_obj_set_style_border_opa(pill, 90, 0);
+    lv_obj_remove_flag(pill, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *vl = lv_label_create(pill);
+    lv_label_set_text(vl, on ? "AKTİF" : "KAPALI");
+    lv_obj_set_style_text_color(vl, lv_color_hex(on ? 0x34D399 : 0xF87171), 0);
+    if (f12) lv_obj_set_style_text_font(vl, f12, 0);
+    lv_obj_center(vl);
+}
+
 static void s_page_privacy(void) {
-    s_phead("Sistem \xe2\x80\xba Gizlilik ve güvenlik", "Gizlilik ve güvenlik");
+    s_phead(3, "Sistem \xe2\x80\xba Gizlilik ve güvenlik", "Gizlilik ve güvenlik",
+            "Arctian Shield antivirüs, güvenlik duvarı ve disk şifreleme");
 
     /* 1. Arctian Shield (Siki Izin + Antivirus) */
     asi_system_t *sys = s_asi ? s_asi->system : 0;
@@ -1597,26 +2126,12 @@ static void s_page_privacy(void) {
     sdesc(c1, "Ring-3 sıkı izin onay kapısı ve yerleşik antivirüs koruması.");
 
     {
-        lv_obj_t *r = srow(c1, 28);
-        lv_obj_t *kl = lv_label_create(r);
-        lv_label_set_text(kl, "Sıkı İzin Koruması (Ring-3 Onay Kapısı)");
-        lv_obj_set_style_text_color(kl, lv_color_hex(ADL_TEXT_DIM), 0);
-        if (f12) lv_obj_set_style_text_font(kl, f12, 0);
-        lv_obj_t *vl = lv_label_create(r);
-        lv_label_set_text(vl, strict_on ? "AKTİF" : "KAPALI");
-        lv_obj_set_style_text_color(vl, lv_color_hex(strict_on ? 0x34D399 : 0xF87171), 0);
-        if (f12) lv_obj_set_style_text_font(vl, f12, 0);
+        lv_obj_t *r = srow(c1, 30);
+        s_status_pill(r, "Sıkı İzin Koruması (Ring-3 Onay Kapısı)", strict_on);
     }
     {
-        lv_obj_t *r = srow(c1, 28);
-        lv_obj_t *kl = lv_label_create(r);
-        lv_label_set_text(kl, "Yerleşik Antivirüs (Arctian Shield)");
-        lv_obj_set_style_text_color(kl, lv_color_hex(ADL_TEXT_DIM), 0);
-        if (f12) lv_obj_set_style_text_font(kl, f12, 0);
-        lv_obj_t *vl = lv_label_create(r);
-        lv_label_set_text(vl, av_on ? "AKTİF" : "KAPALI");
-        lv_obj_set_style_text_color(vl, lv_color_hex(av_on ? 0x34D399 : 0xF87171), 0);
-        if (f12) lv_obj_set_style_text_font(vl, f12, 0);
+        lv_obj_t *r = srow(c1, 30);
+        s_status_pill(r, "Yerleşik Antivirüs (Arctian Shield)", av_on);
     }
 
     const char *alert = (sys && sys->av_get_last_alert) ? sys->av_get_last_alert() : "";
@@ -1646,11 +2161,12 @@ static void s_page_privacy(void) {
             lv_textarea_set_password_mode(g_shield_pw_ta, true);
             lv_textarea_set_max_length(g_shield_pw_ta, 31);
             lv_textarea_set_placeholder_text(g_shield_pw_ta, "Hesap parolası");
+            s_style_input(g_shield_pw_ta);
             lv_obj_add_event_cb(g_shield_pw_ta, s_shield_pw_focus_cb, LV_EVENT_CLICKED, 0);
 
-            lv_obj_t *bv = sbutton(pr, "Doğrula", SC_ACC, 0xFFFFFF, 100, 38);
+            lv_obj_t *bv = sbutton(pr, "Doğrula", s_col_acc(), 0xFFFFFF, 100, 38);
             lv_obj_add_event_cb(bv, s_shield_pw_verify_cb, LV_EVENT_CLICKED, 0);
-            lv_obj_t *bc = sbutton(pr, "İptal Et", ADL_SURFACE_2, ADL_TEXT, 96, 38);
+            lv_obj_t *bc = sbutton(pr, "İptal Et", s_col_btn_sec(), ADL_TEXT, 96, 38);
             lv_obj_add_event_cb(bc, s_shield_cancel_cb, LV_EVENT_CLICKED, 0);
             s_shield_pw_focus_cb(0);
         } else if (s_shield_state == SHIELD_COOLDOWN) {
@@ -1663,7 +2179,7 @@ static void s_page_privacy(void) {
             lv_obj_t *cr = srow_start(c1, 44);
             g_shield_confirm_btn = sbutton(cr, "Kalkanı Kapatmayı Onayla", ADL_DANGER, 0xFFFFFF, 220, 38);
             lv_obj_add_event_cb(g_shield_confirm_btn, s_shield_confirm_cb, LV_EVENT_CLICKED, 0);
-            lv_obj_t *bc = sbutton(cr, "İptal Et", ADL_SURFACE_2, ADL_TEXT, 100, 38);
+            lv_obj_t *bc = sbutton(cr, "İptal Et", s_col_btn_sec(), ADL_TEXT, 100, 38);
             lv_obj_add_event_cb(bc, s_shield_cancel_cb, LV_EVENT_CLICKED, 0);
 
             s_shield_cd_refresh();
@@ -1681,7 +2197,7 @@ static void s_page_privacy(void) {
     stitle(c2, "Antivirüs Tarama");
     sdesc(c2, "C:/indirilenler, C:/belgeler, C:/masaustu ve C:/apps klasörlerini EICAR, zararlı komut ve ELF64 RWX sezgisi ile tarar.");
     lv_obj_t *sr = srow_start(c2, 44);
-    lv_obj_t *bs = sbutton(sr, "Şimdi Tara", SC_ACC, 0xFFFFFF, 130, 38);
+    lv_obj_t *bs = sbutton(sr, "Şimdi Tara", s_col_acc(), 0xFFFFFF, 130, 38);
     lv_obj_add_event_cb(bs, s_shield_scan_cb, LV_EVENT_CLICKED, 0);
     if (s_scan_has_threat && s_scan_threat_path[0]) {
         lv_obj_t *bq = sbutton(sr, "Karantinaya Al", ADL_DANGER, 0xFFFFFF, 150, 38);
@@ -1715,6 +2231,7 @@ static void s_page_privacy(void) {
         lv_textarea_set_password_mode(g_crypt_ta, true);
         lv_textarea_set_max_length(g_crypt_ta, 31);
         lv_textarea_set_placeholder_text(g_crypt_ta, "Parola");
+        s_style_input(g_crypt_ta);
         lv_obj_t *b = sbutton(row, "Kaldır", ADL_DANGER, 0xFFFFFF, 110, 40);
         lv_obj_add_event_cb(b, s_crypt_disable_cb, LV_EVENT_CLICKED, 0);
     } else {
@@ -1726,7 +2243,8 @@ static void s_page_privacy(void) {
         lv_textarea_set_password_mode(g_crypt_ta, true);
         lv_textarea_set_max_length(g_crypt_ta, 31);
         lv_textarea_set_placeholder_text(g_crypt_ta, "Yeni parola (min 4)");
-        lv_obj_t *b = sbutton(row, "Şifrele", SC_ACC, 0xFFFFFF, 110, 40);
+        s_style_input(g_crypt_ta);
+        lv_obj_t *b = sbutton(row, "Şifrele", s_col_acc(), 0xFFFFFF, 110, 40);
         lv_obj_add_event_cb(b, s_crypt_setup_cb, LV_EVENT_CLICKED, 0);
     }
     if (s_crypt_msg[0]) sdesc(c4, s_crypt_msg);
@@ -1735,7 +2253,8 @@ static void s_page_privacy(void) {
 
 static void s_page_about(void) {
     char v[48];
-    s_phead("Sistem \xe2\x80\xba Hakkında", "Hakkında");
+    s_phead(5, "Sistem \xe2\x80\xba Hakkında", "Hakkında",
+            "Sistem özeti, güç durumu, yüklü uygulamalar ve kısayollar");
 
     lv_obj_t *c = scard(g_content);
     stitle(c, "Arctian OS");
@@ -1774,6 +2293,7 @@ static void s_page_about(void) {
 
     lv_obj_t *c2 = scard(g_content);
     stitle(c2, "Güç");
+    sdesc(c2, "Pil ve ACPI güç kaynağı bilgileri ile oturum güç denetimleri.");
     if (s_asi && s_asi->power) {
         asi_power_t *pw = s_asi->power;
         int present = pw->present ? pw->present() : 0;
@@ -1789,17 +2309,18 @@ static void s_page_about(void) {
         skv(c2, "ACPI", (pw->acpi && pw->acpi()) ? "Var" : "Yok");
     }
     lv_obj_t *r = srow_start(c2, 46);
-    lv_obj_t *b1 = sbutton(r, "Yeniden Başlat", SC_ACC, 0xFFFFFF, 170, 40);
+    lv_obj_t *b1 = sbutton(r, "Yeniden Başlat", s_col_acc(), 0xFFFFFF, 170, 40);
     lv_obj_add_event_cb(b1, s_reboot_cb, LV_EVENT_CLICKED, 0);
     lv_obj_t *b2 = sbutton(r, "Kapat", ADL_DANGER, 0xFFFFFF, 120, 40);
     lv_obj_add_event_cb(b2, s_shutdown_cb, LV_EVENT_CLICKED, 0);
-    lv_obj_t *b3 = sbutton(r, "Güç Menüsü", 0x1E2129, ADL_TEXT, 140, 40);
+    lv_obj_t *b3 = sbutton(r, "Güç Menüsü", s_col_btn_sec(), ADL_TEXT, 140, 40);
     lv_obj_add_event_cb(b3, s_power_cb, LV_EVENT_CLICKED, 0);
 
     s_apps_card();
 
     lv_obj_t *c3 = scard(g_content);
     stitle(c3, "Klavye Kısayolları");
+    sdesc(c3, "Masaüstü verimliliği için yerleşik sistem kısayolları.");
     skv(c3, "Alt+Tab", "Pencere değiştir");
     skv(c3, "Ctrl+Alt+T", "Terminal aç");
     skv(c3, "Ctrl+Alt+A", "Asistan paneli");
@@ -1922,32 +2443,38 @@ static void s_upd_apply_cb2(lv_event_t *e) {
 }
 
 static void s_page_update(void) {
-    s_phead("Sistem \xe2\x80\xba Güncelleme", "Güncelleme");
+    s_phead(4, "Sistem \xe2\x80\xba Güncelleme", "Güncelleme",
+            "Otomatik OTA güncellemeleri, gecikme politikası ve yuva durumu");
     lv_obj_t *c = scard(g_content);
     stitle(c, "Otomatik Güncelleme");
     sdesc(c, "Açıkken sistem yeni sürümü kendisi indirir ve uygun anda kurar. "
              "Kurulum kapanış veya açılışta yapılır; indirme masaüstünü kilitlemez.");
     g_upd_auto_lbl = lv_label_create(c);
     lv_obj_set_style_text_color(g_upd_auto_lbl, lv_color_hex(ADL_TEXT), 0);
-    s_add_toggle(c, "Otomatik güncellemeler", "update_auto", 1);
+    if (f12) lv_obj_set_style_text_font(g_upd_auto_lbl, f12, 0);
+    s_add_toggle_desc(c, "Otomatik güncellemeler",
+                      "Arka planda yeni OTA paketlerini otomatik denetle ve indir",
+                      "update_auto", 1);
 
     lv_obj_t *c2 = scard(g_content);
     stitle(c2, "Gecikme");
     sdesc(c2, "Yayınlandıktan kaç gün sonra kurulsun? 0 = sonraki kapanış veya açılış.");
     g_upd_delay_lbl = lv_label_create(c2);
     lv_obj_set_style_text_color(g_upd_delay_lbl, lv_color_hex(ADL_TEXT), 0);
+    if (f13) lv_obj_set_style_text_font(g_upd_delay_lbl, f13, 0);
     lv_obj_t *r = srow_start(c2, 46);
-    lv_obj_t *m10 = sbutton(r, "-10", ADL_SURFACE_2, ADL_TEXT, 70, 40);
+    lv_obj_t *m10 = sbutton(r, "-10", s_col_btn_sec(), ADL_TEXT, 70, 40);
     lv_obj_add_event_cb(m10, s_upd_delay_cb, LV_EVENT_CLICKED, (void *)(intptr_t)-10);
-    lv_obj_t *m1 = sbutton(r, "-1", ADL_SURFACE_2, ADL_TEXT, 60, 40);
+    lv_obj_t *m1 = sbutton(r, "-1", s_col_btn_sec(), ADL_TEXT, 60, 40);
     lv_obj_add_event_cb(m1, s_upd_delay_cb, LV_EVENT_CLICKED, (void *)(intptr_t)-1);
-    lv_obj_t *p1 = sbutton(r, "+1", ADL_SURFACE_2, ADL_TEXT, 60, 40);
+    lv_obj_t *p1 = sbutton(r, "+1", s_col_btn_sec(), ADL_TEXT, 60, 40);
     lv_obj_add_event_cb(p1, s_upd_delay_cb, LV_EVENT_CLICKED, (void *)(intptr_t)1);
-    lv_obj_t *p10 = sbutton(r, "+10", ADL_SURFACE_2, ADL_TEXT, 70, 40);
+    lv_obj_t *p10 = sbutton(r, "+10", s_col_btn_sec(), ADL_TEXT, 70, 40);
     lv_obj_add_event_cb(p10, s_upd_delay_cb, LV_EVENT_CLICKED, (void *)(intptr_t)10);
 
     lv_obj_t *c3 = scard(g_content);
     stitle(c3, "Durum");
+    sdesc(c3, "Etkin A/B sistem yuvası, sunucu adresi ve imza doğrulama durumu.");
     skv(c3, "Kurulu Sürüm", update_applied_version());
     skv(c3, "Derleme", update_current_version());
     skv(c3, "Aktif Yuva", (slot_active() == SLOT_B) ? "Slot B" : "Slot A");
@@ -1956,6 +2483,7 @@ static void s_page_update(void) {
     skv(c3, "Hazır Paket", update_ready() ? "Var" : "Yok");
     g_upd_plan_lbl = lv_label_create(c3);
     lv_obj_set_style_text_color(g_upd_plan_lbl, lv_color_hex(ADL_TEXT_DIM), 0);
+    if (f12) lv_obj_set_style_text_font(g_upd_plan_lbl, f12, 0);
     g_upd_notes_lbl = lv_label_create(c3);
     lv_obj_set_width(g_upd_notes_lbl, LV_PCT(100));
     lv_label_set_long_mode(g_upd_notes_lbl, LV_LABEL_LONG_WRAP);
@@ -1967,11 +2495,13 @@ static void s_page_update(void) {
     g_upd_bar = lv_bar_create(c3);
     lv_obj_set_size(g_upd_bar, LV_PCT(100), 8);
     lv_bar_set_range(g_upd_bar, 0, 100);
+    lv_obj_set_style_bg_color(g_upd_bar, lv_color_hex(s_col_inp()), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(g_upd_bar, lv_color_hex(s_col_acc()), LV_PART_INDICATOR);
     lv_obj_add_flag(g_upd_bar, LV_OBJ_FLAG_HIDDEN);
     lv_obj_t *r2 = srow_start(c3, 46);
-    lv_obj_t *b1 = sbutton(r2, "Kontrol Et", ADL_ACCENT, 0xFFFFFF, 150, 40);
+    lv_obj_t *b1 = sbutton(r2, "Kontrol Et", s_col_acc(), 0xFFFFFF, 150, 40);
     lv_obj_add_event_cb(b1, s_upd_check_cb, LV_EVENT_CLICKED, 0);
-    lv_obj_t *b2 = sbutton(r2, "Kur", ADL_SURFACE_2, ADL_TEXT, 110, 40);
+    lv_obj_t *b2 = sbutton(r2, "Kur", s_col_btn_sec(), ADL_TEXT, 110, 40);
     lv_obj_add_event_cb(b2, s_upd_apply_cb2, LV_EVENT_CLICKED, 0);
     sdesc(c3, "\"Kur\" gecikmeyi yok sayar: bu kullanıcı kararıdır.");
     s_upd_refresh();
@@ -2025,12 +2555,14 @@ static void s_acc_passwd_cb(lv_event_t *e) {
 }
 
 static void s_page_accounts(void) {
-    s_phead("Sistem \xe2\x80\xba Hesaplar", "Kullanıcı Hesapları");
+    s_phead(6, "Sistem \xe2\x80\xba Hesaplar", "Kullanıcı Hesapları",
+            "Kayıtlı yerel kullanıcılar, yeni hesap oluşturma ve parola değiştirme");
     const char *cur = arctian_auth_current();
     if (!cur || !cur[0]) cur = arctian_auth_username();
 
     lv_obj_t *c1 = scard(g_content);
     stitle(c1, "Kayıtlı Kullanıcılar");
+    sdesc(c1, "Sistemde tanımlı kullanıcı hesapları ve UID bilgileri.");
     int n = arctian_auth_user_count();
     if (n <= 0) {
         sdesc(c1, "Henüz kayıtlı kullanıcı yok.");
@@ -2051,12 +2583,14 @@ static void s_page_accounts(void) {
 
     lv_obj_t *c2 = scard(g_content);
     stitle(c2, "Yeni Kullanıcı Ekle");
+    sdesc(c2, "Kendi ev klasörüne (C:/Users/<ad>) sahip yeni yerel hesap oluşturun.");
     lv_obj_t *r1 = srow_start(c2, 46);
     g_acc_user = lv_textarea_create(r1);
     lv_obj_set_size(g_acc_user, 180, 38);
     lv_textarea_set_one_line(g_acc_user, true);
     lv_textarea_set_max_length(g_acc_user, 24);
     lv_textarea_set_placeholder_text(g_acc_user, "Kullanıcı adı");
+    s_style_input(g_acc_user);
     lv_obj_add_event_cb(g_acc_user, s_acc_focus_cb, LV_EVENT_CLICKED, 0);
 
     g_acc_pw = lv_textarea_create(r1);
@@ -2065,9 +2599,10 @@ static void s_page_accounts(void) {
     lv_textarea_set_password_mode(g_acc_pw, true);
     lv_textarea_set_max_length(g_acc_pw, 31);
     lv_textarea_set_placeholder_text(g_acc_pw, "Parola (isteğe bağlı)");
+    s_style_input(g_acc_pw);
     lv_obj_add_event_cb(g_acc_pw, s_acc_focus_cb, LV_EVENT_CLICKED, 0);
 
-    lv_obj_t *badd = sbutton(r1, "Kullanıcı Ekle", SC_ACC, 0xFFFFFF, 140, 38);
+    lv_obj_t *badd = sbutton(r1, "Kullanıcı Ekle", s_col_acc(), 0xFFFFFF, 140, 38);
     lv_obj_add_event_cb(badd, s_acc_add_cb, LV_EVENT_CLICKED, 0);
 
     lv_obj_t *c3 = scard(g_content);
@@ -2080,6 +2615,7 @@ static void s_page_accounts(void) {
     lv_textarea_set_password_mode(g_pw_new1, true);
     lv_textarea_set_max_length(g_pw_new1, 31);
     lv_textarea_set_placeholder_text(g_pw_new1, "Yeni parola");
+    s_style_input(g_pw_new1);
     lv_obj_add_event_cb(g_pw_new1, s_acc_focus_cb, LV_EVENT_CLICKED, 0);
 
     g_pw_new2 = lv_textarea_create(r2);
@@ -2088,9 +2624,10 @@ static void s_page_accounts(void) {
     lv_textarea_set_password_mode(g_pw_new2, true);
     lv_textarea_set_max_length(g_pw_new2, 31);
     lv_textarea_set_placeholder_text(g_pw_new2, "Parola (tekrar)");
+    s_style_input(g_pw_new2);
     lv_obj_add_event_cb(g_pw_new2, s_acc_focus_cb, LV_EVENT_CLICKED, 0);
 
-    lv_obj_t *bpw = sbutton(r2, "Parola Belirle", SC_ACC, 0xFFFFFF, 140, 38);
+    lv_obj_t *bpw = sbutton(r2, "Parola Belirle", s_col_acc(), 0xFFFFFF, 140, 38);
     lv_obj_add_event_cb(bpw, s_acc_passwd_cb, LV_EVENT_CLICKED, 0);
 
     if (s_acc_msg[0]) sdesc(c3, s_acc_msg);
@@ -2104,7 +2641,7 @@ typedef struct {
 } s_search_item_t;
 
 static const s_search_item_t s_search_items[] = {
-    { "Uygulama Teması (Açık / Koyu / Sistem)", "tema acik koyu sistem gorunum", 0 },
+    { "Uygulama Teması (Koyu Cam / Açık / Yüksek Kontrast)", "tema acik koyu cam yuksek kontrast sistem gorunum", 0 },
     { "Vurgu Rengi", "vurgu renk accent mavi", 0 },
     { "Yuvarlak Pencere Köşeleri", "yuvarlak pencere kose", 0 },
     { "Yazı Boyutu ve Yoğunluk", "yazi boyut olcek font yogunluk", 0 },
@@ -2133,7 +2670,8 @@ static void s_jump_page_cb(lv_event_t *e) {
 
 static void s_render_search(const char *q) {
     s_content_clear();
-    s_phead("Ayarlar \xe2\x80\xba Arama", "Arama Sonuçları");
+    s_phead(S_NPAGES, "Ayarlar \xe2\x80\xba Arama", "Arama Sonuçları",
+            "Eşleşen ayar kategorisine tek tıkla geçin");
     lv_obj_t *c = scard(g_content);
     int n_items = (int)(sizeof(s_search_items) / sizeof(s_search_items[0]));
     int hits = 0;
@@ -2142,7 +2680,7 @@ static void s_render_search(const char *q) {
             !s_has_ci(s_search_items[i].keywords, q) &&
             !s_has_ci(g_nav_labels[s_search_items[i].page], q)) continue;
         hits++;
-        lv_obj_t *r = srow(c, 42);
+        lv_obj_t *r = srow(c, 44);
         lv_obj_t *col = lv_obj_create(r);
         lv_obj_remove_style_all(col);
         lv_obj_set_height(col, LV_SIZE_CONTENT);
@@ -2160,7 +2698,7 @@ static void s_render_search(const char *q) {
         lv_obj_set_style_text_color(pl, lv_color_hex(ADL_TEXT_DIM), 0);
         if (f12) lv_obj_set_style_text_font(pl, f12, 0);
 
-        lv_obj_t *b = sbutton(r, "Git", SC_ACC, 0xFFFFFF, 72, 32);
+        lv_obj_t *b = sbutton(r, "Git", s_col_acc(), 0xFFFFFF, 72, 32);
         lv_obj_add_event_cb(b, s_jump_page_cb, LV_EVENT_CLICKED, (void *)(intptr_t)s_search_items[i].page);
     }
     if (hits == 0) {
@@ -2192,14 +2730,14 @@ static void s_page(int p) {
     if (p < 0 || p >= S_NPAGES) p = 0;
     g_page = p;
     s_pool_n = 0;
+    g_bright_lbl = 0; g_vol_lbl = 0; g_scale_lbl = 0;
     g_crypt_ta = 0;
-    g_fw_port = 0; g_fw_name = 0; g_fw_dir = 0; g_fw_proto = 0; g_fw_action = 0;
+    g_fw_port = 0; g_fw_name = 0; g_fw_dir = 0; g_fw_proto = 0; g_fw_action = 0; g_fw_ip = 0;
     g_acc_user = 0; g_acc_pw = 0; g_pw_new1 = 0; g_pw_new2 = 0;
     if (g_upd_timer) { lv_timer_delete(g_upd_timer); g_upd_timer = 0; }
     if (g_shield_timer) { lv_timer_delete(g_shield_timer); g_shield_timer = 0; }
     g_shield_pw_ta = 0; g_shield_cd_lbl = 0; g_shield_confirm_btn = 0;
     g_upd_msg = 0; g_upd_bar = 0; g_upd_plan_lbl = 0; g_upd_delay_lbl = 0; g_upd_auto_lbl = 0; g_upd_notes_lbl = 0;
-    g_fw_port = 0; g_fw_name = 0; g_fw_dir = 0; g_fw_proto = 0; g_fw_action = 0; g_fw_ip = 0;
     if (g_crypt_group) lv_group_remove_all_objs(g_crypt_group);
     if (g_acc_grp) lv_group_remove_all_objs(g_acc_grp);
     if (g_shield_grp) lv_group_remove_all_objs(g_shield_grp);
@@ -2223,15 +2761,17 @@ static void s_page(int p) {
 static void s_build_nav(void) {
     g_nav = lv_obj_create(g_win);
     lv_obj_remove_style_all(g_nav);
-    lv_obj_set_size(g_nav, S_NAV_W, LV_PCT(100));
-    lv_obj_set_style_bg_color(g_nav, lv_color_hex(ADL_SURFACE), 0);
+    lv_obj_set_size(g_nav, s_nav_w(), LV_PCT(100));
+    lv_obj_set_style_bg_color(g_nav, lv_color_hex(s_col_nav_bg()), 0);
     lv_obj_set_style_bg_opa(g_nav, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(g_nav, 1, 0);
     lv_obj_set_style_border_side(g_nav, LV_BORDER_SIDE_RIGHT, 0);
-    lv_obj_set_style_border_color(g_nav, lv_color_hex(0x262A33), 0);
-    lv_obj_set_style_pad_hor(g_nav, 8, 0);
-    lv_obj_set_style_pad_top(g_nav, 10, 0);
-    lv_obj_set_style_pad_row(g_nav, 4, 0);
+    lv_obj_set_style_border_color(g_nav, lv_color_hex(s_col_card_brd()), 0);
+    lv_obj_set_style_border_opa(g_nav, s_opa_card_brd(), 0);
+    lv_obj_set_style_pad_hor(g_nav, dk_s(10), 0);
+    lv_obj_set_style_pad_top(g_nav, dk_s(12), 0);
+    lv_obj_set_style_pad_bottom(g_nav, dk_s(12), 0);
+    lv_obj_set_style_pad_row(g_nav, dk_s(5), 0);
     lv_obj_set_flex_flow(g_nav, LV_FLEX_FLOW_COLUMN);
     lv_obj_remove_flag(g_nav, LV_OBJ_FLAG_SCROLLABLE);
 
@@ -2253,24 +2793,35 @@ static void s_build_nav(void) {
 
     lv_obj_t *av = lv_obj_create(g_nav);
     lv_obj_remove_style_all(av);
-    lv_obj_set_size(av, LV_PCT(100), 56);
+    lv_obj_set_size(av, LV_PCT(100), dk_s(58));
+    lv_obj_set_style_radius(av, dk_s(12), 0);
+    lv_obj_set_style_bg_color(av, lv_color_hex(s_col_card()), 0);
+    lv_obj_set_style_bg_opa(av, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(av, 1, 0);
+    lv_obj_set_style_border_color(av, lv_color_hex(s_col_card_brd()), 0);
+    lv_obj_set_style_border_opa(av, s_opa_card_brd(), 0);
     lv_obj_remove_flag(av, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_pad_left(av, 10, 0);
-    lv_obj_set_style_pad_column(av, 10, 0);
+    lv_obj_set_style_pad_hor(av, dk_s(10), 0);
+    lv_obj_set_style_pad_column(av, dk_s(10), 0);
     lv_obj_set_flex_flow(av, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(av, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+
     lv_obj_t *avc = lv_obj_create(av);
     lv_obj_remove_style_all(avc);
-    lv_obj_set_size(avc, 36, 36);
+    lv_obj_set_size(avc, dk_s(36), dk_s(36));
     lv_obj_set_style_radius(avc, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(avc, lv_color_hex(0x2A3550), 0);
-    lv_obj_set_style_bg_opa(avc, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(avc, lv_color_hex(s_col_acc()), 0);
+    lv_obj_set_style_bg_opa(avc, s_dark_glass() ? 45 : 34, 0);
+    lv_obj_set_style_border_width(avc, 1, 0);
+    lv_obj_set_style_border_color(avc, lv_color_hex(s_col_acc()), 0);
+    lv_obj_set_style_border_opa(avc, 110, 0);
     lv_obj_remove_flag(avc, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_t *avl = lv_label_create(avc);
     lv_label_set_text(avl, initial);
-    lv_obj_set_style_text_color(avl, lv_color_hex(0xDBE7FF), 0);
+    lv_obj_set_style_text_color(avl, lv_color_hex(s_dark_glass() ? 0xDBE7FF : s_col_acc()), 0);
     if (f13) lv_obj_set_style_text_font(avl, f13, 0);
     lv_obj_center(avl);
+
     lv_obj_t *avcol = lv_obj_create(av);
     lv_obj_remove_style_all(avcol);
     lv_obj_set_height(avcol, LV_SIZE_CONTENT);
@@ -2290,65 +2841,75 @@ static void s_build_nav(void) {
 
     lv_obj_t *sb = lv_obj_create(g_nav);
     lv_obj_remove_style_all(sb);
-    lv_obj_set_size(sb, LV_PCT(100), 34);
-    lv_obj_set_style_radius(sb, 6, 0);
-    lv_obj_set_style_bg_color(sb, lv_color_hex(SC_INP), 0);
+    lv_obj_set_size(sb, LV_PCT(100), dk_s(36));
+    lv_obj_set_style_radius(sb, dk_s(10), 0);
+    lv_obj_set_style_bg_color(sb, lv_color_hex(s_col_inp()), 0);
     lv_obj_set_style_bg_opa(sb, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(sb, 1, 0);
-    lv_obj_set_style_border_color(sb, lv_color_hex(0x2C313B), 0);
+    lv_obj_set_style_border_color(sb, lv_color_hex(s_col_card_brd()), 0);
+    lv_obj_set_style_border_opa(sb, s_dark_glass() ? 28 : 185, 0);
+    lv_obj_set_style_margin_top(sb, dk_s(4), 0);
+    lv_obj_set_style_margin_bottom(sb, dk_s(6), 0);
     lv_obj_remove_flag(sb, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_pad_left(sb, 8, 0);
-    lv_obj_set_style_pad_right(sb, 6, 0);
-    lv_obj_set_style_pad_column(sb, 6, 0);
+    lv_obj_set_style_pad_left(sb, dk_s(10), 0);
+    lv_obj_set_style_pad_right(sb, dk_s(8), 0);
+    lv_obj_set_style_pad_column(sb, dk_s(8), 0);
     lv_obj_set_flex_flow(sb, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(sb, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    s_svg_icon(sb, "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#7D8491\" stroke-width=\"2\"><circle cx=\"11\" cy=\"11\" r=\"7\"/><path d=\"M20 20l-4-4\"/></svg>", 14);
+    s_svg_icon(sb, "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#94A3B8\" stroke-width=\"2\"><circle cx=\"11\" cy=\"11\" r=\"7\"/><path d=\"M20 20l-4-4\"/></svg>", 14);
 
     g_search_ta = lv_textarea_create(sb);
     lv_obj_remove_style_all(g_search_ta);
     lv_textarea_set_one_line(g_search_ta, true);
     lv_textarea_set_max_length(g_search_ta, 40);
-    lv_textarea_set_placeholder_text(g_search_ta, "Ayarlarda ara");
+    lv_textarea_set_placeholder_text(g_search_ta, "Ayarlarda ara...");
     lv_obj_set_flex_grow(g_search_ta, 1);
-    lv_obj_set_height(g_search_ta, 24);
+    lv_obj_set_height(g_search_ta, dk_s(24));
     lv_obj_set_style_text_color(g_search_ta, lv_color_hex(ADL_TEXT), 0);
-    lv_obj_set_style_text_color(g_search_ta, lv_color_hex(0x7D8491), LV_PART_TEXTAREA_PLACEHOLDER);
+    lv_obj_set_style_text_color(g_search_ta, lv_color_hex(ADL_TEXT_DIM), LV_PART_TEXTAREA_PLACEHOLDER);
     if (f12) lv_obj_set_style_text_font(g_search_ta, f12, 0);
     lv_obj_add_event_cb(g_search_ta, s_search_changed_cb, LV_EVENT_VALUE_CHANGED, 0);
     lv_obj_add_event_cb(g_search_ta, s_search_click_cb, LV_EVENT_CLICKED, 0);
 
     for (int i = 0; i < S_NPAGES; i++) {
         lv_obj_t *b = lv_button_create(g_nav);
-        lv_obj_set_size(b, LV_PCT(100), 34);
-        lv_obj_set_style_radius(b, 6, 0);
+        lv_obj_set_size(b, LV_PCT(100), dk_s(38));
+        lv_obj_set_style_radius(b, dk_s(10), 0);
         lv_obj_set_style_bg_opa(b, LV_OPA_TRANSP, 0);
-        lv_obj_set_style_bg_color(b, lv_color_hex(0x181B22), LV_STATE_HOVERED);
-        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, LV_STATE_HOVERED);
+        lv_obj_set_style_bg_color(b, lv_color_hex(s_col_nav_hov()), LV_STATE_HOVERED);
+        lv_obj_set_style_bg_opa(b, 14, LV_STATE_HOVERED);
+        lv_obj_set_style_bg_color(b, lv_color_hex(s_col_nav_hov()), LV_STATE_PRESSED);
+        lv_obj_set_style_bg_opa(b, 24, LV_STATE_PRESSED);
         lv_obj_set_style_border_width(b, 0, 0);
         lv_obj_set_style_shadow_width(b, 0, 0);
         lv_obj_set_style_pad_all(b, 0, 0);
         lv_obj_set_flex_flow(b, LV_FLEX_FLOW_ROW);
         lv_obj_set_flex_align(b, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_style_pad_left(b, 14, 0);
-        lv_obj_set_style_pad_column(b, 10, 0);
+        lv_obj_set_style_pad_left(b, dk_s(10), 0);
+        lv_obj_set_style_pad_right(b, dk_s(10), 0);
+        lv_obj_set_style_pad_column(b, dk_s(10), 0);
 
         lv_obj_t *rod = lv_obj_create(b);
         lv_obj_remove_style_all(rod);
-        lv_obj_set_size(rod, 3, 16);
+        lv_obj_set_size(rod, 3, dk_s(18));
         lv_obj_set_style_radius(rod, 2, 0);
-        lv_obj_set_style_bg_color(rod, lv_color_hex(SC_NAVBAR), 0);
+        lv_obj_set_style_bg_color(rod, lv_color_hex(s_col_acc()), 0);
         lv_obj_set_style_bg_opa(rod, LV_OPA_TRANSP, 0);
         g_nav_rod[i] = rod;
 
         s_svg_icon(b, g_nav_icons[i], 16);
         lv_obj_t *l = lv_label_create(b);
         lv_label_set_text(l, g_nav_labels[i]);
-        lv_obj_set_style_text_color(l, lv_color_hex(SC_NAVFG), 0);
+        lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+        lv_obj_set_flex_grow(l, 1);
+        lv_obj_set_style_text_color(l, lv_color_hex(ADL_TEXT_DIM), 0);
         if (f13) lv_obj_set_style_text_font(l, f13, 0);
         lv_obj_add_event_cb(b, s_nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
         g_nav_btns[i] = b;
         g_nav_lbl[i] = l;
     }
+
+    s_nav_icon_n = s_icon_n;
 }
 
 static void s_build_content(void) {
@@ -2358,9 +2919,9 @@ static void s_build_content(void) {
     lv_obj_set_flex_grow(g_content, 1);
     lv_obj_set_style_bg_color(g_content, lv_color_hex(ADL_BG), 0);
     lv_obj_set_style_bg_opa(g_content, LV_OPA_COVER, 0);
-    lv_obj_set_style_pad_ver(g_content, 18, 0);
-    lv_obj_set_style_pad_hor(g_content, 26, 0);
-    lv_obj_set_style_pad_row(g_content, 12, 0);
+    lv_obj_set_style_pad_ver(g_content, dk_s(20), 0);
+    lv_obj_set_style_pad_hor(g_content, dk_s(24), 0);
+    lv_obj_set_style_pad_row(g_content, dk_s(14), 0);
     lv_obj_set_flex_flow(g_content, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(g_content, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
     lv_obj_set_scroll_dir(g_content, LV_DIR_VER);
@@ -2376,24 +2937,29 @@ static void s_win_del_cb(lv_event_t *e) {
     if (g_crypt_group) { lv_group_delete(g_crypt_group); g_crypt_group = 0; }
     if (g_acc_grp) { lv_group_delete(g_acc_grp); g_acc_grp = 0; }
     if (g_shield_grp) { lv_group_delete(g_shield_grp); g_shield_grp = 0; }
+    g_bright_lbl = 0; g_vol_lbl = 0; g_scale_lbl = 0;
     g_shield_pw_ta = 0; g_shield_cd_lbl = 0; g_shield_confirm_btn = 0;
     s_shield_state = SHIELD_IDLE; s_shield_cd_start_ms = 0; s_shield_msg[0] = 0;
     g_search_ta = 0; s_search_q[0] = 0;
-    g_upd_msg = 0; g_upd_bar = 0; g_upd_plan_lbl = 0; g_upd_notes_lbl = 0;
+    g_upd_msg = 0; g_upd_bar = 0; g_upd_plan_lbl = 0; g_upd_delay_lbl = 0; g_upd_auto_lbl = 0; g_upd_notes_lbl = 0;
     g_fw_port = 0; g_fw_name = 0; g_fw_dir = 0; g_fw_proto = 0; g_fw_action = 0; g_fw_ip = 0;
     g_crypt_ta = 0;
     g_acc_user = 0; g_acc_pw = 0; g_pw_new1 = 0; g_pw_new2 = 0; s_acc_msg[0] = 0;
     g_win = 0; g_nav = 0; g_content = 0;
     for (int i = 0; i < S_NPAGES; i++) { g_nav_btns[i] = 0; g_nav_lbl[i] = 0; g_nav_rod[i] = 0; }
-    for (int i = 0; i < s_icon_n; i++)
-        if (s_asi && s_asi->mem) s_asi->mem->free(s_icon_buf[i]);
+    for (int i = 0; i < s_icon_n; i++) {
+        if (s_icon_buf[i] && s_asi && s_asi->mem) s_asi->mem->free(s_icon_buf[i]);
+        s_icon_buf[i] = 0;
+    }
     s_icon_n = 0;
+    s_nav_icon_n = 0;
 }
 
 void app_entry(lv_obj_t *win, asi_t *asi) {
     s_asi = asi;
     g_win = win;
     g_nav = 0; g_content = 0; g_page = 0; s_pool_n = 0;
+    s_icon_n = 0; s_nav_icon_n = 0;
     s_search_q[0] = 0; s_acc_msg[0] = 0;
     for (int i = 0; i < S_NPAGES; i++) { g_nav_btns[i] = 0; g_nav_lbl[i] = 0; g_nav_rod[i] = 0; }
 

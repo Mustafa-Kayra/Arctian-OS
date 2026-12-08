@@ -79,6 +79,7 @@
 #define NR_brk              12
 #define NR_rt_sigaction     13
 #define NR_rt_sigprocmask   14
+#define NR_rt_sigreturn     15
 #define NR_ioctl            16
 #define NR_pread64          17
 #define NR_pwrite64         18
@@ -323,6 +324,49 @@
 #define SS_ONSTACK          1
 #define SS_DISABLE          2
 
+#define SIGHUP              1
+#define SIGINT              2
+#define SIGQUIT             3
+#define SIGILL              4
+#define SIGTRAP             5
+#define SIGABRT             6
+#define SIGBUS              7
+#define SIGFPE              8
+#define SIGKILL             9
+#define SIGUSR1             10
+#define SIGSEGV             11
+#define SIGUSR2             12
+#define SIGPIPE             13
+#define SIGALRM             14
+#define SIGTERM             15
+#define SIGSTKFLT           16
+#define SIGCHLD             17
+#define SIGCONT             18
+#define SIGSTOP             19
+#define SIGTSTP             20
+#define SIGTTIN             21
+#define SIGTTOU             22
+#define SIGURG              23
+#define SIGXCPU             24
+#define SIGXFSZ             25
+#define SIGVTALRM           26
+#define SIGPROF             27
+#define SIGWINCH            28
+#define SIGIO               29
+#define SIGPWR              30
+#define SIGSYS              31
+
+#define SIG_DFL             0ull
+#define SIG_IGN             1ull
+#define SA_NOCLDSTOP        0x00000001ull
+#define SA_NOCLDWAIT        0x00000002ull
+#define SA_SIGINFO          0x00000004ull
+#define SA_RESTORER         0x04000000ull
+#define SA_ONSTACK          0x08000000ull
+#define SA_RESTART          0x10000000ull
+#define SA_NODEFER          0x40000000ull
+#define SA_RESETHAND        0x80000000ull
+
 #define SEEK_SET 0
 #define SEEK_CUR 1
 #define SEEK_END 2
@@ -493,6 +537,63 @@ typedef struct {
     uint64_t ss_size;
 } posix_stack_t;
 
+enum {
+    POSIX_REG_R8 = 0,
+    POSIX_REG_R9,
+    POSIX_REG_R10,
+    POSIX_REG_R11,
+    POSIX_REG_R12,
+    POSIX_REG_R13,
+    POSIX_REG_R14,
+    POSIX_REG_R15,
+    POSIX_REG_RDI,
+    POSIX_REG_RSI,
+    POSIX_REG_RBP,
+    POSIX_REG_RBX,
+    POSIX_REG_RDX,
+    POSIX_REG_RAX,
+    POSIX_REG_RCX,
+    POSIX_REG_RSP,
+    POSIX_REG_RIP,
+    POSIX_REG_EFL,
+    POSIX_REG_CSGSFS,
+    POSIX_REG_ERR,
+    POSIX_REG_TRAPNO,
+    POSIX_REG_OLDMASK,
+    POSIX_REG_CR2,
+    POSIX_NGREG
+};
+
+typedef struct {
+    uint64_t gregs[23];
+    uint64_t fpregs;
+    uint64_t __reserved1[8];
+} posix_mcontext_t;
+
+typedef struct {
+    uint64_t         uc_flags;
+    uint64_t         uc_link;
+    posix_stack_t    uc_stack;
+    posix_mcontext_t uc_mcontext;
+    uint64_t         uc_sigmask[16];
+} posix_ucontext_t;
+
+typedef struct {
+    int32_t  si_signo;
+    int32_t  si_errno;
+    int32_t  si_code;
+    int32_t  _pad0;
+    int32_t  si_pid;
+    uint32_t si_uid;
+    uint8_t  _pad[128 - 24];
+} posix_siginfo_t;
+
+typedef struct {
+    uint64_t         pretcode;
+    posix_ucontext_t uc;
+    posix_siginfo_t  info;
+} posix_sigframe_t;
+
 /* ---- Cekirdek POSIX nesneleri ---- */
 #define POSIX_MAX_PROCS     2048  /* dinamik kmalloc dilimleriyle sinirsiz/RAM-olcekli */
 #define POSIX_MAX_THREADS   8192  /* dinamik kmalloc dilimleriyle sinirsiz/RAM-olcekli */
@@ -578,8 +679,10 @@ struct posix_proc {
     int          used;
     int          pid;
     int          ppid;
+    int          pgid;
     volatile int state;      /* 0=unused, 1=alive, 2=zombie */
     int          exit_code;
+    int          term_sig;
     int          nthreads;
     uint16_t     uid;
     uint16_t     euid;
@@ -607,6 +710,7 @@ struct posix_proc {
     uint8_t      dumpable;
     uint8_t      no_new_privs;
     posix_sigaction_t sig_actions[64];
+    uint64_t     pending_sigs;
     waitq_t      wait_wq;    /* wait4 / vfork bekleyen ebeveynler */
 };
 
@@ -621,6 +725,7 @@ struct posix_thr {
     uint64_t      clear_child_tid;  /* CLONE_CHILD_CLEARTID adresi */
     char          comm[16];         /* PR_SET_NAME / PR_GET_NAME */
     uint64_t      sig_mask;         /* rt_sigprocmask */
+    uint64_t      pending_sigs;     /* thread-hedefli bekleyen sinyaller */
     posix_stack_t altstack;         /* sigaltstack */
     posix_regs_t  init_regs;        /* fork/clone/exec ilk giris durumu */
 };
@@ -721,6 +826,14 @@ int64_t       posix_sys_rt_sigaction(posix_proc_t *p, int sig, uint64_t act_va,
 int64_t       posix_sys_rt_sigprocmask(posix_thr_t *t, int how, uint64_t set_va,
                                        uint64_t oldset_va, uint64_t sigsetsize);
 int64_t       posix_sys_sigaltstack(posix_thr_t *t, uint64_t ss_va, uint64_t old_ss_va);
+int64_t       posix_sys_kill(posix_proc_t *p, int pid, int sig);
+int64_t       posix_sys_tkill(posix_proc_t *p, int tid, int sig);
+int64_t       posix_sys_tgkill(posix_proc_t *p, int tgid, int tid, int sig);
+int64_t       posix_sys_rt_sigreturn(posix_regs_t *regs);
+void          posix_deliver_pending_signals(posix_regs_t *regs);
+int64_t       posix_sys_setpgid(posix_proc_t *p, int pid, int pgid);
+int64_t       posix_sys_getpgrp(posix_proc_t *p);
+int64_t       posix_sys_setsid(posix_proc_t *p);
 
 /* FD / VFS / Pipe / Poll / Epoll / Time (posix_fd.c) */
 void          posix_fd_init_subsys(void);
@@ -736,6 +849,7 @@ uint32_t      posix_file_poll_mask(posix_file_t *f);
 
 int64_t posix_sys_openat(posix_proc_t *p, int dirfd, uint64_t path_va, int flags, uint32_t mode);
 int64_t posix_sys_close(posix_proc_t *p, int fd);
+int64_t posix_sys_fsync(posix_proc_t *p, int fd);
 int64_t posix_sys_read(posix_proc_t *p, int fd, uint64_t buf_va, uint64_t len);
 int64_t posix_sys_write(posix_proc_t *p, int fd, uint64_t buf_va, uint64_t len);
 int64_t posix_sys_pread64(posix_proc_t *p, int fd, uint64_t buf_va, uint64_t len, int64_t off);

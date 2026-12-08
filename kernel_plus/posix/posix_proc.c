@@ -23,6 +23,14 @@
 #include "wlf.h"
 #include <string.h>
 
+_Static_assert(sizeof(posix_siginfo_t) == 128, "posix_siginfo_t 128 bayt olmali");
+_Static_assert(offsetof(posix_ucontext_t, uc_sigmask) == 296, "ucontext uc_sigmask offset 296");
+_Static_assert(offsetof(posix_sigframe_t, uc) == 8, "sigframe uc offset 8");
+_Static_assert(offsetof(posix_sigframe_t, info) == 8 + sizeof(posix_ucontext_t), "sigframe info offset");
+
+static int posix_kill_proc_immediate(int pid, int exit_code, int term_sig, int reap_if_zombie);
+static int posix_has_actionable_signal(posix_thr_t *t, posix_proc_t *p);
+
 /* E2B: Dinamik kmalloc dilimli POSIX surec/thread/futex tablolari (sabit 32/256 siniri yok) */
 #define PPROC_CHUNK_SHIFT 3u
 #define PPROC_CHUNK_SIZE  (1u << PPROC_CHUNK_SHIFT) /* 8 surec / dilim */
@@ -223,6 +231,7 @@ static posix_proc_t *pproc_alloc(int ppid, const char *name) {
         p->used = 1;
         p->pid = s_next_tid++;
         p->ppid = ppid;
+        p->pgid = p->pid;
         p->state = 1;
         p->nthreads = 0;
         p->uid = (uint16_t)caps_uid();
@@ -317,6 +326,33 @@ static posix_proc_t *pproc_find_locked(int pid) {
         if (p && p->used && p->pid == pid) return p;
     }
     return 0;
+}
+
+static void posix_notify_parent_locked(posix_proc_t *par, int *wake_list, int *wn, int max_w) {
+    if (!par) return;
+    if (par->state == 1) {
+        spin_lock(&par->lock);
+        uint64_t chld_h = par->sig_actions[SIGCHLD - 1].sa_handler;
+        if (chld_h != SIG_IGN) {
+            par->pending_sigs |= (1ull << (SIGCHLD - 1));
+            if (chld_h > SIG_IGN) {
+                int tcap = s_pthr_cap;
+                for (int j = 0; j < tcap && *wn < max_w; j++) {
+                    posix_thr_t *pt = pthr_slot(j);
+                    if (pt && pt->used == 1 && pt->proc == par && pt->sched_tid > 0 &&
+                        !(pt->sig_mask & (1ull << (SIGCHLD - 1)))) {
+                        wake_list[(*wn)++] = pt->sched_tid;
+                        break;
+                    }
+                }
+            }
+        }
+        spin_unlock(&par->lock);
+    }
+    int w;
+    while ((w = waitq_pop(&par->wait_wq)) >= 0 && *wn < max_w) {
+        wake_list[(*wn)++] = w;
+    }
 }
 
 /* Yeni ring-3 gorevinin kernel giris trampolini: TSS/percpu/FS_BASE ayarla
@@ -717,6 +753,7 @@ int64_t posix_sys_fork_ex(posix_regs_t *regs, uint64_t child_stack, uint64_t fla
 
     posix_proc_t *ch = pproc_alloc(par->pid, par->name);
     if (!ch) { serial_puts("[fork] fail: pproc_alloc\n"); return -ENOMEM; }
+    ch->pgid = par->pgid;
     ch->uid = par->uid;
     ch->euid = par->euid;
     ch->gid = par->gid;
@@ -1163,7 +1200,8 @@ int64_t posix_sys_execve(posix_regs_t *regs, uint64_t path_va,
 
 /* ---- wait4() ---- */
 int64_t posix_sys_wait4(int pid, uint64_t status_va, int options) {
-    posix_proc_t *par = posix_cur_proc();
+    posix_thr_t *cur_t = posix_cur_thr();
+    posix_proc_t *par = cur_t ? cur_t->proc : 0;
     if (!par) return -ESRCH;
 
     for (;;) {
@@ -1186,7 +1224,9 @@ int64_t posix_sys_wait4(int pid, uint64_t status_va, int options) {
         }
         if (found) {
             int cpid = found->pid;
-            int wstatus = (found->exit_code & 0xFF) << 8;
+            int wstatus = (found->term_sig > 0)
+                        ? (found->term_sig & 0x7F)
+                        : ((found->exit_code & 0xFF) << 8);
             sched_tid_t exit_stid = found->exit_sched_tid;
             found->exit_sched_tid = 0;
             found->used = 0;
@@ -1203,6 +1243,15 @@ int64_t posix_sys_wait4(int pid, uint64_t status_va, int options) {
             sched_irq_restore(f);
             return 0;
         }
+        spin_unlock(&s_ptab_lock);
+        sched_irq_restore(f);
+
+        if (posix_has_actionable_signal(cur_t, par)) {
+            return -EINTR;
+        }
+
+        f = sched_irq_save();
+        spin_lock(&s_ptab_lock);
         waitq_add(&par->wait_wq, sched_current());
         sched_prepare_sleep_ms(10);
         spin_unlock(&s_ptab_lock);
@@ -1248,10 +1297,7 @@ void posix_sys_exit(int code, int group) {
         while ((w = waitq_pop(&p->wait_wq)) >= 0 && wn < WAITQ_MAX)
             wake_list[wn++] = w;
         posix_proc_t *par = pproc_find_locked(p->ppid);
-        if (par) {
-            while ((w = waitq_pop(&par->wait_wq)) >= 0 && wn < WAITQ_MAX * 2)
-                wake_list[wn++] = w;
-        }
+        posix_notify_parent_locked(par, wake_list, &wn, WAITQ_MAX * 2);
     }
     spin_unlock(&s_ptab_lock);
     sched_irq_restore(f);
@@ -1433,6 +1479,421 @@ int64_t posix_sys_sigaltstack(posix_thr_t *t, uint64_t ss_va, uint64_t old_ss_va
     return 0;
 }
 
+static int posix_sig_default_fatal(int sig) {
+    switch (sig) {
+    case SIGCHLD:
+    case SIGCONT:
+    case SIGSTOP:
+    case SIGTSTP:
+    case SIGTTIN:
+    case SIGTTOU:
+    case SIGURG:
+    case SIGWINCH:
+        return 0;
+    default:
+        return (sig >= 1 && sig <= 64);
+    }
+}
+
+static int posix_has_actionable_signal(posix_thr_t *t, posix_proc_t *p) {
+    if (!t || !p) return 0;
+    uint64_t fl = sched_irq_save();
+    spin_lock(&p->lock);
+    uint64_t unmask = ~t->sig_mask | (1ull << (SIGKILL - 1)) | (1ull << (SIGSTOP - 1));
+    uint64_t avail = (t->pending_sigs | p->pending_sigs) & unmask;
+    int hit = 0;
+    while (avail) {
+        int bit_idx = __builtin_ctzll(avail);
+        avail &= ~(1ull << bit_idx);
+        int sig = bit_idx + 1;
+        uint64_t h = p->sig_actions[sig - 1].sa_handler;
+        if (sig == SIGKILL || h > SIG_IGN || (h == SIG_DFL && posix_sig_default_fatal(sig))) {
+            hit = 1;
+            break;
+        }
+    }
+    spin_unlock(&p->lock);
+    sched_irq_restore(fl);
+    return hit;
+}
+
+static void posix_term_self(posix_proc_t *p, int sig) __attribute__((noreturn));
+static void posix_term_self(posix_proc_t *p, int sig) {
+    if (p) p->term_sig = sig;
+    posix_sys_exit(128 + sig, 1);
+}
+
+static void posix_queue_sig_to_proc_locked(posix_proc_t *tp, int sig,
+                                           int *immediate_kill_out,
+                                           sched_tid_t *wake_tids, int *wn, int max_w) {
+    *immediate_kill_out = 0;
+    if (!tp || tp->state != 1 || sig <= 0 || sig > 64) return;
+
+    uint64_t bit = 1ull << (sig - 1);
+    spin_lock(&tp->lock);
+    uint64_t h = tp->sig_actions[sig - 1].sa_handler;
+
+    if (sig != SIGKILL && sig != SIGSTOP && h == SIG_IGN) {
+        spin_unlock(&tp->lock);
+        return;
+    }
+
+    int can_deliver_now = 0;
+    int tcap = s_pthr_cap;
+    for (int i = 0; i < tcap; i++) {
+        posix_thr_t *tt = pthr_slot(i);
+        if (!tt || tt->used != 1 || tt->proc != tp) continue;
+        if (sig == SIGKILL || sig == SIGSTOP || !(tt->sig_mask & bit)) {
+            can_deliver_now = 1;
+            break;
+        }
+    }
+
+    if (can_deliver_now && (sig == SIGKILL || (h == SIG_DFL && posix_sig_default_fatal(sig)))) {
+        *immediate_kill_out = 1;
+        spin_unlock(&tp->lock);
+        return;
+    }
+
+    tp->pending_sigs |= bit;
+    for (int i = 0; i < tcap && *wn < max_w; i++) {
+        posix_thr_t *tt = pthr_slot(i);
+        if (!tt || tt->used != 1 || tt->proc != tp || tt->sched_tid <= 0) continue;
+        if (sig == SIGKILL || sig == SIGSTOP || !(tt->sig_mask & bit)) {
+            wake_tids[(*wn)++] = tt->sched_tid;
+        }
+    }
+    spin_unlock(&tp->lock);
+}
+
+int64_t posix_sys_setpgid(posix_proc_t *p, int pid, int pgid) {
+    if (!p) return -ESRCH;
+    if (pid < 0 || pgid < 0) return -EINVAL;
+    if (pid == 0) pid = p->pid;
+    if (pgid == 0) pgid = pid;
+
+    uint64_t fl = sched_irq_save();
+    spin_lock(&s_ptab_lock);
+    posix_proc_t *tp = pproc_find_locked(pid);
+    if (!tp || tp->state != 1) {
+        spin_unlock(&s_ptab_lock);
+        sched_irq_restore(fl);
+        return -ESRCH;
+    }
+    if (tp != p && tp->ppid != p->pid) {
+        spin_unlock(&s_ptab_lock);
+        sched_irq_restore(fl);
+        return -EPERM;
+    }
+    tp->pgid = pgid;
+    spin_unlock(&s_ptab_lock);
+    sched_irq_restore(fl);
+    return 0;
+}
+
+int64_t posix_sys_getpgrp(posix_proc_t *p) {
+    return p ? (int64_t)p->pgid : 1;
+}
+
+int64_t posix_sys_setsid(posix_proc_t *p) {
+    if (!p) return -ESRCH;
+    p->pgid = p->pid;
+    return (int64_t)p->pgid;
+}
+
+int64_t posix_sys_kill(posix_proc_t *p, int pid, int sig) {
+    if (sig < 0 || sig > 64) return -EINVAL;
+    if (!p) return -ESRCH;
+
+    int kill_pids[128];
+    int kn = 0;
+    int kill_self = 0;
+    sched_tid_t wake_tids[128];
+    int wn = 0;
+    int matched = 0;
+
+    uint64_t fl = sched_irq_save();
+    spin_lock(&s_ptab_lock);
+    if (pid > 0) {
+        posix_proc_t *tp = pproc_find_locked(pid);
+        if (tp) {
+            matched = 1;
+            if (sig > 0 && tp->state == 1) {
+                int imm = 0;
+                posix_queue_sig_to_proc_locked(tp, sig, &imm, wake_tids, &wn, 128);
+                if (imm) {
+                    if (tp == p) kill_self = 1;
+                    else if (kn < 128) kill_pids[kn++] = tp->pid;
+                }
+            }
+        }
+    } else {
+        int target_pgid = (pid == 0) ? p->pgid : (-pid);
+        int pcap = s_pproc_cap;
+        for (int i = 0; i < pcap; i++) {
+            posix_proc_t *tp = pproc_slot(i);
+            if (!tp || !tp->used || tp->pid <= 1) continue;
+            if (pid == -1) {
+                if (tp == p) continue;
+            } else {
+                if (tp->pgid != target_pgid) continue;
+            }
+            matched++;
+            if (sig > 0 && tp->state == 1) {
+                int imm = 0;
+                posix_queue_sig_to_proc_locked(tp, sig, &imm, wake_tids, &wn, 128);
+                if (imm) {
+                    if (tp == p) kill_self = 1;
+                    else if (kn < 128) kill_pids[kn++] = tp->pid;
+                }
+            }
+        }
+    }
+    spin_unlock(&s_ptab_lock);
+    sched_irq_restore(fl);
+
+    if (!matched) return -ESRCH;
+    for (int i = 0; i < wn; i++) sched_wake(wake_tids[i]);
+    for (int i = 0; i < kn; i++) {
+        (void)posix_kill_proc_immediate(kill_pids[i], 128 + sig, sig, 0);
+    }
+    if (kill_self) {
+        posix_term_self(p, sig);
+    }
+    return 0;
+}
+
+static int64_t posix_tgkill_common(posix_proc_t *p, int tgid, int tid, int sig, int check_tgid) {
+    if (sig < 0 || sig > 64 || tid <= 0 || (check_tgid && tgid <= 0)) return -EINVAL;
+
+    int kill_pid = 0;
+    int kill_self = 0;
+    sched_tid_t wake_stid = 0;
+
+    uint64_t fl = sched_irq_save();
+    spin_lock(&s_ptab_lock);
+    posix_thr_t *tt = 0;
+    int tcap = s_pthr_cap;
+    for (int i = 0; i < tcap; i++) {
+        posix_thr_t *cand = pthr_slot(i);
+        if (!cand || cand->used != 1 || cand->tid != tid || !cand->proc || !cand->proc->used)
+            continue;
+        if (check_tgid && cand->proc->pid != tgid) continue;
+        tt = cand;
+        break;
+    }
+    if (!tt) {
+        spin_unlock(&s_ptab_lock);
+        sched_irq_restore(fl);
+        return -ESRCH;
+    }
+    if (sig > 0 && tt->proc->state == 1) {
+        posix_proc_t *tp = tt->proc;
+        uint64_t bit = 1ull << (sig - 1);
+        spin_lock(&tp->lock);
+        uint64_t h = tp->sig_actions[sig - 1].sa_handler;
+        if (sig == SIGKILL || (h == SIG_DFL && posix_sig_default_fatal(sig) && !(tt->sig_mask & bit))) {
+            if (tp == p) kill_self = 1;
+            else kill_pid = tp->pid;
+        } else if (sig == SIGSTOP || h != SIG_IGN) {
+            tt->pending_sigs |= bit;
+            if (tt->sched_tid > 0 && (sig == SIGSTOP || !(tt->sig_mask & bit))) {
+                wake_stid = tt->sched_tid;
+            }
+        }
+        spin_unlock(&tp->lock);
+    }
+    spin_unlock(&s_ptab_lock);
+    sched_irq_restore(fl);
+
+    if (wake_stid > 0) sched_wake(wake_stid);
+    if (kill_pid > 0) {
+        (void)posix_kill_proc_immediate(kill_pid, 128 + sig, sig, 0);
+    }
+    if (kill_self) {
+        posix_term_self(p, sig);
+    }
+    return 0;
+}
+
+int64_t posix_sys_tkill(posix_proc_t *p, int tid, int sig) {
+    return posix_tgkill_common(p, 0, tid, sig, 0);
+}
+
+int64_t posix_sys_tgkill(posix_proc_t *p, int tgid, int tid, int sig) {
+    return posix_tgkill_common(p, tgid, tid, sig, 1);
+}
+
+void posix_deliver_pending_signals(posix_regs_t *regs) {
+    posix_thr_t *t = posix_cur_thr();
+    posix_proc_t *p = t ? t->proc : 0;
+    if (!t || !p || !regs || p->state != 1) return;
+
+    for (;;) {
+        uint64_t fl = sched_irq_save();
+        spin_lock(&p->lock);
+        uint64_t unmask = ~t->sig_mask | (1ull << (SIGKILL - 1)) | (1ull << (SIGSTOP - 1));
+        uint64_t avail = (t->pending_sigs | p->pending_sigs) & unmask;
+        if (!avail) {
+            spin_unlock(&p->lock);
+            sched_irq_restore(fl);
+            return;
+        }
+        int sig = __builtin_ctzll(avail) + 1;
+        uint64_t bit = 1ull << (sig - 1);
+        if (t->pending_sigs & bit) t->pending_sigs &= ~bit;
+        else                       p->pending_sigs &= ~bit;
+        posix_sigaction_t act = p->sig_actions[sig - 1];
+        spin_unlock(&p->lock);
+        sched_irq_restore(fl);
+
+        if (sig == SIGKILL) {
+            posix_term_self(p, SIGKILL);
+        }
+        if (act.sa_handler == SIG_IGN) {
+            continue;
+        }
+        if (act.sa_handler == SIG_DFL) {
+            if (posix_sig_default_fatal(sig)) {
+                posix_term_self(p, sig);
+            }
+            continue;
+        }
+
+        if (act.sa_handler >= VMM_USER_TOP) {
+            posix_term_self(p, SIGSEGV);
+        }
+
+        uint64_t sp = regs->rsp;
+        int on_altstack = 0;
+        if ((act.sa_flags & SA_ONSTACK) && !(t->altstack.ss_flags & SS_DISABLE) &&
+            t->altstack.ss_sp && t->altstack.ss_size >= sizeof(posix_sigframe_t)) {
+            uint64_t alt_lo = t->altstack.ss_sp;
+            uint64_t alt_hi = alt_lo + t->altstack.ss_size;
+            if (sp < alt_lo || sp >= alt_hi) {
+                sp = alt_hi;
+                on_altstack = 1;
+            }
+        }
+        if (!on_altstack) {
+            if (sp < 128ull + sizeof(posix_sigframe_t) + 16ull) {
+                posix_term_self(p, SIGSEGV);
+            }
+            sp -= 128ull; /* x86-64 red zone */
+        }
+
+        uint64_t uc_addr = (sp - sizeof(posix_ucontext_t) - sizeof(posix_siginfo_t)) & ~0xFull;
+        uint64_t frame_rsp = uc_addr - 8ull;
+        uint64_t info_addr = uc_addr + sizeof(posix_ucontext_t);
+
+        posix_sigframe_t frame;
+        memset(&frame, 0, sizeof(frame));
+        frame.pretcode = act.sa_restorer;
+
+        frame.uc.uc_flags = 0;
+        frame.uc.uc_link = 0;
+        frame.uc.uc_stack = t->altstack;
+        if (on_altstack) frame.uc.uc_stack.ss_flags |= SS_ONSTACK;
+
+        frame.uc.uc_mcontext.gregs[POSIX_REG_R8]      = regs->r8;
+        frame.uc.uc_mcontext.gregs[POSIX_REG_R9]      = regs->r9;
+        frame.uc.uc_mcontext.gregs[POSIX_REG_R10]     = regs->r10;
+        frame.uc.uc_mcontext.gregs[POSIX_REG_R11]     = regs->r11;
+        frame.uc.uc_mcontext.gregs[POSIX_REG_R12]     = regs->r12;
+        frame.uc.uc_mcontext.gregs[POSIX_REG_R13]     = regs->r13;
+        frame.uc.uc_mcontext.gregs[POSIX_REG_R14]     = regs->r14;
+        frame.uc.uc_mcontext.gregs[POSIX_REG_R15]     = regs->r15;
+        frame.uc.uc_mcontext.gregs[POSIX_REG_RDI]     = regs->rdi;
+        frame.uc.uc_mcontext.gregs[POSIX_REG_RSI]     = regs->rsi;
+        frame.uc.uc_mcontext.gregs[POSIX_REG_RBP]     = regs->rbp;
+        frame.uc.uc_mcontext.gregs[POSIX_REG_RBX]     = regs->rbx;
+        frame.uc.uc_mcontext.gregs[POSIX_REG_RDX]     = regs->rdx;
+        frame.uc.uc_mcontext.gregs[POSIX_REG_RAX]     = regs->rax;
+        frame.uc.uc_mcontext.gregs[POSIX_REG_RCX]     = regs->rcx;
+        frame.uc.uc_mcontext.gregs[POSIX_REG_RSP]     = regs->rsp;
+        frame.uc.uc_mcontext.gregs[POSIX_REG_RIP]     = regs->rip;
+        frame.uc.uc_mcontext.gregs[POSIX_REG_EFL]     = regs->rflags;
+        frame.uc.uc_mcontext.gregs[POSIX_REG_CSGSFS]  = (regs->cs & 0xFFFFull);
+        frame.uc.uc_mcontext.gregs[POSIX_REG_OLDMASK] = t->sig_mask;
+        frame.uc.uc_sigmask[0] = t->sig_mask;
+
+        frame.info.si_signo = sig;
+        frame.info.si_errno = 0;
+        frame.info.si_code  = 0;
+        frame.info.si_pid   = p->pid;
+        frame.info.si_uid   = (uint32_t)p->uid;
+
+        if (posix_ucopy_out(frame_rsp, &frame, sizeof(frame)) < 0) {
+            posix_term_self(p, SIGSEGV);
+        }
+
+        uint64_t new_mask = t->sig_mask | act.sa_mask;
+        if (!(act.sa_flags & SA_NODEFER)) new_mask |= bit;
+        new_mask &= ~((1ull << (SIGKILL - 1)) | (1ull << (SIGSTOP - 1)));
+        t->sig_mask = new_mask;
+
+        if (act.sa_flags & SA_RESETHAND) {
+            uint64_t rfl = sched_irq_save();
+            spin_lock(&p->lock);
+            memset(&p->sig_actions[sig - 1], 0, sizeof(p->sig_actions[sig - 1]));
+            spin_unlock(&p->lock);
+            sched_irq_restore(rfl);
+        }
+
+        regs->rip    = act.sa_handler;
+        regs->rsp    = frame_rsp;
+        regs->rdi    = (uint64_t)sig;
+        regs->rsi    = info_addr;
+        regs->rdx    = uc_addr;
+        regs->rax    = 0;
+        regs->rflags = (regs->rflags & ~0x500ull) | 0x202ull;
+        regs->cs     = 0x23;
+        regs->ss     = 0x1B;
+        return;
+    }
+}
+
+int64_t posix_sys_rt_sigreturn(posix_regs_t *regs) {
+    posix_thr_t *t = posix_cur_thr();
+    if (!t || !regs) return -ESRCH;
+
+    posix_ucontext_t uc;
+    size_t copy_sz = offsetof(posix_ucontext_t, uc_sigmask) + sizeof(uint64_t);
+    if (posix_ucopy_in(&uc, regs->rsp, copy_sz) < 0) {
+        return -EFAULT;
+    }
+
+    uint64_t restored_rip = uc.uc_mcontext.gregs[POSIX_REG_RIP];
+    uint64_t restored_rsp = uc.uc_mcontext.gregs[POSIX_REG_RSP];
+    if (restored_rip >= VMM_USER_TOP || restored_rsp >= VMM_USER_TOP) {
+        return -EFAULT;
+    }
+
+    regs->r8     = uc.uc_mcontext.gregs[POSIX_REG_R8];
+    regs->r9     = uc.uc_mcontext.gregs[POSIX_REG_R9];
+    regs->r10    = uc.uc_mcontext.gregs[POSIX_REG_R10];
+    regs->r11    = uc.uc_mcontext.gregs[POSIX_REG_R11];
+    regs->r12    = uc.uc_mcontext.gregs[POSIX_REG_R12];
+    regs->r13    = uc.uc_mcontext.gregs[POSIX_REG_R13];
+    regs->r14    = uc.uc_mcontext.gregs[POSIX_REG_R14];
+    regs->r15    = uc.uc_mcontext.gregs[POSIX_REG_R15];
+    regs->rdi    = uc.uc_mcontext.gregs[POSIX_REG_RDI];
+    regs->rsi    = uc.uc_mcontext.gregs[POSIX_REG_RSI];
+    regs->rbp    = uc.uc_mcontext.gregs[POSIX_REG_RBP];
+    regs->rbx    = uc.uc_mcontext.gregs[POSIX_REG_RBX];
+    regs->rdx    = uc.uc_mcontext.gregs[POSIX_REG_RDX];
+    regs->rax    = uc.uc_mcontext.gregs[POSIX_REG_RAX];
+    regs->rcx    = uc.uc_mcontext.gregs[POSIX_REG_RCX];
+    regs->rsp    = restored_rsp;
+    regs->rip    = restored_rip;
+    regs->rflags = (uc.uc_mcontext.gregs[POSIX_REG_EFL] & 0x254DD5ull) | 0x202ull;
+    regs->cs     = 0x23;
+    regs->ss     = 0x1B;
+
+    t->sig_mask = uc.uc_sigmask[0] & ~((1ull << (SIGKILL - 1)) | (1ull << (SIGSTOP - 1)));
+    return 0;
+}
+
 /* ---- futex() ---- */
 static void fwait_clear_tid(sched_tid_t tid) {
     if (tid <= 0) return;
@@ -1587,6 +2048,8 @@ int64_t posix_sys_futex(uint64_t uaddr, int op, uint32_t val,
 
         if (!was_woken && has_tmo && clock_ms() >= deadline)
             return -ETIMEDOUT;
+        if (!was_woken && posix_has_actionable_signal(posix_cur_thr(), p))
+            return -EINTR;
         return 0;
     }
 
@@ -1737,8 +2200,8 @@ void posix_oom_freeze_cb(int freeze) {
     }
 }
 
-int posix_oom_kill_cb(int pid) {
-    if (pid <= 1) return -1;
+static int posix_kill_proc_immediate(int pid, int exit_code, int term_sig, int reap_if_zombie) {
+    if (pid <= 1) return -ESRCH;
 
     uint64_t f = sched_irq_save();
     spin_lock(&s_ptab_lock);
@@ -1746,18 +2209,21 @@ int posix_oom_kill_cb(int pid) {
     if (!p || p->state == 0) {
         spin_unlock(&s_ptab_lock);
         sched_irq_restore(f);
-        return -1;
+        return -ESRCH;
     }
     if (p->state == 2) {
-        p->used = 0;
-        p->state = 0;
+        if (reap_if_zombie) {
+            p->used = 0;
+            p->state = 0;
+        }
         spin_unlock(&s_ptab_lock);
         sched_irq_restore(f);
         return 0;
     }
 
     p->state = 2; /* zombie / teardown claimed */
-    p->exit_code = -9;
+    p->exit_code = exit_code;
+    p->term_sig = term_sig;
     p->nthreads = 0;
 
     int wake_list[WAITQ_MAX * 2];
@@ -1766,10 +2232,7 @@ int posix_oom_kill_cb(int pid) {
     while ((w = waitq_pop(&p->wait_wq)) >= 0 && wn < WAITQ_MAX)
         wake_list[wn++] = w;
     posix_proc_t *par = pproc_find_locked(p->ppid);
-    if (par) {
-        while ((w = waitq_pop(&par->wait_wq)) >= 0 && wn < WAITQ_MAX * 2)
-            wake_list[wn++] = w;
-    }
+    posix_notify_parent_locked(par, wake_list, &wn, WAITQ_MAX * 2);
     int keep_zombie = (wn > 0) || (par != 0);
     spin_unlock(&s_ptab_lock);
     sched_irq_restore(f);
@@ -1812,6 +2275,10 @@ int posix_oom_kill_cb(int pid) {
 
     for (int i = 0; i < wn; i++) sched_wake(wake_list[i]);
     return 0;
+}
+
+int posix_oom_kill_cb(int pid) {
+    return (posix_kill_proc_immediate(pid, -9, SIGKILL, 1) == 0) ? 0 : -1;
 }
 
 int posix_fault_handler(int int_no, uint64_t err, uint64_t cr2, uint64_t rip) {

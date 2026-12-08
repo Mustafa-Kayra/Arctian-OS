@@ -11,6 +11,7 @@
 #include "tcp.h"
 #include "udp.h"
 #include "ipv4.h"
+#include "net.h"
 #include "clock.h"
 #include "percpu.h"
 #include "serial.h"
@@ -512,15 +513,36 @@ int64_t posix_sock_read(posix_file_t *f, uint8_t *buf, uint64_t len, int flags) 
             }
         }
         if (s->tcp_id < 0) return -ENOTCONN;
+        int empty_spins = 0;
         for (;;) {
-            uint16_t cap = (len > 65535u) ? 65535u : (uint16_t)len;
+            uint32_t cap = (len > 65536u) ? 65536u : (uint32_t)len;
             int n = tcp_receive(s->tcp_id, buf, cap);
             if (n > 0) return n;
             if (n < 0) return 0;
             int st = tcp_state(s->tcp_id);
             if (st == TCP_STATE_CLOSE_WAIT || st == TCP_STATE_CLOSED || st == TCP_STATE_TIME_WAIT)
                 return 0;
-            if (nb) return -EAGAIN;
+            if (nb) {
+                if (net_has_packet()) {
+                    ipv4_poll();
+                    n = tcp_receive(s->tcp_id, buf, cap);
+                    if (n > 0) return n;
+                    if (n < 0) return 0;
+                    st = tcp_state(s->tcp_id);
+                    if (st == TCP_STATE_CLOSE_WAIT || st == TCP_STATE_CLOSED || st == TCP_STATE_TIME_WAIT)
+                        return 0;
+                }
+                return -EAGAIN;
+            }
+            ipv4_poll();
+            if (net_has_packet() || tcp_rx_avail(s->tcp_id) > 0)
+                continue;
+            if (empty_spins < 2) {
+                empty_spins++;
+                sched_yield();
+                continue;
+            }
+            empty_spins = 0;
             sched_sleep_ms(1);
         }
     }
@@ -566,7 +588,7 @@ int64_t posix_sock_write(posix_file_t *f, const uint8_t *buf, uint64_t len, int 
         uint64_t off = 0;
         while (off < len) {
             uint64_t rem = len - off;
-            uint16_t ch = (rem > 32768u) ? 32768u : (uint16_t)rem;
+            uint32_t ch = (rem > 65536u) ? 65536u : (uint32_t)rem;
             if (!tcp_send(s->tcp_id, buf + off, ch))
                 return off ? (int64_t)off : -EPIPE;
             off += ch;
@@ -835,7 +857,7 @@ int64_t posix_sys_accept4(posix_proc_t *p, int fd, uint64_t addr_va, uint64_t le
                 }
             }
             if (nb) return -EAGAIN;
-            sched_sleep_ms(2);
+            sched_sleep_ms(1);
         }
     }
     return -ENOTSOCK;
@@ -1448,8 +1470,10 @@ int64_t posix_sys_getsockopt(posix_proc_t *p, int fd, int level, int optname,
             val = (f->kind == PFD_SOCK_INET) ? s_isocks[f->obj_id].so_reuseaddr : 0;
         } else if (optname == SO_KEEPALIVE) {
             val = (f->kind == PFD_SOCK_INET) ? s_isocks[f->obj_id].so_keepalive : 0;
-        } else if (optname == SO_SNDBUF || optname == SO_RCVBUF) {
-            val = 65536;
+        } else if (optname == SO_SNDBUF) {
+            val = (int)TCP_TXBUF_SIZE;
+        } else if (optname == SO_RCVBUF) {
+            val = (int)TCP_RXBUF_SIZE;
         }
     } else if (level == IPPROTO_TCP && optname == TCP_NODELAY) {
         val = (f->kind == PFD_SOCK_INET) ? s_isocks[f->obj_id].tcp_nodelay : 0;

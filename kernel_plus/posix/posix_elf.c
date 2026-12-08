@@ -92,9 +92,10 @@ typedef struct {
 } posix_elf_src_t;
 
 /* ---- Kernel RO ELF Sayfa Onbellegi (.text / .rodata paylasimi) ---- */
-#define ELF_CACHE_BUCKETS    4096u
+#define ELF_CACHE_BUCKETS    32768u
 #define ELF_CACHE_CHUNK      256u
-#define ELF_CACHE_MAX_CHUNKS 128u /* en fazla 32768 sayfa (~128 MB) */
+#define ELF_CACHE_MAX_CHUNKS 1024u /* en fazla 262144 sayfa (~1 GiB, RAM/3 ile sinirli) */
+#define ELF_CACHE_BATCH_CAP  32u
 
 typedef struct {
     uint64_t file_key;
@@ -106,13 +107,39 @@ typedef struct {
     uint8_t  used;
 } elf_cache_ent_t;
 
+typedef struct {
+    uint64_t file_off;
+    uint64_t phys;
+    uint32_t valid_bytes;
+} elf_cache_batch_item_t;
+
+typedef struct {
+    uint64_t start;
+    uint64_t end;
+} elf_wrange_t;
+
 static int32_t         *s_ec_buckets = 0;
 static elf_cache_ent_t *s_ec_chunks[ELF_CACHE_MAX_CHUNKS];
 static uint32_t         s_ec_num_chunks = 0;
 static int32_t          s_ec_free_head = -1;
 static uint32_t         s_ec_count = 0;
+static uint64_t         s_ec_max_entries = 0;
 static spinlock_t       s_ec_lock;
 static volatile uint32_t s_ec_reclaiming = 0;
+
+static inline uint64_t ec_max_entries(void) {
+    uint64_t cap = __atomic_load_n(&s_ec_max_entries, __ATOMIC_RELAXED);
+    if (cap == 0) {
+        vmm_meminfo_t mi;
+        vmm_mem_info(&mi);
+        cap = mi.frames_total / 3ull;
+        uint64_t hard_cap = (uint64_t)ELF_CACHE_MAX_CHUNKS * ELF_CACHE_CHUNK;
+        if (cap > hard_cap) cap = hard_cap;
+        if (cap == 0) cap = 1;
+        __atomic_store_n(&s_ec_max_entries, cap, __ATOMIC_RELAXED);
+    }
+    return cap;
+}
 
 static inline elf_cache_ent_t *ec_slot(int32_t idx) {
     if (idx < 0) return 0;
@@ -133,6 +160,9 @@ static inline uint32_t ec_hash(uint64_t key, uint64_t off) {
 
 static void elf_cache_invalidate_stale(uint64_t file_key, uint64_t file_size) {
     if (!file_key) return;
+    if (!__atomic_load_n(&s_ec_buckets, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&s_ec_count, __ATOMIC_RELAXED) == 0)
+        return;
     for (;;) {
         uint64_t frames[64];
         int fn = 0;
@@ -180,7 +210,9 @@ static void elf_cache_invalidate_stale(uint64_t file_key, uint64_t file_size) {
 
 static uint64_t elf_cache_lookup_ref(uint64_t file_key, uint64_t file_size,
                                      uint64_t file_off, uint32_t valid_bytes) {
-    if (!file_key) return 0;
+    if (!file_key || !__atomic_load_n(&s_ec_buckets, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&s_ec_count, __ATOMIC_RELAXED) == 0)
+        return 0;
     uint32_t b = ec_hash(file_key, file_off);
     uint64_t pa = 0;
     uint64_t fl = sched_irq_save();
@@ -204,16 +236,12 @@ static uint64_t elf_cache_lookup_ref(uint64_t file_key, uint64_t file_size,
     return pa;
 }
 
-static void elf_cache_insert(uint64_t file_key, uint64_t file_size,
-                             uint64_t file_off, uint32_t valid_bytes, uint64_t phys) {
-    if (!file_key || !phys) return;
+static void elf_cache_insert_batch(uint64_t file_key, uint64_t file_size,
+                                   const elf_cache_batch_item_t *items, uint32_t n_items) {
+    if (!file_key || !items || n_items == 0) return;
     if (vmm_oom_pressure() >= VMM_OOM_LOW) return;
 
-    vmm_meminfo_t mi;
-    vmm_mem_info(&mi);
-    uint64_t max_entries = mi.frames_total / 3ull;
-    if (max_entries > (uint64_t)ELF_CACHE_MAX_CHUNKS * ELF_CACHE_CHUNK)
-        max_entries = (uint64_t)ELF_CACHE_MAX_CHUNKS * ELF_CACHE_CHUNK;
+    uint64_t max_entries = ec_max_entries();
     if (__atomic_load_n(&s_ec_count, __ATOMIC_RELAXED) >= max_entries) return;
 
     if (!__atomic_load_n(&s_ec_buckets, __ATOMIC_ACQUIRE)) {
@@ -223,7 +251,7 @@ static void elf_cache_insert(uint64_t file_key, uint64_t file_size,
         uint64_t fl = sched_irq_save();
         spin_lock(&s_ec_lock);
         if (!s_ec_buckets) {
-            s_ec_buckets = nb;
+            __atomic_store_n(&s_ec_buckets, nb, __ATOMIC_RELEASE);
             nb = 0;
         }
         spin_unlock(&s_ec_lock);
@@ -231,7 +259,6 @@ static void elf_cache_insert(uint64_t file_key, uint64_t file_size,
         if (nb) kfree(nb);
     }
 
-    uint32_t b = ec_hash(file_key, file_off);
     uint64_t fl = sched_irq_save();
     spin_lock(&s_ec_lock);
     if (!s_ec_buckets) {
@@ -240,65 +267,57 @@ static void elf_cache_insert(uint64_t file_key, uint64_t file_size,
         return;
     }
 
-    int32_t cur = s_ec_buckets[b];
-    while (cur >= 0) {
-        elf_cache_ent_t *e = ec_slot(cur);
-        if (!e || !e->used) break;
-        if (e->file_key == file_key && e->file_size == file_size &&
-            e->file_off == file_off && e->valid_bytes == valid_bytes) {
-            spin_unlock(&s_ec_lock);
-            sched_irq_restore(fl);
-            return;
-        }
-        cur = e->next;
-    }
+    for (uint32_t k = 0; k < n_items; k++) {
+        uint64_t file_off = items[k].file_off;
+        uint64_t phys = items[k].phys;
+        uint32_t valid_bytes = items[k].valid_bytes;
+        if (!phys) continue;
+        if (s_ec_count >= max_entries) break;
 
-    if (s_ec_free_head < 0) {
-        uint32_t nc = s_ec_num_chunks;
-        if (nc >= ELF_CACHE_MAX_CHUNKS) {
+        if (s_ec_free_head < 0) {
+            uint32_t nc = s_ec_num_chunks;
+            if (nc >= ELF_CACHE_MAX_CHUNKS) break;
             spin_unlock(&s_ec_lock);
             sched_irq_restore(fl);
-            return;
-        }
-        spin_unlock(&s_ec_lock);
-        sched_irq_restore(fl);
-        elf_cache_ent_t *new_ch = (elf_cache_ent_t *)kmalloc(ELF_CACHE_CHUNK * sizeof(elf_cache_ent_t));
-        if (!new_ch) return;
-        memset(new_ch, 0, ELF_CACHE_CHUNK * sizeof(elf_cache_ent_t));
-        fl = sched_irq_save();
-        spin_lock(&s_ec_lock);
-        if (s_ec_num_chunks == nc && s_ec_num_chunks < ELF_CACHE_MAX_CHUNKS) {
-            uint32_t base = nc * ELF_CACHE_CHUNK;
-            s_ec_chunks[s_ec_num_chunks++] = new_ch;
-            for (int32_t j = (int32_t)ELF_CACHE_CHUNK - 1; j >= 0; j--) {
-                new_ch[j].next = s_ec_free_head;
-                s_ec_free_head = (int32_t)base + j;
-            }
-            new_ch = 0;
-        }
-        if (new_ch) {
-            spin_unlock(&s_ec_lock);
-            sched_irq_restore(fl);
-            kfree(new_ch);
+            elf_cache_ent_t *new_ch = (elf_cache_ent_t *)kmalloc(ELF_CACHE_CHUNK * sizeof(elf_cache_ent_t));
+            if (!new_ch) return;
+            memset(new_ch, 0, ELF_CACHE_CHUNK * sizeof(elf_cache_ent_t));
             fl = sched_irq_save();
             spin_lock(&s_ec_lock);
+            if (s_ec_num_chunks == nc && s_ec_num_chunks < ELF_CACHE_MAX_CHUNKS) {
+                uint32_t base = nc * ELF_CACHE_CHUNK;
+                s_ec_chunks[s_ec_num_chunks++] = new_ch;
+                for (int32_t j = (int32_t)ELF_CACHE_CHUNK - 1; j >= 0; j--) {
+                    new_ch[j].next = s_ec_free_head;
+                    s_ec_free_head = (int32_t)base + j;
+                }
+                new_ch = 0;
+            }
+            if (new_ch) {
+                spin_unlock(&s_ec_lock);
+                sched_irq_restore(fl);
+                kfree(new_ch);
+                fl = sched_irq_save();
+                spin_lock(&s_ec_lock);
+            }
+            if (s_ec_free_head < 0 || s_ec_count >= max_entries) break;
         }
-    }
 
-    if (s_ec_free_head >= 0) {
-        /* Cift eklemeyi onlemek icin kilidi yeniden aldiysak tekrar kontrol et */
-        cur = s_ec_buckets[b];
+        uint32_t b = ec_hash(file_key, file_off);
+        int32_t cur = s_ec_buckets[b];
+        int dup = 0;
         while (cur >= 0) {
             elf_cache_ent_t *e = ec_slot(cur);
             if (!e || !e->used) break;
             if (e->file_key == file_key && e->file_size == file_size &&
                 e->file_off == file_off && e->valid_bytes == valid_bytes) {
-                spin_unlock(&s_ec_lock);
-                sched_irq_restore(fl);
-                return;
+                dup = 1;
+                break;
             }
             cur = e->next;
         }
+        if (dup) continue;
+
         int32_t idx = s_ec_free_head;
         elf_cache_ent_t *ent = ec_slot(idx);
         if (ent) {
@@ -315,6 +334,7 @@ static void elf_cache_insert(uint64_t file_key, uint64_t file_size,
             vmm_frame_ref(phys);
         }
     }
+
     spin_unlock(&s_ec_lock);
     sched_irq_restore(fl);
 }
@@ -357,8 +377,15 @@ void posix_elf_cache_reclaim(void) {
 }
 
 static int ro_page_overlaps_writable(const uint8_t *ph_buf, uint16_t phnum,
-                                     uint16_t phentsize, uint64_t load_bias, uint64_t va) {
+                                     uint16_t phentsize, uint64_t load_bias, uint64_t va,
+                                     const elf_wrange_t *wr, int n_wr, int wr_overflow) {
     uint64_t va_end = va + PAGE_SZ;
+    if (!wr_overflow) {
+        for (int j = 0; j < n_wr; j++) {
+            if (va < wr[j].end && va_end > wr[j].start) return 1;
+        }
+        return 0;
+    }
     for (uint16_t j = 0; j < phnum; j++) {
         elf64_phdr_t oph;
         memcpy(&oph, ph_buf + (uint64_t)j * phentsize, sizeof(oph));
@@ -470,6 +497,23 @@ static int elf_map_image(posix_proc_t *p, const posix_elf_src_t *src,
 
     if (has_interp_out) *has_interp_out = 0;
 
+    elf_wrange_t wranges[16];
+    int n_wr = 0;
+    int wr_overflow = 0;
+    for (uint16_t i = 0; i < eh.e_phnum; i++) {
+        elf64_phdr_t oph;
+        memcpy(&oph, ph_buf + (uint64_t)i * eh.e_phentsize, sizeof(oph));
+        if (oph.p_type != PT_LOAD || oph.p_memsz == 0 || !(oph.p_flags & PF_W)) continue;
+        if (n_wr < 16) {
+            wranges[n_wr].start = (load_bias + oph.p_vaddr) & PAGE_MASK;
+            wranges[n_wr].end = PAGE_UP(load_bias + oph.p_vaddr + oph.p_memsz);
+            n_wr++;
+        } else {
+            wr_overflow = 1;
+            break;
+        }
+    }
+
     for (uint16_t i = 0; i < eh.e_phnum; i++) {
         elf64_phdr_t ph;
         memcpy(&ph, ph_buf + (uint64_t)i * eh.e_phentsize, sizeof(ph));
@@ -540,7 +584,8 @@ static int elf_map_image(posix_proc_t *p, const posix_elf_src_t *src,
                 int page_cacheable = seg_ro_cacheable &&
                                      (seg_off < ph.p_filesz) &&
                                      !ro_page_overlaps_writable(ph_buf, eh.e_phnum,
-                                                                eh.e_phentsize, load_bias, va);
+                                                                eh.e_phentsize, load_bias, va,
+                                                                wranges, n_wr, wr_overflow);
                 if (page_cacheable) {
                     uint64_t avail = ph.p_filesz - seg_off;
                     uint32_t vbytes = (avail >= PAGE_SZ) ? (uint32_t)PAGE_SZ : (uint32_t)avail;
@@ -575,6 +620,8 @@ static int elf_map_image(posix_proc_t *p, const posix_elf_src_t *src,
         /* PT_LOAD dosya icerigini bounce tamponu ile parcali olarak sayfalara akisli yaz.
          * Tum sayfalar RO onbellekten geldiyse disk okumasi tamamen atlanir. */
         if (!all_cached) {
+            elf_cache_batch_item_t batch[ELF_CACHE_BATCH_CAP];
+            uint32_t batch_n = 0;
             uint64_t done = 0;
             while (done < ph.p_filesz) {
                 uint64_t chunk = ph.p_filesz - done;
@@ -592,9 +639,16 @@ static int elf_map_image(posix_proc_t *p, const posix_elf_src_t *src,
                         if (vmm_frame_refcount(pa) == 1u) {
                             memcpy((void *)(uintptr_t)pa, bounce + off_in, p_len);
                             if (!ro_page_overlaps_writable(ph_buf, eh.e_phnum,
-                                                           eh.e_phentsize, load_bias, p_va)) {
-                                elf_cache_insert(cache_file_key, src->size,
-                                                 ph.p_offset + done + off_in, p_len, pa);
+                                                           eh.e_phentsize, load_bias, p_va,
+                                                           wranges, n_wr, wr_overflow)) {
+                                batch[batch_n].file_off = ph.p_offset + done + off_in;
+                                batch[batch_n].phys = pa;
+                                batch[batch_n].valid_bytes = p_len;
+                                batch_n++;
+                                if (batch_n == ELF_CACHE_BATCH_CAP) {
+                                    elf_cache_insert_batch(cache_file_key, src->size, batch, batch_n);
+                                    batch_n = 0;
+                                }
                             }
                         }
                     }
@@ -606,6 +660,9 @@ static int elf_map_image(posix_proc_t *p, const posix_elf_src_t *src,
                     }
                 }
                 done += chunk;
+            }
+            if (rc == 0 && batch_n > 0) {
+                elf_cache_insert_batch(cache_file_key, src->size, batch, batch_n);
             }
         }
         if (rc < 0) break;

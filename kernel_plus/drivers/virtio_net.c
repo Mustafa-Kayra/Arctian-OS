@@ -42,7 +42,7 @@
 #define VNET_MAX_BUFS   128u
 #define VNET_BUF_STRIDE 2048u
 #define VNET_HDR_STRIDE 16u
-#define VNET_RX_BATCH   32u
+#define VNET_RX_BATCH   64u
 
 typedef struct __attribute__((packed)) {
     uint32_t device_feature_select;
