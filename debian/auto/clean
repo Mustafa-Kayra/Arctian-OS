@@ -1,0 +1,5 @@
+#!/bin/sh
+set -e
+
+lb clean noauto "${@}"
+rm -f config/build build.log binary.iso

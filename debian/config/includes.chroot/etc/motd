@@ -1,0 +1,8 @@
+Arctian OS 1.5-linux
+Linux kernel + Debian Stable tabanlı Arctian dağıtımı.
+
+Bu canlı ortam migrasyon A1 aşaması çıktısıdır: çalışan Linux altyapısı
+(kernel, systemd, NetworkManager, APT). Arctian Liquid Glass masaüstü
+A2+ aşamalarında eklenir — bilinçli olarak henüz GUI yoktur.
+
+Migrasyon belgeleri: /usr/share/doc/arctian-migration/

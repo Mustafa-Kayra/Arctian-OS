@@ -1,0 +1,29 @@
+#!/bin/sh
+# Arctian OS Linux — live-build konfigürasyonu (Debian Stable / amd64)
+# Tek doğruluk kaynağı: docs/migration/YOL-HARITASI.md (A1 aşaması)
+set -e
+
+# Deterministik konfigürasyon: lb config eski değerleri korur; üretilmiş
+# dosyaları kaldırarak her zaman auto/config'den taze üret.
+rm -f config/common config/bootstrap config/chroot config/binary config/source
+
+lb config noauto \
+	--mode debian \
+	--distribution trixie \
+	--architecture amd64 \
+	--archive-areas "main contrib non-free non-free-firmware" \
+	--binary-images iso-hybrid \
+	--bootloaders "grub-pc grub-efi" \
+	--iso-volume "ArctianOS-amd64" \
+	--iso-application "Arctian OS" \
+	--iso-publisher "Arctian OS Project; https://github.com/Mustafa-Kayra/Arctian-OS" \
+	--mirror-bootstrap "http://deb.debian.org/debian" \
+	--mirror-chroot "http://deb.debian.org/debian" \
+	--mirror-binary "http://deb.debian.org/debian" \
+	--mirror-chroot-security "http://deb.debian.org/debian-security" \
+	--mirror-binary-security "http://deb.debian.org/debian-security" \
+	--security true \
+	--updates false \
+	--backports false \
+	--bootappend-live "boot=live components hostname=arctian username=arctian console=ttyS0,115200 console=tty0" \
+	"${@}"

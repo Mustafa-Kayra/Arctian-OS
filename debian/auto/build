@@ -1,0 +1,5 @@
+#!/bin/sh
+# lb build sarmalayıcı: log kaydı + başarısızlıkta ISO üretilmediğini gösterir
+set -e
+
+lb build noauto "${@}" 2>&1 | tee build.log
