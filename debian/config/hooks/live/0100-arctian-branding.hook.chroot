@@ -6,8 +6,8 @@ set -e
 VERSION="1.5-linux"
 CODEBASE="trixie"
 
-# --- /etc/os-release ve /usr/lib/os-release ---
-cat > /etc/os-release <<EOF
+# --- /usr/lib/os-release (kanonik; /etc/os-release trixie'de buna symlink'tir) ---
+cat > /usr/lib/os-release <<EOF
 PRETTY_NAME="Arctian OS ${VERSION} (Debian GNU/Linux ${CODEBASE})"
 NAME="Arctian OS"
 VERSION="${VERSION}"
@@ -19,7 +19,12 @@ HOME_URL="https://github.com/Mustafa-Kayra/Arctian-OS"
 SUPPORT_URL="https://github.com/Mustafa-Kayra/Arctian-OS"
 BUG_REPORT_URL="https://github.com/Mustafa-Kayra/Arctian-OS/issues"
 EOF
-cp /etc/os-release /usr/lib/os-release
+
+# /etc/os-release bağlantısını koru; yoksa yeniden kur.
+if [ ! -L /etc/os-release ]; then
+	rm -f /etc/os-release
+	ln -s ../usr/lib/os-release /etc/os-release
+fi
 
 # --- locale: Türkçe UTF-8 üretilir, varsayılan C.UTF-8 (GUI aşamasında tr_TR) ---
 sed -i 's/^# *tr_TR.UTF-8 UTF-8/tr_TR.UTF-8 UTF-8/' /etc/locale.gen

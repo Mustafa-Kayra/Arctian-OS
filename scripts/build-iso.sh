@@ -45,7 +45,7 @@ done
 sudo lb clean || true
 
 echo "[4/6] ISO derleniyor (debootstrap + chroot + squashfs; 10-25 dk sürebilir)..."
-sudo lb build
+sudo bash auto/build
 
 echo "[5/6] Çıktı doğrulanıyor..."
 ISO_SRC=""
