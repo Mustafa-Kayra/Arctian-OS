@@ -3051,14 +3051,15 @@ static void ext_timer_cb(lv_timer_t *t) {
         g_ext_timer = 0;
         g_ext_job = -1;
         if (g_pipe.active) {
-            /* boru hattı yakalama modu: çıktı g_cap'te; aşamaları sürdür */
-            sh_stage_capture_done();
+            /* durum mesajı önce: boru hattı aşamaları sonra akar */
+            g_cap_on = 0;
             if (rc == 127) term_puts("Komut bulunamadi\n");
             else if (rc != 0) {
                 term_putc('('); term_put_uint((uint32_t)rc);
                 term_puts(" donus kodu)\n");
             }
             term_flush();
+            sh_stage_capture_done();
         } else {
             if (rc == 127) {
                 term_puts("Komut bulunamadi\n");
@@ -3152,8 +3153,11 @@ static void sh_stage_run(asi_t *asi) {
 
         if (g_pipe.capture) {
             g_cap_on = 0;
+            /* sh_stage_capture_done kalan aşamaları (özyinelemeli) sürdürür;
+             * bu çerçeve burada kapanmalı, aksi hâlde aynı aşama yeniden
+             * çalışır ve yönlendirme hedefleri ezilir. */
             sh_stage_capture_done();
-            continue;
+            return;
         }
 
         g_pipe.s++;

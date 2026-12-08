@@ -1150,7 +1150,7 @@ static int px_spawn_capture_poll(void (*on_data)(const char *, uint32_t, void *)
         }
     }
 
-    if (s_cap.done) {
+    if (s_cap.done && s_cap.out_fd >= 0) {
         /* Çocuk bitti: yazıcılar kapandığında read 0 döner. Torun süreç
          * boruyu tutuyorsa (nadir) 30 yoklama (~3 sn) sonra kapatalım. */
         n = read(s_cap.out_fd, tmp, sizeof(tmp));
@@ -1158,30 +1158,29 @@ static int px_spawn_capture_poll(void (*on_data)(const char *, uint32_t, void *)
         if (n == 0 || ++s_cap.eof_polls > 30) {
             close(s_cap.out_fd);
             s_cap.out_fd = -1;
-            s_cap.active = 0;
-            if (exit_code) *exit_code = s_cap.exit_code;
         }
     }
 
-    /* Halkadaki bekleyen baytları çağırana aktar (bitmiş veya sürüyor). */
-    if (on_data) {
+    /* Halkayı TAMAMEN boşalt — bitmiş işlerde kuyruk kaybı olmasın. */
+    while (s_cap.tail != s_cap.head) {
         size_t avail = (s_cap.head + CAP_RING - s_cap.tail) % CAP_RING;
-        if (avail > sizeof(tmp)) avail = sizeof(tmp);
-        size_t got = 0;
-        while (got < avail) {
-            size_t contig = (s_cap.tail <= s_cap.head)
-                            ? (s_cap.head - s_cap.tail)
-                            : (CAP_RING - s_cap.tail);
-            if (contig > avail - got) contig = avail - got;
-            if (contig == 0) break;
-            memcpy(tmp, s_cap.ring + s_cap.tail, contig);
-            s_cap.tail = (s_cap.tail + contig) % CAP_RING;
-            on_data(tmp, (uint32_t)contig, user);
-            got += contig;
-        }
+        size_t contig = (s_cap.tail < s_cap.head)
+                        ? (s_cap.head - s_cap.tail)
+                        : (CAP_RING - s_cap.tail);
+        if (contig > avail) contig = avail;
+        if (contig > sizeof(tmp)) contig = sizeof(tmp);
+        if (contig == 0) break;
+        memcpy(tmp, s_cap.ring + s_cap.tail, contig);
+        s_cap.tail = (s_cap.tail + contig) % CAP_RING;
+        if (on_data) on_data(tmp, (uint32_t)contig, user);
     }
 
-    if (!s_cap.active) return 1;   /* iş bitti + halka boşaltıldı */
+    if (s_cap.done && s_cap.out_fd < 0) {
+        /* iş bitti + boru kapandı + halka boş */
+        s_cap.active = 0;
+        if (exit_code) *exit_code = s_cap.exit_code;
+        return 1;
+    }
     return 0;
 }
 
