@@ -13,9 +13,10 @@ RuntimeDirectory=arctian-wayland
 RuntimeDirectoryMode=0755
 ExecStartPre=/usr/bin/mkdir -p /var/lib/arctian-desktop
 ExecStart=/usr/bin/arctian-desktop
-# Wayland soketi 0660 root:root doğar; oturum istemcileri erişebilsin.
-# (A5'te logind/oturum sahipliğine taşınacak.)
-ExecStartPost=/bin/sh -c 'for i in $(seq 1 50); do [ -S /run/arctian-wayland/wayland-0 ] && chmod 0777 /run/arctian-wayland/wayland-0 /run/arctian-wayland && break; sleep 0.1; done'
+# Wayland soketi 0660 root:root doğar; istemciler yazabilsin diye yalnız
+# soketin izni açılır (dizin root'a ait ve yazılabilir kalmaz — soket
+# değiştirme saldırısına kapalı). A5'te logind oturum sahipliğine geçer.
+ExecStartPost=/bin/sh -c 'for i in $(seq 1 50); do [ -S /run/arctian-wayland/wayland-0 ] && chmod 0666 /run/arctian-wayland/wayland-0 && break; sleep 0.1; done'
 Restart=on-failure
 RestartSec=3
 

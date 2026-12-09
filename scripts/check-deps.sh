@@ -38,11 +38,24 @@ fi
 if ! pkg-config --exists libdrm 2>/dev/null; then
 	MISSING+=("libdrm-dev")
 fi
+# A3: compositor derlemesi
+if ! pkg-config --exists wayland-server 2>/dev/null; then
+	MISSING+=("libwayland-dev")
+fi
+if ! command -v wayland-scanner >/dev/null 2>&1; then
+	MISSING+=("libwayland-bin")
+fi
+if ! pkg-config --exists xkbcommon 2>/dev/null; then
+	MISSING+=("libxkbcommon-dev")
+fi
+if ! pkg-config --variable=pkgdatadir wayland-protocols >/dev/null 2>&1; then
+	MISSING+=("wayland-protocols")
+fi
 
 if [[ ${#MISSING[@]} -gt 0 ]]; then
 	echo "Eksik bağımlılıklar:" >&2
 	printf '  - %s\n' "${MISSING[@]}" >&2
-	echo "Kurulum: sudo apt install live-build xorriso debootstrap debian-archive-keyring build-essential pkg-config libsdl2-dev libdrm-dev" >&2
+	echo "Kurulum: sudo apt install live-build xorriso debootstrap debian-archive-keyring build-essential pkg-config libsdl2-dev libdrm-dev libwayland-dev libwayland-bin libxkbcommon-dev wayland-protocols" >&2
 	exit 1
 fi
 

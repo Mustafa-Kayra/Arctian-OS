@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -60,6 +61,8 @@ typedef struct wlbuf {
     uint8_t *addr;
     int w, h, stride;
     uint32_t format;
+    int pins;                /* snapshot/blit sırasında canlı tutma */
+    int dead;                /* istemci bıraktı; pins 0 olunca serbest */
 } wlbuf_t;
 
 /* ---- shm pool ----
@@ -153,22 +156,49 @@ static uint32_t next_serial(void) { return ++s_serial; }
 
 /* ================= WL thread: protokol ================= */
 
+static void buf_release_mem(wlbuf_t *b) {
+    if (!b) return;
+    pool_unref(b->pool);
+    free(b);
+}
+
 static void buf_destroy_res(struct wl_resource *res) {
     wlbuf_t *b = wl_resource_get_user_data(res);
     if (!b) return;
+    b->res = NULL;
     /* compositor hâlâ bu buffer'ı gösteriyorsa işaretçiyi bırak */
     SDL_LockMutex(s_mu);
     for (wlsurf_t *s = s_surfs; s; s = s->next)
         if (s->cur == b) s->cur = NULL;
+    b->dead = 1;
+    int free_now = (b->pins == 0);
     SDL_UnlockMutex(s_mu);
-    pool_unref(b->pool);
-    free(b);
+    if (free_now) buf_release_mem(b);
+}
+
+/* Snapshot alınan buffer'ı serbest bırakır (pin düşür). */
+static void buf_unpin(wlbuf_t *b) {
+    if (!b) return;
+    SDL_LockMutex(s_mu);
+    if (b->pins > 0) b->pins--;
+    int free_now = (b->dead && b->pins == 0);
+    SDL_UnlockMutex(s_mu);
+    if (free_now) buf_release_mem(b);
 }
 
 static void pool_destroy_res(struct wl_resource *res) {
     wlpool_t *p = wl_resource_get_user_data(res);
     if (p) pool_unref(p);
 }
+
+static void buffer_destroy_req(struct wl_client *cl, struct wl_resource *res) {
+    (void)cl;
+    wl_resource_destroy(res);
+}
+
+static const struct wl_buffer_interface buffer_if = {
+    .destroy = buffer_destroy_req,
+};
 
 static void shm_pool_create_buffer(struct wl_client *cl,
                                    struct wl_resource *pool_res, uint32_t id,
@@ -190,7 +220,7 @@ static void shm_pool_create_buffer(struct wl_client *cl,
     b->pool = p;
     p->refs++;
     b->w = width; b->h = height; b->stride = stride; b->format = format;
-    wl_resource_set_implementation(b->res, NULL, b, buf_destroy_res);
+    wl_resource_set_implementation(b->res, &buffer_if, b, buf_destroy_res);
 }
 
 static void pool_destroy_req(struct wl_client *cl, struct wl_resource *res) {
@@ -198,7 +228,17 @@ static void pool_destroy_req(struct wl_client *cl, struct wl_resource *res) {
 }
 
 static void pool_resize(struct wl_client *c, struct wl_resource *r, int32_t size) {
-    (void)c; (void)r; (void)size;  /* v1: resize desteklenmiyor */
+    (void)c;
+    wlpool_t *p = wl_resource_get_user_data(r);
+    if (!p || size <= 0 || (size_t)size <= p->size) return;
+    /* Yeniden eşle: istemci büyüttüğü alanda buffer yaratabilsin. */
+    void *m = mremap(p->map, p->size, (size_t)size, MREMAP_MAYMOVE);
+    if (m == MAP_FAILED) {
+        wl_resource_post_no_memory(r);
+        return;
+    }
+    p->map = m;
+    p->size = (size_t)size;
 }
 
 static const struct wl_shm_pool_interface shm_pool_if = {
@@ -210,6 +250,15 @@ static const struct wl_shm_pool_interface shm_pool_if = {
 static void shm_create_pool(struct wl_client *cl, struct wl_resource *res,
                             uint32_t id, int32_t fd, int32_t size) {
     if (size <= 0) { close(fd); wl_resource_post_no_memory(res); return; }
+    /* İstemci beyan edilen boyuttan kısa bir fd verebilir: mmap başarılı
+     * olsa da erişim SIGBUS üretir. Gerçek dosya boyutunu doğrula. */
+    struct stat st;
+    if (fstat(fd, &st) || st.st_size < (off_t)size) {
+        close(fd);
+        wl_resource_post_error(res, WL_SHM_ERROR_INVALID_FD,
+                               "pool boyutu fd boyutunu asiyor");
+        return;
+    }
     wlpool_t *p = calloc(1, sizeof *p);
     if (!p) { close(fd); wl_resource_post_no_memory(res); return; }
     p->map = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -295,7 +344,13 @@ static void surface_set_bs(struct wl_client *c, struct wl_resource *r, int32_t s
 static void surface_damage_buffer(struct wl_client *c, struct wl_resource *r, int32_t a, int32_t b, int32_t d, int32_t e) { (void)c; (void)r; (void)a; (void)b; (void)d; (void)e; }
 static void surface_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y) { (void)c; (void)r; (void)x; (void)y; }
 
+static void surface_destroy_req(struct wl_client *cl, struct wl_resource *res) {
+    (void)cl;
+    wl_resource_destroy(res);
+}
+
 static const struct wl_surface_interface surface_if = {
+    .destroy = surface_destroy_req,
     .attach = surface_attach,
     .damage = surface_damage,
     .frame = surface_frame,
@@ -324,10 +379,29 @@ static void compositor_create_surface(struct wl_client *cl, struct wl_resource *
     SDL_UnlockMutex(s_mu);
 }
 
+static void region_destroy_req(struct wl_client *cl, struct wl_resource *res) {
+    (void)cl;
+    wl_resource_destroy(res);
+}
+static void region_add(struct wl_client *cl, struct wl_resource *res,
+                       int32_t x, int32_t y, int32_t w, int32_t h) {
+    (void)cl; (void)res; (void)x; (void)y; (void)w; (void)h;
+}
+static void region_subtract(struct wl_client *cl, struct wl_resource *res,
+                            int32_t x, int32_t y, int32_t w, int32_t h) {
+    (void)cl; (void)res; (void)x; (void)y; (void)w; (void)h;
+}
+
+static const struct wl_region_interface region_if = {
+    .destroy = region_destroy_req,
+    .add = region_add,
+    .subtract = region_subtract,
+};
+
 static void compositor_create_region(struct wl_client *cl, struct wl_resource *res,
                                      uint32_t id) {
     struct wl_resource *r = wl_resource_create(cl, &wl_region_interface, 1, id);
-    if (r) wl_resource_set_implementation(r, NULL, NULL, NULL);
+    if (r) wl_resource_set_implementation(r, &region_if, NULL, NULL);
 }
 
 static const struct wl_compositor_interface compositor_if = {
@@ -469,19 +543,43 @@ static const struct wl_output_interface output_if = {
 
 /* ---- wl_seat ---- */
 
+static void ptr_set_cursor(struct wl_client *cl, struct wl_resource *res,
+                           uint32_t serial, struct wl_resource *surface,
+                           int32_t hx, int32_t hy) {
+    (void)cl; (void)res; (void)serial; (void)surface; (void)hx; (void)hy;
+}
+static void ptr_release_req(struct wl_client *cl, struct wl_resource *res) {
+    (void)cl;
+    wl_resource_destroy(res);
+}
+
+static const struct wl_pointer_interface pointer_if = {
+    .set_cursor = ptr_set_cursor,
+    .release = ptr_release_req,
+};
+
 static void seat_get_pointer(struct wl_client *cl, struct wl_resource *res,
                              uint32_t id) {
     wlclient_t *c = wl_resource_get_user_data(res);
     c->pointer = wl_resource_create(cl, &wl_pointer_interface, 5, id);
-    if (c->pointer) wl_resource_set_user_data(c->pointer, c);
+    if (c->pointer) wl_resource_set_implementation(c->pointer, &pointer_if, c, NULL);
 }
+
+static void kbd_release_req(struct wl_client *cl, struct wl_resource *res) {
+    (void)cl;
+    wl_resource_destroy(res);
+}
+
+static const struct wl_keyboard_interface keyboard_if = {
+    .release = kbd_release_req,
+};
 
 static void seat_get_keyboard(struct wl_client *cl, struct wl_resource *res,
                               uint32_t id) {
     wlclient_t *c = wl_resource_get_user_data(res);
     c->keyboard = wl_resource_create(cl, &wl_keyboard_interface, 8, id);
     if (!c->keyboard) return;
-    wl_resource_set_user_data(c->keyboard, c);
+    wl_resource_set_implementation(c->keyboard, &keyboard_if, c, NULL);
     if (s_xkb_keymap_str) {
         size_t ks_len = strlen(s_xkb_keymap_str) + 1;
         int kfd = memfd_create("arctian-keymap", 0);
@@ -607,6 +705,9 @@ static void keyboard_focus(wlsurf_t *s) {
                                    s_last_focus->surface);
     }
     s_last_focus = s;
+    SDL_LockMutex(s_mu);
+    s_focus = s;
+    SDL_UnlockMutex(s_mu);
     if (!s) return;
     wlclient_t *c = client_of(s->client);
     if (!c || !c->keyboard) return;
@@ -639,6 +740,7 @@ static void run_cmd(cmd_t *cm) {
             fprintf(stderr, "[wlserver] release: surf=%p frame_cb=%p\n",
                     (void *)s, s ? (void *)s->frame_cb : NULL);
         }
+        buf_unpin(b);
         if (s && s->frame_cb) {
             wl_callback_send_done(s->frame_cb, next_serial());
             wl_resource_destroy(s->frame_cb);
@@ -690,7 +792,9 @@ static void run_cmd(cmd_t *cm) {
         if (!s || s->closed) break;
         wlclient_t *cl = client_of(s->client);
         if (!cl || !cl->pointer) break;
-        wl_pointer_send_motion(cl->pointer, next_serial(), cm->a2, cm->a3);
+        wl_pointer_send_motion(cl->pointer, next_serial(),
+                               wl_fixed_from_int(cm->a2),
+                               wl_fixed_from_int(cm->a3));
         wl_pointer_send_frame(cl->pointer);
         break;
     }
@@ -735,14 +839,14 @@ static int wake_read(int fd, uint32_t mask, void *data) {
     return 0;
 }
 
-static void *loop_main(void *arg) {
+static int loop_main(void *arg) {
     (void)arg;
     while (s_run) {
         wl_event_loop_dispatch(s_loop, 50);
         wl_display_flush_clients(s_disp);
         drain_cmds();
     }
-    return NULL;
+    return 0;
 }
 
 /* ================= dış arayüz ================= */
@@ -852,6 +956,7 @@ int wlsrv_snapshot(wlsrv_info_t *arr, int max) {
         arr[n].data     = s->cur->addr;
         arr[n].stride   = s->cur->stride;
         arr[n].dirty    = atomic_load(&s->dirty) ? 1 : 0;
+        s->cur->pins++;
         arr[n].cookie   = s->cur;
         n++;
     }
@@ -859,7 +964,7 @@ int wlsrv_snapshot(wlsrv_info_t *arr, int max) {
     return n;
 }
 
-void wlsrv_forget(int id) {
+void wlsrv_forget(intptr_t id) {
     SDL_LockMutex(s_mu);
     wlsurf_t **pp = &s_surfs;
     while (*pp && (intptr_t)(*pp) != id) pp = &(*pp)->next;
@@ -875,7 +980,7 @@ void wlsrv_forget(int id) {
     }
 }
 
-void wlsrv_present(int id, void *cookie) {
+void wlsrv_present(intptr_t id, void *cookie) {
     SDL_LockMutex(s_mu);
     for (wlsurf_t *s = s_surfs; s; s = s->next)
         if ((intptr_t)s == id) { atomic_store(&s->dirty, 0); break; }
@@ -883,7 +988,12 @@ void wlsrv_present(int id, void *cookie) {
     post_cmd(CMD_RELEASE, cookie, 0, 0);
 }
 
-void wlsrv_focus(int id) {
+/* Snapshot'ı alınmış ama blit edilmemiş buffer'ları bırak (pump hatası). */
+void wlsrv_unpin(void *cookie) {
+    buf_unpin((wlbuf_t *)cookie);
+}
+
+void wlsrv_focus(intptr_t id) {
     SDL_LockMutex(s_mu);
     wlsurf_t *s = NULL;
     for (wlsurf_t *it = s_surfs; it; it = it->next)
@@ -899,7 +1009,7 @@ intptr_t wlsrv_focused_id(void) {
     return s ? (intptr_t)s : 0;
 }
 
-void wlserver_close_surface(int id) {
+void wlserver_close_surface(intptr_t id) {
     SDL_LockMutex(s_mu);
     wlsurf_t *s = NULL;
     for (wlsurf_t *it = s_surfs; it; it = it->next)
@@ -940,7 +1050,7 @@ static void ptr_enter_leave_locked(wlsurf_t *old, wlsurf_t *nw, int x, int y) {
 
 /* pump'ın bildirdiği fare konumu; hangi yüzeyin altında olduğunu
  * LVGL tarafı hesaplayıp verir (id = 0 -> masaüstü). */
-void wlsrv_pointer_position(int id, int x, int y) {
+void wlsrv_pointer_position(intptr_t id, int x, int y) {
     SDL_LockMutex(s_mu);
     wlsurf_t *nw = NULL;
     for (wlsurf_t *it = s_surfs; it; it = it->next)

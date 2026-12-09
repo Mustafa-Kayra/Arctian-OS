@@ -30,6 +30,22 @@ static wlwin_t *s_wins;
 static int s_prev_pressed;
 static uint32_t s_prev_btn;
 
+/* LVGL tarafından (X düğmesi vb.) silinen pencereleri temizle. */
+static void reap_dead_windows(void) {
+    wlwin_t **pp = &s_wins;
+    while (*pp) {
+        wlwin_t *w = *pp;
+        if (w->win && !lv_obj_is_valid(w->win)) {
+            *pp = w->next;
+            wlserver_close_surface(w->id);
+            free(w->cvbuf);
+            free(w);
+            continue;
+        }
+        pp = &w->next;
+    }
+}
+
 static wlwin_t *ww_find(intptr_t id) {
     for (wlwin_t *w = s_wins; w; w = w->next)
         if (w->id == id) return w;
@@ -87,22 +103,47 @@ static wlwin_t *win_create(intptr_t id, const char *title, int w, int h) {
     return w2;
 }
 
+/* Canvas'ı istemci buffer boyutuna göre yeniden kurar. */
+static int win_resize_canvas(wlwin_t *w, int cw, int ch) {
+    int sw, sh;
+    clamp_size(cw, ch, &sw, &sh);
+    uint32_t *nb = realloc(w->cvbuf, (size_t)sw * sh * 4);
+    if (!nb) return -1;
+    memset(nb, 0, (size_t)sw * sh * 4);
+    w->cvbuf = nb;
+    w->w = sw;
+    w->h = sh;
+    lv_canvas_set_buffer(w->canvas, w->cvbuf, sw, sh, LV_COLOR_FORMAT_XRGB8888);
+    int tbh = dpi_px(36);
+    lv_obj_set_size(w->win, sw + 2, sh + tbh + 2);
+    lv_obj_set_pos(w->canvas, 1, tbh + 1);
+    return 0;
+}
+
 static void win_blit(wlwin_t *w, wlsrv_info_t *inf) {
-    if (inf->w != w->w || inf->h != w->h || !inf->data || !w->cvbuf) {
-        fprintf(stderr, "[wlshell] blit atlandı: inf %dx%d/%d win %dx%d data=%p cv=%p\n",
-                inf->w, inf->h, inf->stride, w->w, w->h, inf->data,
-                (void *)w->cvbuf);
-        return;
+    if (!inf->data || !w->cvbuf) return;
+    if (inf->stride < inf->w * 4) return;
+    if (inf->w != w->w || inf->h != w->h) {
+        if (win_resize_canvas(w, inf->w, inf->h) != 0) return;
     }
-    if (inf->stride < inf->w * 4) {
-        fprintf(stderr, "[wlshell] bozuk stride: %d\n", inf->stride);
-        return;
-    }
+    /* istemci kırpılmışsa yalnız sığan bölümü kopyala */
+    int cw = w->w < inf->w ? w->w : inf->w;
+    int ch = w->h < inf->h ? w->h : inf->h;
     const uint8_t *src = inf->data;
     uint8_t *dst = (uint8_t *)w->cvbuf;
-    for (int y = 0; y < w->h; y++)
+    for (int y = 0; y < ch; y++)
         memcpy(dst + (size_t)y * w->w * 4,
-               src + (size_t)y * inf->stride, (size_t)w->w * 4);
+               src + (size_t)y * inf->stride, (size_t)cw * 4);
+    static int dbg;
+    if (dbg < 2) {
+        dbg++;
+        const uint8_t *q = (const uint8_t *)w->cvbuf;
+        fprintf(stderr, "[wlshell] blit %dx%d stride=%d px0=%02x%02x%02x pxmid=%02x%02x%02x\n",
+                w->w, w->h, inf->stride, q[2], q[1], q[0],
+                q[(w->h / 2 * w->w + w->w / 2) * 4 + 2],
+                q[(w->h / 2 * w->w + w->w / 2) * 4 + 1],
+                q[(w->h / 2 * w->w + w->w / 2) * 4]);
+    }
     lv_obj_invalidate(w->canvas);
 }
 
@@ -122,6 +163,8 @@ static intptr_t hit_client(int mx, int my) {
 void wl_shell_pump(int mx, int my, uint32_t buttons) {
     if (!g_asi || !g_asi->gfx) return;
 
+    reap_dead_windows();
+
     wlsrv_info_t arr[16];
     int n = wlsrv_snapshot(arr, 16);
     for (int i = 0; i < n; i++) {
@@ -139,14 +182,24 @@ void wl_shell_pump(int mx, int my, uint32_t buttons) {
         if (w && arr[i].dirty >= 1) {
             win_blit(w, &arr[i]);
             wlsrv_present(arr[i].id, arr[i].cookie);
+        } else {
+            wlsrv_unpin(arr[i].cookie);
         }
     }
 
     /* odak: yeni tık, istemci penceresi üzerindeyse odağı ver */
     int pressed = (buttons & 1) != 0;
-    if (pressed && !s_prev_pressed) {
-        intptr_t id = hit_client(mx, my);
-        wlsrv_focus((int)id);
+    intptr_t hid0 = hit_client(mx, my);
+    if (pressed && !s_prev_pressed) wlsrv_focus(hid0);
+
+    /* düğme geçişlerini istemciye ilet (sol/sağ/orta) */
+    if (hid0 && buttons != s_prev_btn) {
+        for (int b = 0; b < 3; b++) {
+            uint32_t bit = 1u << b;
+            int was = (s_prev_btn & bit) != 0;
+            int now = (buttons & bit) != 0;
+            if (was != now) wlsrv_pointer_button(b, now ? 1 : 0);
+        }
     }
     s_prev_pressed = pressed;
     s_prev_btn = buttons;
@@ -155,7 +208,7 @@ void wl_shell_pump(int mx, int my, uint32_t buttons) {
     intptr_t hid = hit_client(mx, my);
     if (hid) {
         wlwin_t *w = ww_find(hid);
-        wlsrv_pointer_position((int)hid, mx - w->sx, my - w->sy);
+        wlsrv_pointer_position(hid, mx - w->sx, my - w->sy);
     } else {
         wlsrv_pointer_position(0, 0, 0);
     }

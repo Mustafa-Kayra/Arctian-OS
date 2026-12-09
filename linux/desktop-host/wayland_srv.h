@@ -34,11 +34,12 @@ typedef struct wlsrv_info {
 } wlsrv_info_t;
 
 int  wlsrv_snapshot(wlsrv_info_t *arr, int max);
-void wlsrv_present(int id, void *cookie);       /* blit sonrası release+frame */
-void wlsrv_focus(int id);                       /* klavye odağı */
+void wlsrv_present(intptr_t id, void *cookie);       /* blit sonrası release+frame */
+void wlsrv_focus(intptr_t id);                       /* klavye odağı */
 intptr_t wlsrv_focused_id(void);
-void wlserver_close_surface(int id);            /* çerçeve kapatma düğmesi */
-void wlsrv_forget(int id);                      /* kapanmış yüzeyi tablodan sil */
+void wlserver_close_surface(intptr_t id);            /* çerçeve kapatma düğmesi */
+void wlsrv_forget(intptr_t id);
+void wlsrv_unpin(void *cookie);                   /* snapshot buffer'ını bırak */                      /* kapanmış yüzeyi tablodan sil */
 void wlsrv_pointer_button(int btn, int state);  /* 0 sol, 1 sağ, 2 orta */
 void wlserver_key_evdev(int code, int down);    /* odaklı istemciye tuş */
 int  wlserver_client_count(void);
