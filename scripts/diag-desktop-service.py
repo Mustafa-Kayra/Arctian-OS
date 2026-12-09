@@ -85,8 +85,11 @@ def main():
         send("live")
         if expect([r"arctian@arctian:~\$ "], 60, "kabuk") is None:
             return 1
-        send("sudo journalctl -u arctian-desktop --no-pager -n 15; systemctl status arctian-desktop --no-pager | head -8; ls -la /dev/dri")
-        pump(30)
+        send("HOME=/home/arctian GDK_BACKEND=wayland MOZ_DISABLE_CONTENT_SANDBOX=1 "
+     "MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1 "
+     "arctian-wl-run firefox-esr --no-remote about:blank > /tmp/ff.log 2>&1 & "
+     "sleep 60; echo '--- pencereler:'; sudo journalctl -u arctian-desktop --no-pager -n 25 | grep -E 'pencere:' | tail -5; echo '--- ff:'; head -6 /tmp/ff.log")
+        pump(75)
         i = buf.rfind(b"arctian@arctian")
         print("---- servis durumu ----")
         print(buf[max(0, i - 3500):].decode(errors="replace"))

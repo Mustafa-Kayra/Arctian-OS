@@ -14,6 +14,7 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <stdint.h>
 
 #include <wayland-client.h>
 #include "xdg-shell-client-protocol.h"
@@ -23,6 +24,9 @@ static struct wl_registry *registry;
 static struct wl_compositor *comp;
 static struct wl_shm *shm;
 static struct wl_seat *seat;
+static struct wl_keyboard *kbd;
+static struct wl_pointer *ptr;
+static int kbd_keymap_ok, kbd_enter_ok, ptr_enter_ok;
 static struct xdg_wm_base *wm;
 static struct xdg_surface *xdg;
 static struct xdg_toplevel *top;
@@ -140,17 +144,105 @@ static void wm_ping(void *data, struct xdg_wm_base *w, uint32_t serial) {
 
 static const struct xdg_wm_base_listener wm_l = { .ping = wm_ping };
 
+static void kbd_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd,
+                       uint32_t size) {
+    (void)d; (void)k; (void)fmt;
+    if (fd >= 0) close(fd);
+    kbd_keymap_ok = 1;
+    fprintf(stderr, "[wltoy] keymap: %u bayt\n", size);
+}
+static void kbd_enter(void *d, struct wl_keyboard *k, uint32_t serial,
+                      struct wl_surface *s, struct wl_array *keys) {
+    (void)d; (void)k; (void)serial; (void)s; (void)keys;
+    kbd_enter_ok = 1;
+    fprintf(stderr, "[wltoy] keyboard enter\n");
+}
+static void kbd_leave(void *d, struct wl_keyboard *k, uint32_t serial,
+                      struct wl_surface *s) {
+    (void)d; (void)k; (void)serial; (void)s;
+}
+static void kbd_key(void *d, struct wl_keyboard *k, uint32_t serial,
+                    uint32_t t, uint32_t code, uint32_t state) {
+    (void)d; (void)k; (void)serial; (void)t; (void)state;
+    fprintf(stderr, "[wltoy] key code=%u state=%u\n", code, state);
+}
+static void kbd_mods(void *d, struct wl_keyboard *k, uint32_t serial,
+                     uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) {
+    (void)d; (void)k; (void)serial; (void)dep; (void)lat; (void)lock; (void)grp;
+}
+static void kbd_repeat(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay) {
+    (void)d; (void)k; (void)rate; (void)delay;
+}
+static const struct wl_keyboard_listener kbd_l = {
+    .keymap = kbd_keymap, .enter = kbd_enter, .leave = kbd_leave,
+    .key = kbd_key, .modifiers = kbd_mods, .repeat_info = kbd_repeat,
+};
+
+static void ptr_enter(void *d, struct wl_pointer *p, uint32_t serial,
+                      struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) {
+    (void)d; (void)p; (void)serial; (void)s; (void)x; (void)y;
+    ptr_enter_ok = 1;
+    fprintf(stderr, "[wltoy] pointer enter\n");
+}
+static void ptr_leave(void *d, struct wl_pointer *p, uint32_t serial,
+                      struct wl_surface *s) {
+    (void)d; (void)p; (void)serial; (void)s;
+}
+static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t,
+                       wl_fixed_t x, wl_fixed_t y) {
+    (void)d; (void)p; (void)t; (void)x; (void)y;
+}
+static void ptr_button(void *d, struct wl_pointer *p, uint32_t serial,
+                       uint32_t t, uint32_t btn, uint32_t state) {
+    (void)d; (void)p; (void)serial; (void)t; (void)state;
+    fprintf(stderr, "[wltoy] button %u state=%u\n", btn, state);
+}
+static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis,
+                     wl_fixed_t v) { (void)d; (void)p; (void)t; (void)axis; (void)v; }
+static void ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
+static void ptr_axis_source(void *d, struct wl_pointer *p, uint32_t s) { (void)d; (void)p; (void)s; }
+static void ptr_axis_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t a) { (void)d; (void)p; (void)t; (void)a; }
+static void ptr_axis_discrete(void *d, struct wl_pointer *p, uint32_t a, int32_t v) { (void)d; (void)p; (void)a; (void)v; }
+static const struct wl_pointer_listener ptr_l = {
+    .enter = ptr_enter, .leave = ptr_leave, .motion = ptr_motion,
+    .button = ptr_button, .axis = ptr_axis, .frame = ptr_frame,
+    .axis_source = ptr_axis_source, .axis_stop = ptr_axis_stop,
+    .axis_discrete = ptr_axis_discrete,
+};
+
+static void seat_caps(void *d, struct wl_seat *s, uint32_t caps) {
+    (void)d;
+    fprintf(stderr, "[wltoy] seat caps=%u\n", caps);
+    if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !kbd) {
+        kbd = wl_seat_get_keyboard(s);
+        wl_keyboard_add_listener(kbd, &kbd_l, NULL);
+    }
+    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !ptr) {
+        ptr = wl_seat_get_pointer(s);
+        wl_pointer_add_listener(ptr, &ptr_l, NULL);
+    }
+}
+static void seat_name(void *d, struct wl_seat *s, const char *n) {
+    (void)d; (void)s;
+    fprintf(stderr, "[wltoy] seat name=%s\n", n);
+}
+static const struct wl_seat_listener seat_l = { .capabilities = seat_caps,
+                                                .name = seat_name };
+
 static void registry_global(void *data, struct wl_registry *r, uint32_t name,
                             const char *iface, uint32_t ver) {
     (void)data;
+    fprintf(stderr, "[wltoy] global %s v%u\n", iface, ver);
     if (!strcmp(iface, wl_compositor_interface.name))
         comp = wl_registry_bind(r, name, &wl_compositor_interface, 4);
     else if (!strcmp(iface, wl_shm_interface.name))
         shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
     else if (!strcmp(iface, xdg_wm_base_interface.name))
         wm = wl_registry_bind(r, name, &xdg_wm_base_interface, 1);
-    else if (!strcmp(iface, wl_seat_interface.name))
-        seat = wl_registry_bind(r, name, &wl_seat_interface, 1);
+    else if (!strcmp(iface, wl_seat_interface.name)) {
+        seat = wl_registry_bind(r, name, &wl_seat_interface, 5);
+        wl_seat_add_listener(seat, &seat_l, NULL);
+    }
 }
 
 static void registry_remove(void *data, struct wl_registry *r, uint32_t name) {
@@ -188,7 +280,19 @@ int main(void) {
     buf_res = make_buffer();
     if (!buf_res) { fprintf(stderr, "[wltoy] buffer yaratılamadı\n"); return 1; }
 
+    /* Sınır yalnızca ARCTIAN_WLTOY_DISPATCH_LIMIT verildiğinde uygulanır:
+     * varsayılan olarak istemci bağlantı kapanana kadar açık kalır. */
+    long dispatch_limit = 0;
+    const char *lim = getenv("ARCTIAN_WLTOY_DISPATCH_LIMIT");
+    if (lim && *lim) dispatch_limit = strtol(lim, NULL, 10);
+
+    long frames = 0;
     while (wl_display_dispatch(disp) >= 0) {
+        ++frames;
+        if (frames == 400)
+            fprintf(stderr, "[wltoy] DURUM keymap=%d kbd_enter=%d ptr_enter=%d\n",
+                    kbd_keymap_ok, kbd_enter_ok, ptr_enter_ok);
+        if (dispatch_limit > 0 && frames >= dispatch_limit) break;
     }
     return 0;
 }

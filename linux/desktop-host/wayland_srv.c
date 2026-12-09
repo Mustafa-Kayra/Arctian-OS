@@ -696,10 +696,68 @@ static const struct wl_seat_interface seat_if = {
     .release = seat_release,
 };
 
+/* ---- wl_data_device_manager (pano/DnD) ----
+ * İşlevsel pano A5 kapsamında; şimdilik istemcilerin (GTK/Firefox)
+ * seat oluşturabilmesi için protokol yüzeyi sağlanır. */
+
+static void data_source_offer(struct wl_client *cl, struct wl_resource *res,
+                              const char *mime) { (void)cl; (void)res; (void)mime; }
+static void data_source_destroy(struct wl_client *cl, struct wl_resource *res) {
+    (void)cl;
+    wl_resource_destroy(res);
+}
+static void data_source_set_actions(struct wl_client *cl, struct wl_resource *res,
+                                    uint32_t actions) { (void)cl; (void)res; (void)actions; }
+
+static const struct wl_data_source_interface data_source_if = {
+    .offer = data_source_offer,
+    .destroy = data_source_destroy,
+    .set_actions = data_source_set_actions,
+};
+
+static void data_device_start_drag(struct wl_client *cl, struct wl_resource *res,
+        struct wl_resource *src, struct wl_resource *origin,
+        struct wl_resource *icon, uint32_t serial) {
+    (void)cl; (void)res; (void)src; (void)origin; (void)icon; (void)serial;
+}
+static void data_device_set_selection(struct wl_client *cl, struct wl_resource *res,
+        struct wl_resource *src, uint32_t serial) {
+    (void)cl; (void)res; (void)src; (void)serial;
+}
+static void data_device_release(struct wl_client *cl, struct wl_resource *res) {
+    (void)cl;
+    wl_resource_destroy(res);
+}
+
+static const struct wl_data_device_interface data_device_if = {
+    .start_drag = data_device_start_drag,
+    .set_selection = data_device_set_selection,
+    .release = data_device_release,
+};
+
+static void ddm_create_data_source(struct wl_client *cl, struct wl_resource *res,
+                                   uint32_t id) {
+    struct wl_resource *r = wl_resource_create(cl, &wl_data_source_interface, 3, id);
+    if (r) wl_resource_set_implementation(r, &data_source_if, NULL, NULL);
+}
+
+static void ddm_get_data_device(struct wl_client *cl, struct wl_resource *res,
+                                uint32_t id, struct wl_resource *seat_res) {
+    (void)seat_res;
+    struct wl_resource *r = wl_resource_create(cl, &wl_data_device_interface, 3, id);
+    if (r) wl_resource_set_implementation(r, &data_device_if, NULL, NULL);
+}
+
+static const struct wl_data_device_manager_interface ddm_if = {
+    .create_data_source = ddm_create_data_source,
+    .get_data_device = ddm_get_data_device,
+};
+
 /* ---- globals ---- */
 
 static void global_bind(struct wl_client *cl, void *data, uint32_t ver, uint32_t id) {
     const struct wl_interface *iface = data;
+    fprintf(stderr, "[wlserver] bind %s v%u\n", iface->name, ver);
     struct wl_resource *r = wl_resource_create(cl, iface, (int)ver, id);
     if (!r) return;
     if (iface == &wl_compositor_interface)
@@ -712,7 +770,11 @@ static void global_bind(struct wl_client *cl, void *data, uint32_t ver, uint32_t
         wlclient_t *c = NULL;
         for (wlclient_t *it = s_clients; it; it = it->next)
             if (it->client == cl) { c = it; break; }
-        if (!c) { wl_resource_destroy(r); return; }
+        if (!c) {
+            fprintf(stderr, "[wlserver] seat bind: istemci kaydi yok!\n");
+            wl_resource_destroy(r);
+            return;
+        }
         wl_resource_set_implementation(r, &seat_if, c, NULL);
         wl_seat_send_capabilities(r, WL_SEAT_CAPABILITY_POINTER |
                                       WL_SEAT_CAPABILITY_KEYBOARD);
@@ -725,7 +787,9 @@ static void global_bind(struct wl_client *cl, void *data, uint32_t ver, uint32_t
                             1280, 800, 60000);
         wl_output_send_scale(r, 1);
         wl_output_send_done(r);
-    } else if (iface == &xdg_wm_base_interface)
+    } else if (iface == &wl_data_device_manager_interface)
+        wl_resource_set_implementation(r, &ddm_if, NULL, NULL);
+    else if (iface == &xdg_wm_base_interface)
         wl_resource_set_implementation(r, &wm_base_if, NULL, NULL);
     else
         wl_resource_destroy(r);
@@ -1013,9 +1077,11 @@ int wlserver_start(const char *sock_dir) {
 
     wl_global_create(s_disp, &wl_compositor_interface, 5, (void *)&wl_compositor_interface, global_bind);
     wl_global_create(s_disp, &wl_shm_interface, 1, (void *)&wl_shm_interface, global_bind);
-    wl_global_create(s_disp, &wl_seat_interface, 8, (void *)&wl_seat_interface, global_bind);
+    wl_global_create(s_disp, &wl_seat_interface, 7, (void *)&wl_seat_interface, global_bind);
     wl_global_create(s_disp, &wl_output_interface, 4, (void *)&wl_output_interface, global_bind);
     wl_global_create(s_disp, &xdg_wm_base_interface, 2, (void *)&xdg_wm_base_interface, global_bind);
+    wl_global_create(s_disp, &wl_data_device_manager_interface, 3,
+                     (void *)&wl_data_device_manager_interface, global_bind);
 
     if (pipe(s_wake)) { s_wake[0] = s_wake[1] = -1; }
     else {
