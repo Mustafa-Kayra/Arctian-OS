@@ -23,6 +23,7 @@ lb config noauto \
 	--mirror-chroot-security "http://deb.debian.org/debian-security" \
 	--mirror-binary-security "http://deb.debian.org/debian-security" \
 	--security true \
+	--apt-recommends false \
 	--updates false \
 	--backports false \
 	--bootappend-live "boot=live components hostname=arctian username=arctian console=ttyS0,115200 console=tty0" \

@@ -128,9 +128,17 @@ def main():
         time.sleep(0.5)
 
         # istemciyi başlat (masaüstü TTY1'de kalır, serial TTY ayrı)
-        send("XDG_RUNTIME_DIR=/run/arctian-wayland arctian-wltest > /tmp/wltest.log 2>&1 &")
-        pump(20)
-        send("cat /tmp/wltest.log 2>&1 | head -5; pgrep -c wltest")
+        client = os.environ.get("WL_CLIENT", "arctian-wltest")
+        if client == "firefox":
+            send("mkdir -p /home/arctian/bos; "
+                 "XDG_RUNTIME_DIR=/run/arctian-wayland GDK_BACKEND=wayland "
+                 "MOZ_ENABLE_WAYLAND=1 HOME=/home/arctian "
+                 "firefox-esr --no-remote about:about > /tmp/wltest.log 2>&1 &")
+            pump(75)
+        else:
+            send("XDG_RUNTIME_DIR=/run/arctian-wayland arctian-wltest > /tmp/wltest.log 2>&1 &")
+            pump(20)
+        send("cat /tmp/wltest.log 2>&1 | head -8; pgrep -c wltest || pgrep -c firefox")
         pump(6)
         print("---- istemci günlüğü ----")
         tail = buf.decode(errors="replace")[-800:]

@@ -291,8 +291,15 @@ static void shm_create_pool(struct wl_client *cl, struct wl_resource *res,
     }
     wlpool_t *p = calloc(1, sizeof *p);
     if (!p) { close(fd); wl_resource_post_no_memory(res); return; }
-    /* fd'yi mmap'ten önce çoğalt: resize'ta boyut doğrulaması için gerekli. */
+    /* fd'yi mmap'ten önce çoğalt: resize ve kopyalama sırasındaki boyut
+     * doğrulaması bu tanıtıcıya bağlı. Alınamazsa havuz yaratılmaz. */
     p->fd = dup(fd);
+    if (p->fd < 0) {
+        close(fd);
+        free(p);
+        wl_resource_post_no_memory(res);
+        return;
+    }
     p->map = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (p->map == MAP_FAILED) {

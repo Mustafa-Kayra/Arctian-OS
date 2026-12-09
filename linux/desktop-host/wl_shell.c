@@ -21,6 +21,7 @@ typedef struct wlwin {
     intptr_t id;
     lv_obj_t *win, *canvas;
     winrec_t *rec;          /* LVGL pencere kaydı: canlılık buradan sorulur */
+    int owns_win;           /* kayıt yoksa pencereyi biz silmeliyiz */
     uint32_t *cvbuf;
     int w, h;
     int sx, sy;             /* canvas ekran koordinatları (isabet testi) */
@@ -43,8 +44,9 @@ static int reap_dead_windows(void) {
         if (w->win && (!w->rec || !winrec_alive(w->rec))) {
             *pp = w->next;
             wlserver_close_surface(w->id);
-            /* Pencere LVGL tarafından zaten silindi (win_close_rec);
-             * burada tekrar silmek çift serbest bırakma olur. */
+            /* Kayıtlı pencereyi win_close_rec zaten sildi; kaydı olmayan
+             * (create_window g_recs'e yazamadı) pencereyi biz bırakırız. */
+            if (w->owns_win && w->win) lv_obj_delete(w->win);
             free(w->cvbuf);
             free(w);
             reaped = 1;
@@ -111,6 +113,7 @@ static wlwin_t *win_create(intptr_t id, const char *title, int w, int h) {
     w2->win = win;
     w2->canvas = canvas;
     w2->rec = winrec_of(win);
+    w2->owns_win = (w2->rec == NULL);
     w2->next = s_wins;
     s_wins = w2;
     return w2;
