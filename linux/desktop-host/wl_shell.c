@@ -274,6 +274,9 @@ static int win_resize_canvas(wlwin_t *w, int cw, int ch) {
     lv_obj_set_size(w->win, sw + 2, sh + tbh + 2);
     lv_obj_set_pos(w->canvas, 1, tbh + 1);
     /* Başlık çubuğu ve düğme yeni genişliğe uyar. */
+    /* İstemci boyutu değiştiyse maximize oturumu biter: geri yükleme
+     * geometrisi artık geçersiz. */
+    w->maximized = 0;
     layout_frame(w);
     return 0;
 }

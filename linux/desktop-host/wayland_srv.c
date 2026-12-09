@@ -1188,19 +1188,6 @@ void wlserver_close_surface_serial(uint64_t serial) {
     }
 }
 
-void wlserver_close_surface(intptr_t id) {
-    SDL_LockMutex(s_mu);
-    wlsurf_t *s = NULL;
-    for (wlsurf_t *it = s_surfs; it; it = it->next)
-        if ((intptr_t)it == id) { s = it; break; }
-    /* Pencere masaüstü tarafından kapatıldı: bundan sonra çizilmesin ve
-     * yeniden pencere açılmasın (istemci kendi yüzeyini yok edene kadar
-     * kayıt tabloda kalır, bu yüzden serbest bırakılmaz). */
-    if (s) s->closed = 1;
-    SDL_UnlockMutex(s_mu);
-    if (s) post_cmd(CMD_CLOSE, (void *)(intptr_t)id, 0, 0);
-}
-
 void wlserver_key_evdev(int code, int down) {
     post_cmd(CMD_KEY, NULL, code, down);
     wlserver_wake();

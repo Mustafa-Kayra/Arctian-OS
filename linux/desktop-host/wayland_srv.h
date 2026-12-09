@@ -38,7 +38,6 @@ int  wlsrv_snapshot(wlsrv_info_t *arr, int max);
 void wlsrv_present(intptr_t id, void *cookie);       /* blit sonrası release+frame */
 void wlsrv_focus(intptr_t id);                       /* klavye odağı */
 intptr_t wlsrv_focused_id(void);
-void wlserver_close_surface(intptr_t id);            /* çerçeve kapatma düğmesi */
 void wlserver_close_surface_serial(uint64_t serial);  /* seri ile kapat (güvenli) */
 void wlsrv_forget(intptr_t id);
 void wlsrv_unpin(void *cookie);                   /* snapshot buffer'ını bırak */
