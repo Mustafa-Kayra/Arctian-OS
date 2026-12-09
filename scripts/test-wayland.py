@@ -130,10 +130,8 @@ def main():
         # istemciyi başlat (masaüstü TTY1'de kalır, serial TTY ayrı)
         client = os.environ.get("WL_CLIENT", "arctian-wltest")
         if client == "firefox":
-            send("mkdir -p /home/arctian/bos; "
-                 "XDG_RUNTIME_DIR=/run/arctian-wayland WAYLAND_DISPLAY=wayland-0 "
-                 "GDK_BACKEND=wayland MOZ_ENABLE_WAYLAND=1 HOME=/home/arctian "
-                 "WAYLAND_DEBUG=1 firefox-esr --no-remote about:blank "
+            send("HOME=/home/arctian GDK_BACKEND=wayland "
+                 "arctian-wl-run firefox-esr --no-remote about:blank "
                  "> /tmp/wltest.log 2>&1 &")
             pump(75)
         else:

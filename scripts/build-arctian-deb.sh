@@ -26,6 +26,8 @@ cp "$ROOT/build/host/arctian-desktop" "$STAGE/usr/bin/"
 make -C "$ROOT/linux/desktop-host" wltoy >/dev/null
 cp "$ROOT/build/host/wltoy" "$STAGE/usr/bin/arctian-wltest"
 cp "$ROOT/packaging/arctian-desktop.service" "$STAGE/lib/systemd/system/"
+cp "$ROOT/packaging/arctian-wl-run" "$STAGE/usr/bin/arctian-wl-run"
+chmod 0755 "$STAGE/usr/bin/arctian-wl-run"
 cp "$ROOT/docs/migration/ANALIZ.md" "$ROOT/docs/migration/YOL-HARITASI.md" \
 	"$STAGE/usr/share/doc/arctian-desktop/"
 
