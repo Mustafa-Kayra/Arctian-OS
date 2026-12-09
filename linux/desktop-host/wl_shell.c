@@ -20,11 +20,10 @@
 typedef struct wlwin {
     intptr_t id;
     lv_obj_t *win, *canvas;
-    winrec_t *rec;          /* LVGL pencere kaydı: canlılık buradan sorulur */
-    int owns_win;           /* kayıt yoksa pencereyi biz silmeliyiz */
     uint32_t *cvbuf;
     int w, h;
     int sx, sy;             /* canvas ekran koordinatları (isabet testi) */
+    int dead;               /* LVGL nesnesi silindi (LV_EVENT_DELETE) */
     struct wlwin *next;
 } wlwin_t;
 
@@ -33,22 +32,27 @@ static int s_prev_pressed;
 static uint32_t s_prev_btn;
 static intptr_t s_press_surf;   /* basışın yapıldığı istemci yüzeyi */
 
-/* LVGL tarafından (X düğmesi vb.) silinen pencereleri temizle. */
+/* LVGL pencereyi sildiğinde (X düğmesi, lv_obj_clean, tema yenileme...)
+ * haber verilir: işaretçiler geçersizleşmeden önce temizlenir. */
+static void on_win_deleted(lv_event_t *e) {
+    wlwin_t *w = lv_event_get_user_data(e);
+    if (!w || w->dead) return;
+    w->dead = 1;
+    w->win = NULL;
+    w->canvas = NULL;
+    free(w->cvbuf);
+    w->cvbuf = NULL;
+    wlserver_close_surface(w->id);
+}
+
+/* Ölü köprü kayıtlarını (LVGL nesnesi silinmiş) tablodan düşür. */
 static int reap_dead_windows(void) {
     int reaped = 0;
     wlwin_t **pp = &s_wins;
     while (*pp) {
         wlwin_t *w = *pp;
-        /* lv_obj_is_valid serbest bırakılmış işaretçide tanımsızdır;
-         * canlılık pencere kaydından (winrec) sorulur. Kaydı olmayan
-         * pencereler (g_recs doluyken açılanlar) sağdır — onları yalnız
-         * yüzey kapandığında bırakırız. */
-        if (w->win && w->rec && !winrec_alive(w->rec)) {
+        if (w->dead) {
             *pp = w->next;
-            wlserver_close_surface(w->id);
-            /* Kayıtlı pencereyi win_close_rec zaten sildi; kaydı olmayan
-             * (create_window g_recs'e yazamadı) pencereyi biz bırakırız. */
-            if (w->owns_win && w->win) lv_obj_delete(w->win);
             free(w->cvbuf);
             free(w);
             reaped = 1;
@@ -70,10 +74,9 @@ static void win_destroy(wlwin_t *w) {
     wlwin_t **pp = &s_wins;
     while (*pp && *pp != w) pp = &(*pp)->next;
     if (*pp) *pp = w->next;
-    /* Pencere kaydı (g_recs) da kapatılmalı: aksi hâlde serbest bırakılmış
-     * lv_obj_t işaretçisi masaüstü pencere tablosunda kalır. */
-    if (w->rec && winrec_alive(w->rec)) win_close_rec(w->rec);
-    else if (w->win) lv_obj_delete(w->win);
+    /* lv_obj_delete LV_EVENT_DELETE gönderir; on_win_deleted temizliği
+     * yapar. Burada yalnız köprü kaydını düşürürüz. */
+    if (w->win) lv_obj_delete(w->win);
     free(w->cvbuf);
     free(w);
 }
@@ -114,8 +117,7 @@ static wlwin_t *win_create(intptr_t id, const char *title, int w, int h) {
     lv_obj_remove_flag(canvas, LV_OBJ_FLAG_SCROLLABLE);
     w2->win = win;
     w2->canvas = canvas;
-    w2->rec = winrec_of(win);
-    w2->owns_win = (w2->rec == NULL);
+    lv_obj_add_event_cb(win, on_win_deleted, LV_EVENT_DELETE, w2);
     w2->next = s_wins;
     s_wins = w2;
     return w2;
