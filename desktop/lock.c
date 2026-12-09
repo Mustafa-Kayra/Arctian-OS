@@ -15,6 +15,21 @@
 #include "svg.h"
 #include <stdint.h>
 
+/* ---- Host/kernel bekleme ayrımı (A2 Linux portu) ----
+ * Kernel'de hlt zamanlayıcı kesmesiyle uyanır; Linux host'ta 1 ms uyku
+ * eşdeğeridir (bkz. linux/desktop-host/). */
+#ifdef ARCTIAN_HOSTED
+#include <time.h>
+static inline void dsk_wait_irq(void) {
+    struct timespec ts = { 0, 1000000 };  /* 1 ms */
+    nanosleep(&ts, 0);
+}
+#else
+static inline void dsk_wait_irq(void) { __asm__ volatile("hlt"); }
+#endif
+
+
+
 extern void dsk_loading_show(const char *msg);
 extern void dsk_loading_hide(void);
 extern const char SVG_DK_WIFI[];
@@ -1189,7 +1204,7 @@ void disk_unlock_run(asi_t *asi) {
             if (lv_port_take_dirty(&dx, &dy, &dw, &dh) && dw > 0 && dh > 0)
                 asi->gfx->present_rect(dx, dy, dw, dh);
         }
-        asm volatile("hlt");
+        dsk_wait_irq();
     }
 
     if (kp && lv_indev_get_group(kp) == s_group) lv_indev_set_group(kp, 0);
@@ -1275,7 +1290,7 @@ void lock_screen_run(asi_t *asi) {
                 if (lv_port_take_dirty(&dx, &dy, &dw, &dh) && dw > 0 && dh > 0)
                     asi->gfx->present_rect(dx, dy, dw, dh);
             }
-            asm volatile("hlt");
+            dsk_wait_irq();
         }
     }
 

@@ -7,6 +7,21 @@
  * derleme yolunun parcasidir. */
 #include "src/widgets/textarea/lv_textarea_private.h"
 
+/* ---- Host/kernel bekleme ayrımı (A2 Linux portu) ----
+ * Kernel'de hlt zamanlayıcı kesmesiyle uyanır; Linux host'ta 1 ms uyku
+ * eşdeğeridir (bkz. linux/desktop-host/). */
+#ifdef ARCTIAN_HOSTED
+#include <time.h>
+static inline void dsk_wait_irq(void) {
+    struct timespec ts = { 0, 1000000 };  /* 1 ms */
+    nanosleep(&ts, 0);
+}
+#else
+static inline void dsk_wait_irq(void) { __asm__ volatile("hlt"); }
+#endif
+
+
+
 
 /* Odakli textarea'nin etiketi (secim cizimi icin); ta'nin ilk cocugu. */
 static lv_obj_t *ta_label(lv_obj_t *ta) {
@@ -1025,13 +1040,13 @@ void desktop_main(void *arg) {
             }
             if (busy || !now_ms || !s_last_act_ms) {
                 s_last_act_ms = now_ms;
-                asm volatile("hlt");
+                dsk_wait_irq();
             } else if ((now_ms - s_last_act_ms) < 200u) {
-                asm volatile("hlt");
+                dsk_wait_irq();
             } else {
                 uint64_t until = now_ms + 8u;
                 while (g_asi->time->ticks_ms() < until) {
-                    asm volatile("hlt");
+                    dsk_wait_irq();
                     if (g_shell_dirty || g_lock_request || s_res_pending >= 0) {
                         s_last_act_ms = g_asi->time->ticks_ms();
                         break;

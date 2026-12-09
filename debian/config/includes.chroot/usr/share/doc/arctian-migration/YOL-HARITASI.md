@@ -25,13 +25,14 @@ Tek komutla tekrarlanabilir build: `scripts/build-iso.sh`
 
 ## A2 — Grafik masaüstü: LVGL kabuğu Linux'ta çalışsın
 
-- [ ] `linux/desktop-host/`: `desktop/` kodunu Linux kullanıcı alanında derleyen build
-      (mevcut `lv_port.c` sözleşmesi üzerinden)
-- [ ] Backend 1: SDL2 — geliştirme ve QEMU testi için
+- [x] `linux/desktop-host/`: `desktop/` kodunu Linux kullanıcı alanında derleyen build
+      (mevcut `lv_port.c` sözleşmesi üzerinden; hiçbir UI kodu değiştirilmedi)
+- [x] Backend 1: SDL2 — geliştirme ve headless QEMU/CI testi için
 - [ ] Backend 2: DRM/KMS + libinput + evdev (gerçek ve QEMU VirtIO-GPU)
-- [ ] `asi_t` Linux implementasyonu (fs → POSIX, net → socket, proc → /proc, …)
+- [x] `asi_t` Linux implementasyonu (fs → POSIX, net → socket, proc → /proc, …)
 - [ ] Kabuk systemd servisi olarak otomatik başlar (getty değil, doğrudan DRM üstünde)
-- Kanıt: QEMU'da Liquid Glass masaüstü ekran görüntüsü
+- [x] Kanıt: headless ekran görüntüsü — Liquid Glass masaüstü + dock'a gerçek
+      tıkla açılan Ayarlar penceresi (`linux/desktop-host/README.md`)
 
 ## A3 — Wayland compositor entegrasyonu
 

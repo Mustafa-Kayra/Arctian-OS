@@ -583,6 +583,19 @@ typedef struct {
     void     (*clip_set)(const char *str, uint32_t len, uint32_t *seq_out);
     /* v1.2 Pencere bayraklari (MAXIMIZED | MOUSE_GRAB) (ABI uyumu icin EN SONA) */
     void     (*gfx_register_set_flags)(void (*on_set_flags)(void *handle, uint32_t flags));
+    /* v1.5 (Linux portu): komutu arka planda gerçek süreç olarak başlatır
+     * (/bin/sh -c). cwd_asi: ASI yolu ("C:/..." biçimi; NULL/"" = öntanımlı
+     * kök). stdin_data: NULL değilse çocuğun girdisine yazılıp kapatılır.
+     * Dönüş: iş kimliği; <0 desteklenmiyor/hata. UI'yi BLOKLAMAZ — çıktı
+     * spawn_capture_poll ile alınır. Yapisal ABI icin EN SONA eklendi. */
+    int  (*spawn_capture_start)(const char *cmdline, const char *stdin_data,
+                                const char *cwd_asi);
+    /* Etkin işin çıktısını on_data'ya aktarır. Dönüş: 1 = iş bitti (exit_code
+     * geçerli), 0 = sürüyor, -1 = etkin iş yok. */
+    int  (*spawn_capture_poll)(void (*on_data)(const char *data, uint32_t len, void *user),
+                               void *user, int *exit_code);
+    /* Etkin işi (varsa) sonlandırır. */
+    void (*spawn_capture_cancel)(int job);
 } asi_posix_t;
 
 typedef struct {

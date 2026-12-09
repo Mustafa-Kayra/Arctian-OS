@@ -62,7 +62,16 @@ static void term_putc(char c) {
         else g_cap_drop++;
         return;
     }
-    if (g_log_len >= TERM_LOG_MAX - 1) return;
+    if (g_log_len >= TERM_LOG_MAX - 1) {
+        /* Günlük doldu: sessizce düşürmek yerine yarısını kırp ve bunu
+         * açıkça bildir — komut durumu (hata/kod) böylece kaybolmaz. */
+        int cut = g_log_len / 2;
+        const char notice[] = "\n[... eski cikti kirpildi ...]\n";
+        memmove(g_log, g_log + cut, (size_t)(g_log_len - cut));
+        g_log_len -= cut;
+        for (unsigned k = 0; notice[k] && g_log_len < TERM_LOG_MAX - 1; k++)
+            g_log[g_log_len++] = notice[k];
+    }
     g_log[g_log_len++] = c;
 }
 
@@ -2562,7 +2571,7 @@ static void cmd_wolf(const char *arg) {
     term_puts("Kullanim: wolf run <dosya.js> | wolf -e \"kod\" | wolf reset\n");
 }
 
-static void term_exec(asi_t *asi, const char *cmd);
+static int  term_exec(asi_t *asi, const char *cmd);
 static void sh_hist_save(void);
 
 static const char *env_get(const char *k) {
@@ -3007,7 +3016,167 @@ static int sh_parse_redir(char *s, char *opath, int *append, char *ipath) {
     return found;
 }
 
+typedef struct {
+    int   active;
+    asi_t *asi;
+    char  parts[8][512];
+    int   np, s;
+    char  inbuf[SH_BUF_MAX];
+    const char *in;
+    char  opath[176], ipath[176];
+    int   append, last, capture;
+} sh_pipe_t;
+
+static sh_pipe_t g_pipe;
+static void term_exec_capture_sink(const char *data, uint32_t len, void *user);
+
+/* ---- Linux komut geçişi durumu (spawn_capture_start/poll) ---- */
+static int g_ext_job = -1;
+static asi_t *g_ext_asi;
+static lv_timer_t *g_ext_timer;
+
+static void sh_stage_capture_done(void);
+
+static void ext_timer_cb(lv_timer_t *t) {
+    asi_t *asi = (asi_t *)lv_timer_get_user_data(t);
+    if (!asi || !asi->posix || !asi->posix->spawn_capture_poll) {
+        lv_timer_del(t);
+        g_ext_timer = 0;
+        return;
+    }
+    int rc = 0;
+    int r = asi->posix->spawn_capture_poll(term_exec_capture_sink, 0, &rc);
+    if (r == 1) {
+        lv_timer_del(t);
+        g_ext_timer = 0;
+        g_ext_job = -1;
+        if (g_pipe.active) {
+            /* durum mesajı önce: boru hattı aşamaları sonra akar */
+            g_cap_on = 0;
+            if (rc == 127) term_puts("Komut bulunamadi\n");
+            else if (rc != 0) {
+                term_putc('('); term_put_uint((uint32_t)rc);
+                term_puts(" donus kodu)\n");
+            }
+            term_flush();
+            sh_stage_capture_done();
+        } else {
+            if (rc == 127) {
+                term_puts("Komut bulunamadi\n");
+            } else if (rc != 0) {
+                term_putc('('); term_put_uint((uint32_t)rc); term_puts(" donus kodu)\n");
+            } else {
+                term_putc('\n');
+            }
+            term_flush();
+        }
+    } else {
+        term_flush();
+    }
+}
+
+/* ---- Kesilebilir boru hattı ----
+ * Harici (Linux) komut bir aşamada yer alıyorsa iş arka planda başlar;
+ * ext_timer_cb tamamlanınca sh_stage_capture_done kalan aşamaları sürdürür.
+ * Böylece `apt list | tail` gibi borularda da UI asla kilitlenmez. */
+
+
+static void sh_stage_run(asi_t *asi);
+
+/* Yakalanan çıktıyı işler ve boru hattının kalanını çalıştırır. */
+static void sh_stage_capture_done(void) {
+    g_cap_on = 0;
+    if (g_cap_drop) {
+        term_puts("uyari: tampon tasti, ");
+        term_put_uint((uint32_t)g_cap_drop);
+        term_puts(" bayt kirpildi\n");
+    }
+    if (g_cap_len >= TERM_LOG_MAX) g_cap_len = TERM_LOG_MAX - 1;
+    g_cap[g_cap_len] = 0;
+    if (g_pipe.last && g_pipe.opath[0]) {
+        if (sh_write_file(g_pipe.opath, g_cap, g_cap_len, g_pipe.append) < 0) {
+            term_puts("Yazilamadi: "); term_puts(g_pipe.opath); term_putc('\n');
+        }
+        term_flush();
+    } else {
+        int n = g_cap_len < SH_BUF_MAX - 1 ? g_cap_len : SH_BUF_MAX - 1;
+        for (int i = 0; i < n; i++) g_pipe.inbuf[i] = g_cap[i];
+        g_pipe.inbuf[n] = 0;
+        g_pipe.in = g_pipe.inbuf;
+    }
+    g_pipe.s++;
+    sh_stage_run(g_pipe.asi);
+}
+
+/* Tek aşama: yerleşik komutlar anında; harici komut yakalama modunda
+ * arka plan işi olarak başlatılır ve ext_timer_cb ile devam edilir. */
+static void sh_stage_run(asi_t *asi) {
+    while (g_pipe.s < g_pipe.np) {
+        int s = g_pipe.s;
+        char cmd[512];
+        cstr_copy(cmd, sizeof(cmd), g_pipe.parts[s]);
+        sh_trim(cmd);
+
+        char opath[176], ipath[176];
+        int append = 0;
+        sh_parse_redir(cmd, opath, &append, ipath);
+        cstr_copy(g_pipe.opath, sizeof(g_pipe.opath), opath);
+        g_pipe.append = append;
+
+        if (ipath[0]) {
+            if (sh_read_file(ipath, g_pipe.inbuf, SH_BUF_MAX) < 0) {
+                term_puts("Dosya okunamadi: "); term_puts(ipath); term_putc('\n');
+                g_pipe.active = 0;
+                return;
+            }
+            g_pipe.in = g_pipe.inbuf;
+        }
+        g_stdin = g_pipe.in;
+
+        g_pipe.last = (s == g_pipe.np - 1);
+        g_pipe.capture = (!g_pipe.last) || g_pipe.opath[0];
+
+        g_cap_on = g_pipe.capture ? 1 : 0;
+        g_cap_len = 0;
+        g_cap_drop = 0;
+
+        if (!cmd[0]) { g_pipe.s++; continue; }
+
+        int ext = term_exec(asi, cmd);
+
+        if (ext == 2 && g_pipe.capture) {
+            /* Harici komut arka planda: kalan aşamalar ext_timer_cb
+             * tamamlanınca sh_stage_capture_done üzerinden sürer. */
+            g_pipe.active = 1;
+            return;
+        }
+
+        if (g_pipe.capture) {
+            g_cap_on = 0;
+            /* sh_stage_capture_done kalan aşamaları (özyinelemeli) sürdürür;
+             * bu çerçeve burada kapanmalı, aksi hâlde aynı aşama yeniden
+             * çalışır ve yönlendirme hedefleri ezilir. */
+            sh_stage_capture_done();
+            return;
+        }
+
+        g_pipe.s++;
+        g_stdin = 0;
+        env_set("PWD", g_cwd);
+    }
+    g_cap_on = 0;
+    g_stdin = 0;
+    g_pipe.active = 0;
+    term_flush();
+}
+
 static void sh_run(asi_t *asi, const char *raw) {
+    if (g_pipe.active || g_ext_job >= 0) {
+        term_puts("Onceki komut hala calisiyor; bekleyin\n");
+        term_flush();
+        return;
+    }
+
     char line[512];
     sh_expand(raw, line, sizeof(line));
     sh_trim(line);
@@ -3019,82 +3188,32 @@ static void sh_run(asi_t *asi, const char *raw) {
     if (!line[0]) { term_flush(); return; }
     sh_hist_add(raw);
 
-    static char parts[8][512];
-    int np = 1, p = 0;
-    parts[0][0] = 0;
+    g_pipe.active = 1;
+    g_pipe.asi = asi;
+    g_pipe.np = 1;
+    int p = 0;
+    g_pipe.parts[0][0] = 0;
     int in_sq = 0, in_dq = 0;
     for (int i = 0; line[i]; i++) {
         char c = line[i];
         if (c == '\\' && !in_sq && line[i + 1]) {
-            if (p < 510) { parts[np - 1][p++] = c; parts[np - 1][p++] = line[i + 1]; }
+            if (p < 510) { g_pipe.parts[g_pipe.np - 1][p++] = c;
+                           g_pipe.parts[g_pipe.np - 1][p++] = line[i + 1]; }
             i++;
             continue;
         }
         if (c == '\'' && !in_dq) in_sq = !in_sq;
         else if (c == '"' && !in_sq) in_dq = !in_dq;
-        if (c == '|' && !in_sq && !in_dq && np < 8) {
-            parts[np - 1][p] = 0; np++; p = 0; continue;
+        if (c == '|' && !in_sq && !in_dq && g_pipe.np < 8) {
+            g_pipe.parts[g_pipe.np - 1][p] = 0; g_pipe.np++; p = 0; continue;
         }
-        if (p < 511) parts[np - 1][p++] = c;
+        if (p < 511) g_pipe.parts[g_pipe.np - 1][p++] = c;
     }
-    parts[np - 1][p] = 0;
+    g_pipe.parts[g_pipe.np - 1][p] = 0;
+    g_pipe.s = 0;
+    g_pipe.in = 0;
 
-    static char inbuf[SH_BUF_MAX];
-    const char *in = 0;
-
-    for (int s = 0; s < np; s++) {
-        char cmd[512];
-        cstr_copy(cmd, sizeof(cmd), parts[s]);
-        sh_trim(cmd);
-
-        char opath[176], ipath[176];
-        int append = 0;
-        sh_parse_redir(cmd, opath, &append, ipath);
-
-        if (ipath[0]) {
-            if (sh_read_file(ipath, inbuf, SH_BUF_MAX) < 0) {
-                term_puts("Dosya okunamadi: "); term_puts(ipath); term_putc('\n');
-                break;
-            }
-            in = inbuf;
-        }
-        g_stdin = in;
-
-        int last = (s == np - 1);
-        int capture = (!last) || opath[0];
-
-        g_cap_on = capture ? 1 : 0;
-        g_cap_len = 0;
-        g_cap_drop = 0;
-
-        if (cmd[0]) term_exec(asi, cmd);
-
-        if (capture) {
-            g_cap_on = 0;
-            if (g_cap_drop) {
-                term_puts("uyari: tampon tasti, ");
-                term_put_uint((uint32_t)g_cap_drop);
-                term_puts(" bayt kirpildi\n");
-            }
-            if (g_cap_len >= TERM_LOG_MAX) g_cap_len = TERM_LOG_MAX - 1;
-            g_cap[g_cap_len] = 0;
-            if (last && opath[0]) {
-                if (sh_write_file(opath, g_cap, g_cap_len, append) < 0) {
-                    term_puts("Yazilamadi: "); term_puts(opath); term_putc('\n');
-                }
-            } else {
-                int n = g_cap_len < SH_BUF_MAX - 1 ? g_cap_len : SH_BUF_MAX - 1;
-                for (int i = 0; i < n; i++) inbuf[i] = g_cap[i];
-                inbuf[n] = 0;
-                in = inbuf;
-            }
-        }
-        g_stdin = 0;
-        env_set("PWD", g_cwd);
-    }
-    g_cap_on = 0;
-    g_stdin = 0;
-    term_flush();
+    sh_stage_run(asi);
 }
 
 static void cmd_dl(asi_t *asi, const char *arg) {
@@ -3253,10 +3372,25 @@ static void cmd_shelltest(void) {
     }
 }
 
-static void term_exec(asi_t *asi, const char *cmd) {
+/* Linux komut geçişi: süreç çıktısı terminal akışına (ve yönlendirmeye) gider. */
+static void term_exec_capture_sink(const char *data, uint32_t len, void *user) {
+    (void)user;
+    char tmp[512];
+    uint32_t i = 0;
+    while (i < len) {
+        uint32_t n = len - i;
+        if (n > sizeof(tmp) - 1) n = sizeof(tmp) - 1;
+        memcpy(tmp, data + i, n);
+        tmp[n] = 0;
+        term_puts(tmp);
+        i += n;
+    }
+}
+
+static int term_exec(asi_t *asi, const char *cmd) {
     while (*cmd == ' ') cmd++;
 
-    if (!cmd[0]) { term_flush(); return; }
+    if (!cmd[0]) { term_flush(); return 0; }
 
     char name[16];
     int i = 0;
@@ -3313,6 +3447,7 @@ static void term_exec(asi_t *asi, const char *cmd) {
         term_puts("  unzip [-l] <arsiv.zip> [hedef]  ZIP arsivini cikar/listele\n");
         term_puts("  wf ...               Wolf uygulama platformu (.wlf) — wf help\n");
         term_puts("  elfrun <elf> [arg]   Ring-3 POSIX ELF64 ikilisi calistir\n");
+        term_puts("  <linux-komutu>       gercek sistem komutu (apt, dpkg, systemctl...)\n");
         term_puts("  touch <dosya>        bos dosya olustur\n");
         term_puts("  trash <dosya>        Cop Kutusu'na tasi (geri alinabilir)\n");
         term_puts("  cd <klasor>          klasor degistir\n");
@@ -3598,11 +3733,31 @@ static void term_exec(asi_t *asi, const char *cmd) {
     } else if (str_eq(name, "shutdown") || str_eq(name, "poweroff")) {
         term_puts("Kapatiliyor...\n"); term_flush();
         if (asi && asi->system && asi->system->shutdown) asi->system->shutdown();
+    } else if (asi && asi->posix && asi->posix->spawn_capture_start &&
+               asi->posix->spawn_capture_poll) {
+        /* Linux portu: tanınmayan komutlar gerçek sistem süreçlerine gider
+         * (/bin/sh -c). APT/dpkg ve tüm Debian araçları bu yolla çalışır.
+         * İş arka planda başlar; çıktı lv_timer ile akıtılır, UI kilitlemez.
+         * Boru hattı yakalama modunda sh_stage_capture_done devam ettirir. */
+        if (g_ext_job >= 0) {
+            term_puts("Harici komut hala calisiyor; bekleyin\n");
+        } else {
+            g_ext_asi = asi;
+            int job = asi->posix->spawn_capture_start(cmd, g_stdin, g_cwd);
+            if (job < 0) {
+                term_puts("Surec baslatilamadi\n");
+            } else {
+                g_ext_job = job;
+                if (!g_ext_timer) g_ext_timer = lv_timer_create(ext_timer_cb, 120, asi);
+                return g_cap_on ? 2 : 1;
+            }
+        }
     } else {
         term_puts("Bilinmeyen komut: "); term_puts(name);
         term_puts("  (help yazin)\n");
     }
     term_flush();
+    return 0;
 }
 
 static void term_clear(void) {
@@ -3828,6 +3983,18 @@ static void term_complete(lv_obj_t *ta) {
 static void term_del_cb(lv_event_t *e) {
     (void)e;
     arctian_term_set_puts(0);
+    if (g_ext_timer) { lv_timer_delete(g_ext_timer); g_ext_timer = 0; }
+    if (g_ext_job >= 0 && g_ext_asi && g_ext_asi->posix) {
+        /* Yetim işi ve çocuğunu sonlandır; yoksa tüm harici komutlar
+         * kalıcı olarak "-2" döner. */
+        if (g_ext_asi->posix->spawn_capture_cancel)
+            g_ext_asi->posix->spawn_capture_cancel(g_ext_job);
+        if (g_ext_asi->posix->spawn_capture_poll)
+            g_ext_asi->posix->spawn_capture_poll(0, 0, 0);
+    }
+    g_ext_asi = 0;
+    g_ext_job = -1;
+    g_pipe.active = 0;
     if (g_pend_timer) { lv_timer_delete(g_pend_timer); g_pend_timer = 0; }
     lv_indev_t *kp = lv_port_get_keypad();
     if (kp) lv_indev_set_group(kp, NULL);
