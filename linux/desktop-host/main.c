@@ -18,6 +18,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <signal.h>
 
 #include "asi.h"
 #include "lvgl.h"
@@ -46,6 +47,11 @@ int  kms_h(void);
 int  evinput_start(int scr_w, int scr_h);
 const uint8_t *evinput_keystate(void);
 void evinput_stop(void);
+void evinput_set_key_hook(void (*fn)(int code, int down));
+/* wayland compositor (wayland_srv.c + wl_shell.c) */
+int  wlserver_start(const char *sock_dir);
+void wl_shell_pump(int mx, int my, uint32_t buttons);
+void wl_shell_key(int code, int down);
 
 /* ---- durum ---- */
 static int   G_W = 1280, G_H = 720;
@@ -382,6 +388,7 @@ static void pump(void) {
             G_CLICK_X = -1;
         }
     }
+    wl_shell_pump(s_mx, s_my, s_btns);
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
         switch (ev.type) {
@@ -442,6 +449,15 @@ static void pump(void) {
 }
 
 /* ---- screenshot ---- */
+static char G_SHOT_PATH[256];
+
+static void on_shot_signal(int sig) {
+    (void)sig;
+    if (!G_SHOT_PATH[0] || !G_SURF) return;
+    SDL_SaveBMP(G_SURF, G_SHOT_PATH);
+    fprintf(stderr, "[host] sinyal ile ekran görüntüsü: %s\n", G_SHOT_PATH);
+}
+
 static void save_shot(void) {
     if (!G_SHOT[0] || !G_SURF) return;
     SDL_SaveBMP(G_SURF, G_SHOT);
@@ -490,6 +506,13 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--h") && i + 1 < argc) { G_H = atoi(argv[++i]); G_H_SET = 1; }
     }
 
+    {
+        const char *sp = getenv("ARCTIAN_SHOT_PATH");
+        if (sp) {
+            snprintf(G_SHOT_PATH, sizeof G_SHOT_PATH, "%s", sp);
+            signal(SIGUSR1, on_shot_signal);
+        }
+    }
     if (G_HEADLESS) setenv("SDL_VIDEODRIVER", "dummy", 0);
     if (!G_HEADLESS) {
         /* KMS çıkışı varsa EGL'siz yolu kullan: SDL'i dummy sürücüye al,
@@ -538,6 +561,9 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (wlserver_start(getenv("XDG_RUNTIME_DIR") ? getenv("XDG_RUNTIME_DIR")
+                                                 : "/tmp/arctian-wayland") == 0)
+        evinput_set_key_hook(wl_shell_key);
     asi_linux_install_crash_handler();
     if (root) asi_linux_set_root(root);
     asi_t *asi = asi_linux_create(G_W, G_H);

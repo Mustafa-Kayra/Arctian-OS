@@ -3,7 +3,7 @@ Version: 1.5-linux
 Section: x11
 Priority: optional
 Architecture: amd64
-Depends: libsdl2-2.0-0, libdrm2
+Depends: libsdl2-2.0-0, libdrm2, libwayland-server0, libwayland-client0, libxkbcommon0
 Maintainer: Arctian OS Project <arctian@localhost>
 Homepage: https://github.com/Mustafa-Kayra/Arctian-OS
 Description: Arctian OS Liquid Glass masaüstü kabuğu (Linux portu)

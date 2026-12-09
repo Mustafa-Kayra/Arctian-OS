@@ -159,6 +159,10 @@ static void push_wheel(int dir) {
 	SDL_PushEvent(&ev);
 }
 
+static void (*s_key_raw_hook)(int code, int down);
+
+void evinput_set_key_hook(void (*fn)(int code, int down)) { s_key_raw_hook = fn; }
+
 static void handle_key(__u16 code, __s32 value) {
 	int down = value != 0;
 	int kmod = 0;
@@ -175,6 +179,7 @@ static void handle_key(__u16 code, __s32 value) {
 	if (code == KEY_LEFTALT) s_lalt_down = down;
 	Uint8 sc = code < (int)(sizeof KEY2SC / sizeof KEY2SC[0]) ? KEY2SC[code] : 0;
 	push_key((SDL_Scancode)sc, down, 0);
+	if (s_key_raw_hook) s_key_raw_hook((int)code, down);
 	/* Kısayol birleşimlerinde metin üretilmez (Ctrl+C 'c' eklememeli);
 	 * sağ Alt (AltGr) metin üretmeye devam eder. */
 	if (down && !kmod && code < 128 &&

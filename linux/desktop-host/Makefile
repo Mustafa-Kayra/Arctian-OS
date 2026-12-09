@@ -9,7 +9,14 @@
 
 ROOT      := $(abspath $(CURDIR)/../..)
 BUILD     := $(ROOT)/build/host
+XDGP      := $(shell pkg-config --variable=pkgdatadir wayland-protocols 2>/dev/null || echo /usr/share/wayland-protocols)
+GEN       := $(BUILD)/gen
+XDG_H     := $(GEN)/xdg-shell-server-protocol.h
+XDG_C     := $(GEN)/xdg-shell-protocol.c
+XDG_C_O   := $(BUILD)/host/xdg-shell-protocol.o
 BIN       := $(BUILD)/arctian-desktop
+
+.DEFAULT_GOAL := all
 
 CC        ?= gcc
 INC := -I$(ROOT)/include/arctian -I$(ROOT)/main_kernel -I$(ROOT)/kernel_plus/drivers \
@@ -20,8 +27,8 @@ INC := -I$(ROOT)/include/arctian -I$(ROOT)/main_kernel -I$(ROOT)/kernel_plus/dri
        -DLV_CONF_INCLUDE_SIMPLE -DARCTIAN_VERSION_STR=\"1.4.1\" -DARCTIAN_AUTOUSER -DARCTIAN_HOSTED -DARCTIAN_DEBUG_BOOT
 
 DRM_CFLAGS:= $(shell pkg-config --cflags libdrm 2>/dev/null || echo -I/usr/include/libdrm)
-CFLAGS    := $(DRM_CFLAGS) -std=gnu11 -O2 -g -Wall -D_GNU_SOURCE -Wno-deprecated-declarations -MMD -MP $(INC)
-LDLIBS    := -lSDL2 -ldrm -lpthread -lm
+CFLAGS    := $(DRM_CFLAGS) -I$(GEN) -std=gnu11 -O2 -g -Wall -D_GNU_SOURCE -Wno-deprecated-declarations -MMD -MP $(INC)
+LDLIBS    := -lSDL2 -ldrm -lwayland-server -lwayland-client -lxkbcommon -lpthread -lm
 
 DESKTOP_C := $(wildcard $(ROOT)/desktop/*.c) $(ROOT)/desktop/port/lv_port.c \
              $(ROOT)/desktop/theme/adl_wolf.c $(ROOT)/lib/png.c $(ROOT)/lib/svg.c
@@ -45,22 +52,42 @@ ASSETS    := font_ttf font_arimo font_anton font_abril font_serif font_plex \
              font_plex_sb font_manrope_thin font_manrope_sb font_manrope_bold \
              wallpaper_png logo_png
 ASSET_OBJS:= $(addprefix $(BUILD)/assets/,$(addsuffix .o,$(ASSETS)))
-HOST_C    := $(wildcard *.c)
+HOST_C    := $(filter-out wltoy.c,$(filter-out gen/%,$(wildcard *.c)))
+
+$(XDG_H): $(XDGP)/stable/xdg-shell/xdg-shell.xml
+	@mkdir -p $(GEN)
+	wayland-scanner server-header $< $@
+
+$(XDG_C): $(XDGP)/stable/xdg-shell/xdg-shell.xml
+	@mkdir -p $(GEN)
+	wayland-scanner private-code $< $@
+
+$(GEN)/xdg-shell-client-protocol.h: $(XDGP)/stable/xdg-shell/xdg-shell.xml
+	@mkdir -p $(GEN)
+	wayland-scanner client-header $< $@
+
+$(BUILD)/wltoy: wltoy.c $(GEN)/xdg-shell-client-protocol.h $(XDG_C)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -I$(GEN) -o $@ $< $(XDG_C) -lwayland-client
+
+$(XDG_C_O): $(XDG_C)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -Wno-deprecated-declarations -c -o $@ $<
 HOST_OBJS := $(patsubst %.c,$(BUILD)/host/%.o,$(HOST_C))
 
 REGISTRY  := $(BUILD)/desktop/apps_registry.c
 REGISTRY_O:= $(BUILD)/desktop/apps_registry.o
 
-ALL_OBJS  := $(HOST_OBJS) $(patsubst $(ROOT)/%.c,$(BUILD)/%.o,$(DESKTOP_C)) \
+ALL_OBJS  := $(XDG_C_O) $(HOST_OBJS) $(patsubst $(ROOT)/%.c,$(BUILD)/%.o,$(DESKTOP_C)) \
              $(patsubst $(ROOT)/third_party/lvgl/src/%.c,$(BUILD)/lvgl/%.o,$(LVGL_C)) \
              $(APP_OBJS) $(ASSET_OBJS) $(REGISTRY_O)
 
 DEPS      := $(ALL_OBJS:.o=.d)
 
 .PHONY: all run shot clean
-all: $(BIN)
+all: $(BIN) wltoy
 
-$(BIN): $(ALL_OBJS)
+$(BIN): $(XDG_H) $(ALL_OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -Wl,--wrap=lv_obj_send_event -o $@ $^ $(LDLIBS)
 	@echo "Üretildi: $@"
@@ -117,6 +144,9 @@ run: $(BIN)
 shot: $(BIN)
 	mkdir -p $(BUILD)/shots
 	$(BIN) --headless --frames 400 --shot $(BUILD)/shots/desktop.bmp --shot-after 300
+
+wltoy: $(BUILD)/wltoy
+	@echo "Üretildi: $(BUILD)/wltoy"
 
 clean:
 	rm -rf $(BUILD)

@@ -1,0 +1,46 @@
+/*
+ * wayland_srv.h — Arctian masaüstü için minimal Wayland compositor arayüzü.
+ *
+ * Mimarî: LVGL kabuk DRM master olarak kalır (A2 dumb-buffer çıkışı);
+ * Wayland istemcileri wl_shm yüzeylerini gönderir, bu modül kuyruk köprüsü
+ * ile LVGL pencere çerçevelerine (windows.c) kompozit edilir. Kablo
+ * protokolü libwayland-server ile yürütülür; olay döngüsü kendi
+ * thread'indedir ve LVGL tarafıyla yalnızca mutex korumalı kuyruklar
+ * üzerinden konuşur.
+ */
+#ifndef ARCTIAN_WAYLAND_SRV_H
+#define ARCTIAN_WAYLAND_SRV_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+/* Compositor'i başlat: sock_dir altında wayland-0 soketi yaratılır
+ * (örn. /run/arctian-wayland). 0 = başarılı. */
+int  wlserver_start(const char *sock_dir);
+void wlserver_stop(void);
+void wlserver_wake(void);
+
+/* Yüzey anlık görüntüsü (LVGL pump çağırır).
+ * dirty: 0 yok, 1 yeniden çizim, 2 ilk commit (pencere henüz yok). */
+typedef struct wlsrv_info {
+    intptr_t    id;      /* kararlı yüzey kimliği (wsurf işaretçisi) */
+    int         closed;  /* istemci/yüzey kapandı: pencere yıkılmalı */
+    const char *title;
+    int         w, h;
+    void       *data;    /* XRGB8888 piksel verisi */
+    int         stride;  /* bayt */
+    int         dirty;
+    void       *cookie;  /* wlsrv_present'e geri verilecek */
+} wlsrv_info_t;
+
+int  wlsrv_snapshot(wlsrv_info_t *arr, int max);
+void wlsrv_present(int id, void *cookie);       /* blit sonrası release+frame */
+void wlsrv_focus(int id);                       /* klavye odağı */
+intptr_t wlsrv_focused_id(void);
+void wlserver_close_surface(int id);            /* çerçeve kapatma düğmesi */
+void wlsrv_forget(int id);                      /* kapanmış yüzeyi tablodan sil */
+void wlsrv_pointer_button(int btn, int state);  /* 0 sol, 1 sağ, 2 orta */
+void wlserver_key_evdev(int code, int down);    /* odaklı istemciye tuş */
+int  wlserver_client_count(void);
+
+#endif

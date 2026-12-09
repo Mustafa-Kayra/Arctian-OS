@@ -5,7 +5,7 @@ set -e
 
 if [ -f /root/arctian-desktop.deb ]; then
 	apt-get update -qq || true
-	apt-get install -y --no-install-recommends libsdl2-2.0-0 libdrm2
+	apt-get install -y --no-install-recommends libsdl2-2.0-0 libdrm2 libwayland-server0 libwayland-client0 libxkbcommon0
 	dpkg -i /root/arctian-desktop.deb || apt-get -f install -y
 	rm -f /root/arctian-desktop.deb
 fi
