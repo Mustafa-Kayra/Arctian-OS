@@ -1,4 +1,3 @@
-#include <stdio.h>
 #include "dsk.h"
 #include "dpi.h"
 
@@ -355,7 +354,7 @@ const char *settings_resolution_name(int i) {
     int nw, nh;
     if (!res_native_locked(&nw, &nh)) {
         if (i != 0) return "";
-        snprintf(panel_label, sizeof(panel_label), "%d x %d  (panel)",
+        lv_snprintf(panel_label, sizeof(panel_label), "%d x %d  (panel)",
                  nw, nh);
         return panel_label;
     }
