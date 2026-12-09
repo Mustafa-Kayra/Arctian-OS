@@ -92,14 +92,70 @@ static int clamp_size(int w, int h, int *ow, int *oh) {
     return 0;
 }
 
+static int s_cascade;
+
+static void close_btn_cb(lv_event_t *e) {
+    lv_obj_t *win = lv_event_get_user_data(e);
+    if (win) lv_obj_delete(win);   /* LV_EVENT_DELETE -> yüzey kapanır */
+}
+
+/*
+ * Wayland istemcisi için kendi çerçevemizi çizeriz. Masaüstünün pencere
+ * kayıt sistemine (g_recs) girmeyiz: o tablo lv_obj_clean/tema yenileme
+ * gibi yollarda habersiz silinen nesneler için serbest işaretçi tutuyor.
+ * Sahiplik tamamen burada: nesneyi biz yaratır, LV_EVENT_DELETE ile
+ * silindiğini öğreniriz.
+ */
 static wlwin_t *win_create(intptr_t id, const char *title, int w, int h) {
     int cw, ch;
     clamp_size(w, h, &cw, &ch);
     int tbh = dpi_px(36);
-    lv_obj_t *win = create_window(title && title[0] ? title : "Wayland",
-                                  cw + 2, ch + tbh + 2);
-    if (!win) return NULL;
+    int sw = g_asi->gfx->width(), sh = g_asi->gfx->height();
+
+    lv_obj_t *win = lv_obj_create(lv_screen_active());
+    lv_obj_remove_style_all(win);
+    lv_obj_set_style_bg_color(win, lv_color_hex(0x121722), 0);
+    lv_obj_set_style_bg_opa(win, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(win, dpi_px(12), 0);
+    lv_obj_set_style_border_width(win, 1, 0);
+    lv_obj_set_style_border_color(win, lv_color_hex(0x2A3244), 0);
+    lv_obj_set_style_pad_all(win, 0, 0);
+    lv_obj_set_size(win, cw + 2, ch + tbh + 2);
+    int ox = (sw - (cw + 2)) / 2 + (s_cascade % 6) * dpi_px(24) - dpi_px(60);
+    int oy = (sh - (ch + tbh + 2)) / 2 + (s_cascade % 6) * dpi_px(24) - dpi_px(60);
+    if (ox < 0) ox = 0;
+    if (oy < 0) oy = 0;
+    lv_obj_set_pos(win, ox, oy);
     lv_obj_remove_flag(win, LV_OBJ_FLAG_SCROLLABLE);
+    s_cascade++;
+
+    /* başlık çubuğu */
+    lv_obj_t *bar = lv_obj_create(win);
+    lv_obj_remove_style_all(bar);
+    lv_obj_set_style_bg_color(bar, lv_color_hex(0x1B2230), 0);
+    lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(bar, dpi_px(12), 0);
+    lv_obj_set_size(bar, cw, tbh);
+    lv_obj_set_pos(bar, 1, 1);
+    lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *lbl = lv_label_create(bar);
+    lv_label_set_text(lbl, title && title[0] ? title : "Wayland");
+    lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(lbl, cw - dpi_px(56));
+    lv_obj_set_style_text_color(lbl, lv_color_hex(0xE6EBF5), 0);
+    lv_obj_align(lbl, LV_ALIGN_LEFT_MID, dpi_px(12), 0);
+
+    lv_obj_t *cl = lv_button_create(bar);
+    lv_obj_set_size(cl, dpi_px(26), dpi_px(26));
+    lv_obj_align(cl, LV_ALIGN_RIGHT_MID, -dpi_px(8), 0);
+    lv_obj_set_style_bg_color(cl, lv_color_hex(0xC42B1C), 0);
+    lv_obj_set_style_radius(cl, LV_RADIUS_CIRCLE, 0);
+    lv_obj_add_event_cb(cl, close_btn_cb, LV_EVENT_CLICKED, win);
+    lv_obj_t *xl = lv_label_create(cl);
+    lv_label_set_text(xl, "x");
+    lv_obj_set_style_text_color(xl, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_center(xl);
 
     wlwin_t *w2 = calloc(1, sizeof *w2);
     if (!w2) { lv_obj_delete(win); return NULL; }
@@ -120,6 +176,8 @@ static wlwin_t *win_create(intptr_t id, const char *title, int w, int h) {
     lv_obj_add_event_cb(win, on_win_deleted, LV_EVENT_DELETE, w2);
     w2->next = s_wins;
     s_wins = w2;
+    fprintf(stderr, "[wlshell] pencere: %s %dx%d\n",
+            title ? title : "?", cw, ch);
     return w2;
 }
 

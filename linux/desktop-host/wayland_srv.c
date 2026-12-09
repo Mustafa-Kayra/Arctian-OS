@@ -863,12 +863,13 @@ static void run_cmd(cmd_t *cm) {
         keyboard_focus(f);
         break;
     case CMD_CLOSE: {
-        /* Yalnız bu istemcinin bağlantısı kesilir; diğer istemciler yaşar. */
-        SDL_LockMutex(s_mu);
+        /* İstemciyi zorla düşürmek yerine kapatma isteği gönderilir:
+         * zaten kapanmış bir wl_client üzerinde wl_client_destroy
+         * çağırmak libwayland içinde çöküyor. */
         wlsurf_t *s = cm->a1;
-        struct wl_client *cl = s ? s->client : NULL;
-        SDL_UnlockMutex(s_mu);
-        if (cl) wl_client_destroy(cl);
+        if (!s || s->closed) break;
+        if (s->xdg_toplevel)
+            xdg_toplevel_send_close(s->xdg_toplevel);
         break;
     }
     case CMD_KEY: {
