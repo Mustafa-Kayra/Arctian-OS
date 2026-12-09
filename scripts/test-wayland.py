@@ -131,9 +131,10 @@ def main():
         client = os.environ.get("WL_CLIENT", "arctian-wltest")
         if client == "firefox":
             send("mkdir -p /home/arctian/bos; "
-                 "XDG_RUNTIME_DIR=/run/arctian-wayland GDK_BACKEND=wayland "
-                 "MOZ_ENABLE_WAYLAND=1 HOME=/home/arctian "
-                 "firefox-esr --no-remote about:about > /tmp/wltest.log 2>&1 &")
+                 "XDG_RUNTIME_DIR=/run/arctian-wayland WAYLAND_DISPLAY=wayland-0 "
+                 "GDK_BACKEND=wayland MOZ_ENABLE_WAYLAND=1 HOME=/home/arctian "
+                 "WAYLAND_DEBUG=1 firefox-esr --no-remote about:blank "
+                 "> /tmp/wltest.log 2>&1 &")
             pump(75)
         else:
             send("XDG_RUNTIME_DIR=/run/arctian-wayland arctian-wltest > /tmp/wltest.log 2>&1 &")

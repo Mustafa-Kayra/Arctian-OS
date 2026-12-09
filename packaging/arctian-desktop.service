@@ -10,12 +10,13 @@ Environment=HOME=/var/lib/arctian-desktop
 Environment=XDG_RUNTIME_DIR=/run/arctian-wayland
 Environment=WAYLAND_DISPLAY=wayland-0
 RuntimeDirectory=arctian-wayland
-RuntimeDirectoryMode=0755
+RuntimeDirectoryMode=1777
 ExecStartPre=/usr/bin/mkdir -p /var/lib/arctian-desktop
 ExecStart=/usr/bin/arctian-desktop
-# Wayland soketi 0660 root:root doğar; istemciler yazabilsin diye yalnız
-# soketin izni açılır (dizin root'a ait ve yazılabilir kalmaz — soket
-# değiştirme saldırısına kapalı). A5'te logind oturum sahipliğine geçer.
+# Wayland soketi 0660 root:root doğar. Dizin yapışkan bitli (1777):
+# istemciler kendi yardımcı soketlerini açabilir, ama başkasının dosyasını
+# silemez — wayland-0 yerine başka soket koyma saldırısı kapalı.
+# A5'te oturum sahipliğine (logind) taşınacak.
 ExecStartPost=/bin/sh -c 'for i in $(seq 1 50); do [ -S /run/arctian-wayland/wayland-0 ] && chmod 0666 /run/arctian-wayland/wayland-0 && break; sleep 0.1; done'
 Restart=on-failure
 RestartSec=3
