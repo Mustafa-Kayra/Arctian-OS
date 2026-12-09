@@ -94,6 +94,7 @@ static void pool_unref(wlpool_t *p) {
 
 /* ---- Wayland yüzeyi ---- */
 typedef struct wlsurf {
+    uint64_t serial;        /* adres yeniden kullanımına dayanmayan kimlik */
     struct wl_client  *client;
     struct wl_resource *surface;
     struct wl_resource *xdg_surface;
@@ -151,6 +152,7 @@ static int s_ptr_inside;
 static int s_gmx, s_gmy;       /* son pump fare durumu */
 static uint32_t s_gbtn;
 static uint32_t s_serial = 1;
+static uint64_t s_surf_serial = 1;
 
 static struct xkb_context *s_xkb_ctx;
 static struct xkb_keymap  *s_xkb_keymap;
@@ -434,6 +436,7 @@ static void compositor_create_surface(struct wl_client *cl, struct wl_resource *
     wlsurf_t *s = calloc(1, sizeof *s);
     if (!s) { wl_resource_post_no_memory(res); return; }
     s->client = cl;
+    s->serial = ++s_surf_serial;
     s->surface = wl_resource_create(cl, &wl_surface_interface, 4, id);
     if (!s->surface) { free(s); return; }
     wl_resource_set_implementation(s->surface, &surface_if, s, surface_destroy_res);
@@ -867,14 +870,15 @@ static void run_cmd(cmd_t *cm) {
          * bırakılmış olabilir. İstemci zorla düşürülmez (zaten kapanmış
          * bir wl_client üzerinde wl_client_destroy çöküyor), kapatma
          * isteği gönderilir. */
-        intptr_t id = (intptr_t)cm->a1;
+        uint64_t serial = (uint64_t)(uintptr_t)cm->a1;
         SDL_LockMutex(s_mu);
         wlsurf_t *s = NULL;
         for (wlsurf_t *it = s_surfs; it; it = it->next)
-            if ((intptr_t)it == id) { s = it; break; }
+            if (it->serial == serial) { s = it; break; }
+        /* Kaynak kilit altında kullanılır: yüzey bu arada serbest
+         * bırakılırsa işaretçi elimizde kalmasın. */
+        if (s && s->xdg_toplevel) xdg_toplevel_send_close(s->xdg_toplevel);
         SDL_UnlockMutex(s_mu);
-        if (!s) break;
-        if (s->xdg_toplevel) xdg_toplevel_send_close(s->xdg_toplevel);
         break;
     }
     case CMD_KEY: {
@@ -1063,6 +1067,7 @@ int wlsrv_snapshot(wlsrv_info_t *arr, int max) {
     for (wlsurf_t *s = s_surfs; s && n < max; s = s->next) {
         if (s->closed) {
             arr[n].id = (intptr_t)s;
+            arr[n].serial = s->serial;
             arr[n].closed = 1;
             arr[n].title = s->title;
             arr[n].w = arr[n].h = 0;
@@ -1075,6 +1080,7 @@ int wlsrv_snapshot(wlsrv_info_t *arr, int max) {
         }
         if (!s->cur) continue;
         arr[n].id       = (intptr_t)s;
+        arr[n].serial   = s->serial;
         arr[n].closed   = s->closed;
         arr[n].title    = s->title;
         arr[n].w        = s->cur->w;
@@ -1167,6 +1173,19 @@ intptr_t wlsrv_focused_id(void) {
     wlsurf_t *s = s_focus;
     SDL_UnlockMutex(s_mu);
     return s ? (intptr_t)s : 0;
+}
+
+void wlserver_close_surface_serial(uint64_t serial) {
+    SDL_LockMutex(s_mu);
+    wlsurf_t *s = NULL;
+    for (wlsurf_t *it = s_surfs; it; it = it->next)
+        if (it->serial == serial) { s = it; break; }
+    if (s) s->closed = 1;
+    SDL_UnlockMutex(s_mu);
+    if (s) {
+        post_cmd(CMD_CLOSE, (void *)(uintptr_t)serial, 0, 0);
+        wlserver_wake();
+    }
 }
 
 void wlserver_close_surface(intptr_t id) {

@@ -19,6 +19,9 @@
 
 typedef struct wlwin {
     intptr_t id;
+    uint64_t serial;
+    int32_t rx, ry, rw, rh;   /* büyütmeden önceki geometri */
+    int maximized;
     lv_obj_t *win, *canvas, *bar, *lbl, *btn;
     uint32_t *cvbuf;
     int w, h;
@@ -42,7 +45,7 @@ static void on_win_deleted(lv_event_t *e) {
     w->canvas = NULL;
     free(w->cvbuf);
     w->cvbuf = NULL;
-    wlserver_close_surface(w->id);
+    wlserver_close_surface_serial(w->serial);
 }
 
 /* Ölü köprü kayıtlarını (LVGL nesnesi silinmiş) tablodan düşür. */
@@ -129,24 +132,32 @@ static void bar_release_cb(lv_event_t *e) {
     if (d) d->active = 0;
 }
 
-static int32_t s_restore_x, s_restore_y, s_restore_w, s_restore_h;
+static void layout_frame(wlwin_t *w) {
+    int tbh = dpi_px(36);
+    int fw = lv_obj_get_width(w->win);
+    if (w->bar) lv_obj_set_size(w->bar, fw - 2, tbh);
+    if (w->lbl) lv_obj_set_width(w->lbl, fw - dpi_px(2) - dpi_px(56));
+    if (w->btn) lv_obj_align(w->btn, LV_ALIGN_RIGHT_MID, -dpi_px(8), 0);
+}
 
 static void bar_dbl_cb(lv_event_t *e) {
-    lv_obj_t *win = lv_event_get_user_data(e);
-    if (!win) return;
-    if (lv_obj_has_flag(win, LV_OBJ_FLAG_USER_1)) {
-        lv_obj_set_size(win, s_restore_w, s_restore_h);
-        lv_obj_set_pos(win, s_restore_x, s_restore_y);
-        lv_obj_remove_flag(win, LV_OBJ_FLAG_USER_1);
-        return;
+    wlwin_t *w = lv_event_get_user_data(e);
+    if (!w || !w->win) return;
+    if (w->maximized) {
+        lv_obj_set_size(w->win, w->rw, w->rh);
+        lv_obj_set_pos(w->win, w->rx, w->ry);
+        w->maximized = 0;
+    } else {
+        w->rx = lv_obj_get_x(w->win);
+        w->ry = lv_obj_get_y(w->win);
+        w->rw = lv_obj_get_width(w->win);
+        w->rh = lv_obj_get_height(w->win);
+        lv_obj_set_size(w->win, g_asi->gfx->width() - 2,
+                        g_asi->gfx->height() - 2);
+        lv_obj_set_pos(w->win, 0, 0);
+        w->maximized = 1;
     }
-    s_restore_x = lv_obj_get_x(win);
-    s_restore_y = lv_obj_get_y(win);
-    s_restore_w = lv_obj_get_width(win);
-    s_restore_h = lv_obj_get_height(win);
-    lv_obj_set_size(win, g_asi->gfx->width() - 2, g_asi->gfx->height() - 2);
-    lv_obj_set_pos(win, 0, 0);
-    lv_obj_add_flag(win, LV_OBJ_FLAG_USER_1);
+    layout_frame(w);
 }
 
 /*
@@ -156,7 +167,10 @@ static void bar_dbl_cb(lv_event_t *e) {
  * Sahiplik tamamen burada: nesneyi biz yaratır, LV_EVENT_DELETE ile
  * silindiğini öğreniriz.
  */
-static wlwin_t *win_create(intptr_t id, const char *title, int w, int h) {
+static void layout_frame(wlwin_t *w);
+
+static wlwin_t *win_create(intptr_t id, uint64_t serial, const char *title,
+                           int w, int h) {
     int cw, ch;
     clamp_size(w, h, &cw, &ch);
     int tbh = dpi_px(36);
@@ -196,7 +210,6 @@ static wlwin_t *win_create(intptr_t id, const char *title, int w, int h) {
         lv_obj_add_event_cb(bar, bar_press_cb, LV_EVENT_PRESSED, drag);
         lv_obj_add_event_cb(bar, bar_pressing_cb, LV_EVENT_PRESSING, drag);
         lv_obj_add_event_cb(bar, bar_release_cb, LV_EVENT_RELEASED, drag);
-        lv_obj_add_event_cb(bar, bar_dbl_cb, LV_EVENT_DOUBLE_CLICKED, win);
     }
 
     lv_obj_t *lbl = lv_label_create(bar);
@@ -220,6 +233,7 @@ static wlwin_t *win_create(intptr_t id, const char *title, int w, int h) {
     wlwin_t *w2 = calloc(1, sizeof *w2);
     if (!w2) { lv_obj_delete(win); return NULL; }
     w2->id = id;
+    w2->serial = serial;
     w2->w = cw;
     w2->h = ch;
     w2->cvbuf = malloc((size_t)cw * ch * 4);
@@ -237,6 +251,7 @@ static wlwin_t *win_create(intptr_t id, const char *title, int w, int h) {
     w2->lbl = lbl;
     w2->btn = cl;
     lv_obj_add_event_cb(win, on_win_deleted, LV_EVENT_DELETE, w2);
+    lv_obj_add_event_cb(bar, bar_dbl_cb, LV_EVENT_DOUBLE_CLICKED, w2);
     w2->next = s_wins;
     s_wins = w2;
     fprintf(stderr, "[wlshell] pencere: %s %dx%d\n",
@@ -259,9 +274,7 @@ static int win_resize_canvas(wlwin_t *w, int cw, int ch) {
     lv_obj_set_size(w->win, sw + 2, sh + tbh + 2);
     lv_obj_set_pos(w->canvas, 1, tbh + 1);
     /* Başlık çubuğu ve düğme yeni genişliğe uyar. */
-    if (w->bar) lv_obj_set_size(w->bar, sw, tbh);
-    if (w->lbl) lv_obj_set_width(w->lbl, sw - dpi_px(56));
-    if (w->btn) lv_obj_align(w->btn, LV_ALIGN_RIGHT_MID, -dpi_px(8), 0);
+    layout_frame(w);
     return 0;
 }
 
@@ -327,7 +340,8 @@ void wl_shell_pump(int mx, int my, uint32_t buttons) {
             continue;
         }
         if (!w) {
-            w = win_create(arr[i].id, arr[i].title, arr[i].w, arr[i].h);
+            w = win_create(arr[i].id, arr[i].serial, arr[i].title,
+                           arr[i].w, arr[i].h);
             if (w) fprintf(stderr, "[wlshell] pencere: %s %dx%d\n",
                            arr[i].title ? arr[i].title : "?", arr[i].w, arr[i].h);
         }

@@ -24,6 +24,7 @@ void wlserver_wake(void);
  * dirty: 0 yok, 1 yeniden çizim, 2 ilk commit (pencere henüz yok). */
 typedef struct wlsrv_info {
     intptr_t    id;      /* kararlı yüzey kimliği (wsurf işaretçisi) */
+    uint64_t    serial;  /* adres yeniden kullanımına dayanmayan kimlik */
     int         closed;  /* istemci/yüzey kapandı: pencere yıkılmalı */
     const char *title;
     int         w, h;
@@ -38,6 +39,7 @@ void wlsrv_present(intptr_t id, void *cookie);       /* blit sonrası release+fr
 void wlsrv_focus(intptr_t id);                       /* klavye odağı */
 intptr_t wlsrv_focused_id(void);
 void wlserver_close_surface(intptr_t id);            /* çerçeve kapatma düğmesi */
+void wlserver_close_surface_serial(uint64_t serial);  /* seri ile kapat (güvenli) */
 void wlsrv_forget(intptr_t id);
 void wlsrv_unpin(void *cookie);                   /* snapshot buffer'ını bırak */
 int  wlsrv_copy_pixels(void *cookie, void *dst, int dst_stride, int max_w, int max_h);                      /* kapanmış yüzeyi tablodan sil */
