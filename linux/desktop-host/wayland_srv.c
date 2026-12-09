@@ -22,8 +22,10 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -302,6 +304,10 @@ static void shm_create_pool(struct wl_client *cl, struct wl_resource *res,
     }
     p->size = (size_t)size;
     p->refs = 1;
+    /* İstemci havuzu sonradan ftruncate ile küçültürse eşlenen sayfalar
+     * SIGBUS üretir. Mümkünse shrink'e karşı mühürle (memfd). */
+    if (p->fd >= 0)
+        fcntl(p->fd, F_ADD_SEALS, F_SEAL_SHRINK);
     struct wl_resource *pool = wl_resource_create(cl, &wl_shm_pool_interface, 1, id);
     if (!pool) {
         munmap(p->map, p->size);
@@ -334,10 +340,17 @@ static void surface_destroy_res(struct wl_resource *res) {
     s->xdg_toplevel = NULL;
     s->xdg_surface = NULL;
     SDL_UnlockMutex(s_mu);
-    /* Destructor'ları rol kaynaklarını bırakır; wlsurf_t'ye yazmazlar
-     * (alanlar zaten NULL). */
-    if (toplevel_res) wl_resource_destroy(toplevel_res);
-    if (surface_res) wl_resource_destroy(surface_res);
+    /* Destructor'lar wlsurf_t'ye geri yazar; yüzey bu arada
+     * wlsrv_forget ile serbest bırakılabileceği için user_data önce
+     * NULL'lanır. */
+    if (toplevel_res) {
+        wl_resource_set_user_data(toplevel_res, NULL);
+        wl_resource_destroy(toplevel_res);
+    }
+    if (surface_res) {
+        wl_resource_set_user_data(surface_res, NULL);
+        wl_resource_destroy(surface_res);
+    }
 }
 
 static void surface_attach(struct wl_client *cl, struct wl_resource *res,
@@ -1092,6 +1105,18 @@ int wlsrv_copy_pixels(void *cookie, void *dst, int dst_stride, int max_w, int ma
     if (src) {
         int cw = b->w < max_w ? b->w : max_w;
         int ch = b->h < max_h ? b->h : max_h;
+        /* Dosya gerçekten bu kadar büyük mü? İstemci ftruncate ile
+         * küçültmüş olabilir; EOF ötesine dokunmamak SIGBUS'u önler. */
+        if (b->pool && b->pool->fd >= 0) {
+            struct stat st;
+            if (fstat(b->pool->fd, &st) == 0) {
+                off_t avail = st.st_size - (off_t)b->offset;
+                int max_rows = avail > 0 ? (int)(avail / (b->stride ? b->stride : 1)) : 0;
+                if (ch > max_rows) ch = max_rows;
+            } else {
+                ch = 0;
+            }
+        }
         for (int y = 0; y < ch; y++) {
             memcpy((uint8_t *)dst + (size_t)y * dst_stride,
                    src + (size_t)y * b->stride, (size_t)cw * 4);

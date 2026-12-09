@@ -43,7 +43,8 @@ static int reap_dead_windows(void) {
         if (w->win && (!w->rec || !winrec_alive(w->rec))) {
             *pp = w->next;
             wlserver_close_surface(w->id);
-            if (w->win) lv_obj_delete(w->win);
+            /* Pencere LVGL tarafından zaten silindi (win_close_rec);
+             * burada tekrar silmek çift serbest bırakma olur. */
             free(w->cvbuf);
             free(w);
             reaped = 1;
