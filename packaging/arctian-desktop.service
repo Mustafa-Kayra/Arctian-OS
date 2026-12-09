@@ -1,0 +1,16 @@
+[Unit]
+Description=Arctian OS Liquid Glass Masaustu (SDL KMSDRM)
+After=systemd-logind.service systemd-udevd.service
+Wants=systemd-logind.service
+ConditionPathExists=/usr/bin/arctian-desktop
+
+[Service]
+Type=simple
+Environment=HOME=/var/lib/arctian-desktop
+ExecStartPre=/usr/bin/mkdir -p /var/lib/arctian-desktop
+ExecStart=/usr/bin/arctian-desktop
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

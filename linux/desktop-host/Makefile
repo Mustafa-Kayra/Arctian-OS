@@ -19,8 +19,9 @@ INC := -I$(ROOT)/include/arctian -I$(ROOT)/main_kernel -I$(ROOT)/kernel_plus/dri
        -I$(ROOT)/third_party/lvgl -I$(ROOT)/third_party/mbedtls/include \
        -DLV_CONF_INCLUDE_SIMPLE -DARCTIAN_VERSION_STR=\"1.4.1\" -DARCTIAN_AUTOUSER -DARCTIAN_HOSTED -DARCTIAN_DEBUG_BOOT
 
-CFLAGS    := -std=gnu11 -O2 -g -Wall -D_GNU_SOURCE -Wno-deprecated-declarations -MMD -MP $(INC)
-LDLIBS    := -lSDL2 -lpthread -lm
+DRM_CFLAGS:= $(shell pkg-config --cflags libdrm 2>/dev/null || echo -I/usr/include/libdrm)
+CFLAGS    := $(DRM_CFLAGS) -std=gnu11 -O2 -g -Wall -D_GNU_SOURCE -Wno-deprecated-declarations -MMD -MP $(INC)
+LDLIBS    := -lSDL2 -ldrm -lpthread -lm
 
 DESKTOP_C := $(wildcard $(ROOT)/desktop/*.c) $(ROOT)/desktop/port/lv_port.c \
              $(ROOT)/desktop/theme/adl_wolf.c $(ROOT)/lib/png.c $(ROOT)/lib/svg.c

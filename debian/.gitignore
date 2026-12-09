@@ -21,3 +21,5 @@
 /config/hooks/live/0050-*
 # derleme sırasında docs/migration buraya kopyalanır
 /includes.chroot/usr/share/doc/arctian-migration/
+/config/packages.chroot/
+/config/includes.chroot/root/

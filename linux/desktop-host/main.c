@@ -35,8 +35,20 @@ static void pump_throttled(void);
 void   asi_linux_set_root(const char *dir);
 void   asi_linux_install_crash_handler(void);
 
+/* kmsout.c — EGL'siz DRM dumb-buffer çıkışı */
+int  kmsout_open(int *w, int *h);
+void kmsout_blit(const uint32_t *src, int sw, int sh, int x, int y, int w, int h,
+		 int mx, int my);
+void kmsout_close(void);
+int  kms_w(void);
+int  kms_h(void);
+/* evinput.c — /dev/input (evdev) girdi okuyucusu */
+int  evinput_start(int scr_w, int scr_h);
+void evinput_stop(void);
+
 /* ---- durum ---- */
 static int   G_W = 1280, G_H = 720;
+static int   G_W_SET, G_H_SET;       /* kullanıcı --w/--h verdi mi */
 static uint32_t *G_FB;
 static int   G_HEADLESS;
 static long  G_MAX_FRAMES = -1;      /* -1 = sonsuz */
@@ -51,6 +63,7 @@ static long  G_TYPE_FRAME = -1;
 
 static SDL_Window   *G_WIN;
 static SDL_Surface  *G_SURF;
+static int   G_KMS;                  /* DRM dumb-buffer çıkışı etkin */
 
 /* ---- girdi durumu (asi_input_t arka tarafı) ---- */
 static int       s_mx, s_my;
@@ -80,7 +93,13 @@ static uint32_t g_rgb(uint8_t r, uint8_t g2, uint8_t b) {
 }
 
 static void blit_rect(int x, int y, int w, int h) {
+    static int s_dbg_blit;
     if (!G_SURF || !G_FB) return;
+    if (G_KMS && !s_dbg_blit) {
+        s_dbg_blit = 1;
+        fprintf(stderr, "[host] blit başlıyor: fb %dx%d surf %dx%d mod %dx%d\n",
+                G_W, G_H, G_SURF->w, G_SURF->h, kms_w(), kms_h());
+    }
     if (x < 0) { w += x; x = 0; }
     if (y < 0) { h += y; y = 0; }
     if (x + w > G_W) w = G_W - x;
@@ -103,6 +122,7 @@ static void blit_rect(int x, int y, int w, int h) {
     if (SDL_MUSTLOCK(G_SURF)) SDL_UnlockSurface(G_SURF);
     SDL_Rect r = { x, y, w, h };
     SDL_UpdateWindowSurfaceRects(G_WIN, &r, 1);
+    if (G_KMS) kmsout_blit(G_FB, G_W, G_H, x, y, w, h, s_mx, s_my);
 }
 
 static void g_present(void) {
@@ -118,6 +138,11 @@ static void g_present_rect(int x, int y, int w, int h) {
 }
 
 static int g_set_mode(int w, int h) {
+    static int s_dbg_mode;
+    if (G_KMS && !s_dbg_mode) {
+        s_dbg_mode = 1;
+        fprintf(stderr, "[host] set_mode(%dx%d) çağrıldı (mod %dx%d)\n", w, h, kms_w(), kms_h());
+    }
     if (w < 320 || h < 240 || w > 3840 || h > 2160) return -1;
     SDL_Surface *ns = 0;
     int resized = 0;
@@ -435,11 +460,22 @@ int main(int argc, char **argv) {
             if (sep) { *sep = 0; G_TYPE_FRAME = atol(argv[i]); snprintf(G_TYPE, sizeof(G_TYPE), "%s", sep + 1); }
         }
         else if (!strcmp(argv[i], "--home") && i + 1 < argc) root = argv[++i];
-        else if (!strcmp(argv[i], "--w") && i + 1 < argc) G_W = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--h") && i + 1 < argc) G_H = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--w") && i + 1 < argc) { G_W = atoi(argv[++i]); G_W_SET = 1; }
+        else if (!strcmp(argv[i], "--h") && i + 1 < argc) { G_H = atoi(argv[++i]); G_H_SET = 1; }
     }
 
     if (G_HEADLESS) setenv("SDL_VIDEODRIVER", "dummy", 0);
+    if (!G_HEADLESS) {
+        /* KMS çıkışı varsa EGL'siz yolu kullan: SDL'i dummy sürücüye al,
+         * pencere boyutunu ekran moduna eşitle. */
+        int kw = 0, kh = 0;
+        if (kmsout_open(&kw, &kh) == 0) {
+            G_KMS = 1;
+            if (!G_W_SET) G_W = kw;
+            if (!G_H_SET) G_H = kh;
+            setenv("SDL_VIDEODRIVER", "dummy", 1);
+        }
+    }
     SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0) {
         fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
@@ -459,8 +495,15 @@ int main(int argc, char **argv) {
         fprintf(stderr, "SDL_GetWindowSurface: %s\n", SDL_GetError());
         return 1;
     }
+    fprintf(stderr, "[host] pencere yüzeyi: %dx%d (%s)\n",
+            G_SURF->w, G_SURF->h, SDL_GetPixelFormatName(G_SURF->format->format));
     G_FB = calloc((size_t)G_W * G_H, 4);
     if (!G_FB) return 1;
+    if (G_KMS) {
+        if (evinput_start(G_W, G_H))
+            fprintf(stderr, "[host] evdev girdi başlatılamadı\n");
+        printf("[host] KMS dumb-buffer çıkışı: %dx%d\n", G_W, G_H);
+    }
 
     asi_linux_install_crash_handler();
     if (root) asi_linux_set_root(root);
