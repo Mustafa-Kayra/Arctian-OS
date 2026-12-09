@@ -280,12 +280,19 @@ int main(void) {
     buf_res = make_buffer();
     if (!buf_res) { fprintf(stderr, "[wltoy] buffer yaratılamadı\n"); return 1; }
 
-    int frames = 0;
+    /* Sınır yalnızca ARCTIAN_WLTOY_DISPATCH_LIMIT verildiğinde uygulanır:
+     * varsayılan olarak istemci bağlantı kapanana kadar açık kalır. */
+    long dispatch_limit = 0;
+    const char *lim = getenv("ARCTIAN_WLTOY_DISPATCH_LIMIT");
+    if (lim && *lim) dispatch_limit = strtol(lim, NULL, 10);
+
+    long frames = 0;
     while (wl_display_dispatch(disp) >= 0) {
-        if (++frames == 400)
+        ++frames;
+        if (frames == 400)
             fprintf(stderr, "[wltoy] DURUM keymap=%d kbd_enter=%d ptr_enter=%d\n",
                     kbd_keymap_ok, kbd_enter_ok, ptr_enter_ok);
-        if (frames > 700) break;
+        if (dispatch_limit > 0 && frames >= dispatch_limit) break;
     }
     return 0;
 }
