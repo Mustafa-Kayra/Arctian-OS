@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include "dsk.h"
 #include "dpi.h"
 
@@ -262,6 +263,13 @@ void shell_rebuild(void) {
 }
 
 
+/* Fiziksel panel kilidi (KMS): dogal mod disindaki cozunurlukler
+ * uygulanamaz; arayuz tek seceneke iner. Donus: 0=kilitli, -1=serbest. */
+static int res_native_locked(int *nw, int *nh) {
+    if (!g_asi || !g_asi->gfx || !g_asi->gfx->native_mode) return -1;
+    return g_asi->gfx->native_mode(nw, nh);
+}
+
 void shell_apply_resolution(int idx) {
     if (idx < 0 || idx >= RES_OPT_N) return;
     if (!g_asi || !g_asi->gfx || !g_asi->gfx->set_mode) return;
@@ -323,6 +331,8 @@ void shell_apply_resolution(int idx) {
 
 
 void boot_apply_saved_resolution(void) {
+    int nw, nh;
+    if (!res_native_locked(&nw, &nh)) return;  /* panel modu zaten aktif */
     int idx = kv_get_int("res", RES_DEFAULT_IDX);
     if (idx < 0 || idx >= RES_OPT_N) idx = RES_DEFAULT_IDX;
     if (!g_asi || !g_asi->gfx || !g_asi->gfx->set_mode) return;
@@ -335,13 +345,26 @@ void boot_apply_saved_resolution(void) {
 }
 
 
-int settings_resolution_count(void) { return RES_OPT_N; }
+int settings_resolution_count(void) {
+    int nw, nh;
+    return res_native_locked(&nw, &nh) ? RES_OPT_N : 1;
+}
 
 const char *settings_resolution_name(int i) {
+    static char panel_label[32];
+    int nw, nh;
+    if (!res_native_locked(&nw, &nh)) {
+        if (i != 0) return "";
+        snprintf(panel_label, sizeof(panel_label), "%d x %d  (panel)",
+                 nw, nh);
+        return panel_label;
+    }
     return (i >= 0 && i < RES_OPT_N) ? g_res_opts[i].label : "";
 }
 
 int settings_resolution_current(void) {
+    int nw, nh;
+    if (!res_native_locked(&nw, &nh)) return 0;
     int w = g_asi->gfx->width(), h = g_asi->gfx->height();
     for (int i = 0; i < RES_OPT_N; i++)
         if (g_res_opts[i].w == w && g_res_opts[i].h == h) return i;
@@ -349,6 +372,13 @@ int settings_resolution_current(void) {
 }
 
 int settings_resolution_set(int i) {
+    int nw, nh;
+    if (!res_native_locked(&nw, &nh)) {
+        /* Kilitli: yalnizca panel modu secilebilir, kalici kayit
+         * baska baglamda yanlis cozunurluk uygulamasin diye yazilmaz. */
+        if (i != 0) return -1;
+        return 0;
+    }
     if (i < 0 || i >= RES_OPT_N) return -1;
     char b[8];
     itoa_buf(i, b, sizeof(b));

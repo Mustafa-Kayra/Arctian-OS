@@ -188,12 +188,20 @@ static int g_set_mode(int w, int h) {
     return 0;
 }
 
+static int g_native_mode(int *w, int *h) {
+    if (!G_KMS) return -1;
+    if (w) *w = kms_w();
+    if (h) *h = kms_h();
+    return 0;
+}
+
 static void g_flip(void) { g_present(); }
 
 static asi_gfx_t s_gfx = {
     .width = g_width, .height = g_height, .framebuffer = g_framebuffer,
     .rgb = g_rgb, .present = g_present, .set_mode = g_set_mode,
     .present_rect = g_present_rect, .flip = g_flip,
+    .native_mode = g_native_mode,
 };
 
 /* ---- input ---- */
