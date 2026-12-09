@@ -43,6 +43,7 @@ static int reap_dead_windows(void) {
         if (w->win && (!w->rec || !winrec_alive(w->rec))) {
             *pp = w->next;
             wlserver_close_surface(w->id);
+            if (w->win) lv_obj_delete(w->win);
             free(w->cvbuf);
             free(w);
             reaped = 1;
@@ -64,7 +65,10 @@ static void win_destroy(wlwin_t *w) {
     wlwin_t **pp = &s_wins;
     while (*pp && *pp != w) pp = &(*pp)->next;
     if (*pp) *pp = w->next;
-    if (w->win) lv_obj_delete(w->win);
+    /* Pencere kaydı (g_recs) da kapatılmalı: aksi hâlde serbest bırakılmış
+     * lv_obj_t işaretçisi masaüstü pencere tablosunda kalır. */
+    if (w->rec && winrec_alive(w->rec)) win_close_rec(w->rec);
+    else if (w->win) lv_obj_delete(w->win);
     free(w->cvbuf);
     free(w);
 }
@@ -140,11 +144,10 @@ static void win_blit(wlwin_t *w, wlsrv_info_t *inf) {
     }
     int cw = w->w < inf->w ? w->w : inf->w;
     int ch = w->h < inf->h ? w->h : inf->h;
-    const uint8_t *src = inf->data;
-    uint8_t *dst = (uint8_t *)w->cvbuf;
-    for (int y = 0; y < ch; y++)
-        memcpy(dst + (size_t)y * w->w * 4,
-               src + (size_t)y * inf->stride, (size_t)cw * 4);
+    /* Kopyalama compositor kilidi altında yapılır: istemci tam bu sırada
+     * wl_shm_pool.resize yapsa bile eşleme taşınamaz. */
+    if (wlsrv_copy_pixels(inf->cookie, w->cvbuf, w->w * 4, cw, ch) <= 0)
+        return;
     static int dbg;
     if (dbg < 2) {
         dbg++;

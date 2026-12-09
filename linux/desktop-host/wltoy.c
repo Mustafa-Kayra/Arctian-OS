@@ -47,10 +47,18 @@ static struct wl_buffer *make_buffer(void) {
     pix_size = (size_t)W * H * 4;
     int fd = memfd_alloc(pix_size);
     if (fd < 0) return NULL;
+    /* ARCTIAN_WLTOY_RESIZE=1: küçük havuzla başla, wl_shm_pool.resize ile
+     * büyüt — compositor'ün resize yolunu gerçekten sınar. */
+    int want_resize = getenv("ARCTIAN_WLTOY_RESIZE") != NULL;
+    int32_t pool_size = want_resize ? (int32_t)(pix_size / 4) : (int32_t)pix_size;
     pix = mmap(NULL, pix_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (pix == MAP_FAILED) { close(fd); return NULL; }
-    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, (int32_t)pix_size);
+    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, pool_size);
     close(fd);
+    if (want_resize) {
+        wl_shm_pool_resize(pool, (int32_t)pix_size);
+        fprintf(stderr, "[wltoy] pool resize: %d -> %d\n", pool_size, (int32_t)pix_size);
+    }
     struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, W, H, W * 4,
                                                       WL_SHM_FORMAT_XRGB8888);
     wl_shm_pool_destroy(pool);
