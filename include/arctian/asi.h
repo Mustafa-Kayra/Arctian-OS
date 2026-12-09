@@ -85,6 +85,9 @@ typedef struct {
     /* VSync atomik sayfa cevirme (BGA Y_OFFSET / VirtIO flush / GOP yedegi).
      * Yapisal ABI icin EN SONA eklendi. */
     void       (*flip)(void);
+    /* Fiziksel panel modu (KMS dumb buffer): dogal cozunurluk kilitliyse
+     * 0 doner ve (w,h) doldurulur; kilit yoksa NULL ya da -1. */
+    int        (*native_mode)(int *width, int *height);
 } asi_gfx_t;
 
 typedef struct {

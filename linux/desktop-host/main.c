@@ -35,8 +35,21 @@ static void pump_throttled(void);
 void   asi_linux_set_root(const char *dir);
 void   asi_linux_install_crash_handler(void);
 
+/* kmsout.c — EGL'siz DRM dumb-buffer çıkışı */
+int  kmsout_open(int *w, int *h);
+void kmsout_blit(const uint32_t *src, int sw, int sh, int x, int y, int w, int h,
+		 int mx, int my);
+void kmsout_close(void);
+int  kms_w(void);
+int  kms_h(void);
+/* evinput.c — /dev/input (evdev) girdi okuyucusu */
+int  evinput_start(int scr_w, int scr_h);
+const uint8_t *evinput_keystate(void);
+void evinput_stop(void);
+
 /* ---- durum ---- */
 static int   G_W = 1280, G_H = 720;
+static int   G_W_SET, G_H_SET;       /* kullanıcı --w/--h verdi mi */
 static uint32_t *G_FB;
 static int   G_HEADLESS;
 static long  G_MAX_FRAMES = -1;      /* -1 = sonsuz */
@@ -51,6 +64,7 @@ static long  G_TYPE_FRAME = -1;
 
 static SDL_Window   *G_WIN;
 static SDL_Surface  *G_SURF;
+static int   G_KMS;                  /* DRM dumb-buffer çıkışı etkin */
 
 /* ---- girdi durumu (asi_input_t arka tarafı) ---- */
 static int       s_mx, s_my;
@@ -80,7 +94,13 @@ static uint32_t g_rgb(uint8_t r, uint8_t g2, uint8_t b) {
 }
 
 static void blit_rect(int x, int y, int w, int h) {
+    static int s_dbg_blit;
     if (!G_SURF || !G_FB) return;
+    if (G_KMS && !s_dbg_blit) {
+        s_dbg_blit = 1;
+        fprintf(stderr, "[host] blit başlıyor: fb %dx%d surf %dx%d mod %dx%d\n",
+                G_W, G_H, G_SURF->w, G_SURF->h, kms_w(), kms_h());
+    }
     if (x < 0) { w += x; x = 0; }
     if (y < 0) { h += y; y = 0; }
     if (x + w > G_W) w = G_W - x;
@@ -103,6 +123,7 @@ static void blit_rect(int x, int y, int w, int h) {
     if (SDL_MUSTLOCK(G_SURF)) SDL_UnlockSurface(G_SURF);
     SDL_Rect r = { x, y, w, h };
     SDL_UpdateWindowSurfaceRects(G_WIN, &r, 1);
+    if (G_KMS) kmsout_blit(G_FB, G_W, G_H, x, y, w, h, s_mx, s_my);
 }
 
 static void g_present(void) {
@@ -118,6 +139,18 @@ static void g_present_rect(int x, int y, int w, int h) {
 }
 
 static int g_set_mode(int w, int h) {
+    static int s_dbg_mode;
+    if (G_KMS && !s_dbg_mode) {
+        s_dbg_mode = 1;
+        fprintf(stderr, "[host] set_mode(%dx%d) çağrıldı (mod %dx%d)\n", w, h, kms_w(), kms_h());
+    }
+    /* KMS'te dumb buffer fiziksel moda bağlı: masaüstü her zaman ekran
+     * çözünürlüğünde çalışır; kayıtlı çözünürlük isteği reddedilir. */
+    if (G_KMS && (w != kms_w() || h != kms_h())) {
+        fprintf(stderr, "[host] KMS fiziksel modu %dx%d kilitli; %dx%d uygulanmadı\n",
+                kms_w(), kms_h(), w, h);
+        return -1;
+    }
     if (w < 320 || h < 240 || w > 3840 || h > 2160) return -1;
     SDL_Surface *ns = 0;
     int resized = 0;
@@ -155,12 +188,20 @@ static int g_set_mode(int w, int h) {
     return 0;
 }
 
+static int g_native_mode(int *w, int *h) {
+    if (!G_KMS) return -1;
+    if (w) *w = kms_w();
+    if (h) *h = kms_h();
+    return 0;
+}
+
 static void g_flip(void) { g_present(); }
 
 static asi_gfx_t s_gfx = {
     .width = g_width, .height = g_height, .framebuffer = g_framebuffer,
     .rgb = g_rgb, .present = g_present, .set_mode = g_set_mode,
     .present_rect = g_present_rect, .flip = g_flip,
+    .native_mode = g_native_mode,
 };
 
 /* ---- input ---- */
@@ -195,15 +236,23 @@ static int i_hotkey_pop(void) {
     return hk;
 }
 static void i_kbd_layout(int l) { s_kbd_layout_idx = l; (void)l; }
+static const uint8_t *keystate(void) {
+    /* SDL_PushEvent SDL'in kendi klavye durumunu güncellemez; evdev
+     * yolunda durum bizim tablomuzdan okunur. */
+    if (G_KMS) return evinput_keystate();
+    return SDL_GetKeyboardState(0);
+}
 static int mod_down(int code) {
-    return (s_keystate && s_keystate[code] &&
-            s_keystate[code] == s_keystate[code]) ? s_keystate[code] : 0;
+    const uint8_t *ks = keystate();
+    return (ks && ks[code]) ? ks[code] : 0;
 }
 static int i_ctrl_down(void) {
-    return (s_keystate && (s_keystate[SDL_SCANCODE_LCTRL] || s_keystate[SDL_SCANCODE_RCTRL])) ? 1 : 0;
+    const uint8_t *ks = keystate();
+    return (ks && (ks[SDL_SCANCODE_LCTRL] || ks[SDL_SCANCODE_RCTRL])) ? 1 : 0;
 }
 static int i_shift_down(void) {
-    return (s_keystate && (s_keystate[SDL_SCANCODE_LSHIFT] || s_keystate[SDL_SCANCODE_RSHIFT])) ? 1 : 0;
+    const uint8_t *ks = keystate();
+    return (ks && (ks[SDL_SCANCODE_LSHIFT] || ks[SDL_SCANCODE_RSHIFT])) ? 1 : 0;
 }
 static uint32_t i_press_seq(void) { return s_press_seq; }
 static uint32_t i_key_pop_cp(void) {
@@ -229,10 +278,12 @@ static int i_key_pop_utf8(char out[5]) {
 }
 static void i_mouse_delta(int *dx, int *dy) { if (dx) *dx = 0; if (dy) *dy = 0; }
 static int i_alt_down(void) {
-    return (s_keystate && (s_keystate[SDL_SCANCODE_LALT] || s_keystate[SDL_SCANCODE_RALT])) ? 1 : 0;
+    const uint8_t *ks = keystate();
+    return (ks && (ks[SDL_SCANCODE_LALT] || ks[SDL_SCANCODE_RALT])) ? 1 : 0;
 }
 static int i_win_down(void) {
-    return (s_keystate && (s_keystate[SDL_SCANCODE_LGUI] || s_keystate[SDL_SCANCODE_RGUI])) ? 1 : 0;
+    const uint8_t *ks = keystate();
+    return (ks && (ks[SDL_SCANCODE_LGUI] || ks[SDL_SCANCODE_RGUI])) ? 1 : 0;
 }
 
 static asi_input_t s_input = {
@@ -435,11 +486,22 @@ int main(int argc, char **argv) {
             if (sep) { *sep = 0; G_TYPE_FRAME = atol(argv[i]); snprintf(G_TYPE, sizeof(G_TYPE), "%s", sep + 1); }
         }
         else if (!strcmp(argv[i], "--home") && i + 1 < argc) root = argv[++i];
-        else if (!strcmp(argv[i], "--w") && i + 1 < argc) G_W = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--h") && i + 1 < argc) G_H = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--w") && i + 1 < argc) { G_W = atoi(argv[++i]); G_W_SET = 1; }
+        else if (!strcmp(argv[i], "--h") && i + 1 < argc) { G_H = atoi(argv[++i]); G_H_SET = 1; }
     }
 
     if (G_HEADLESS) setenv("SDL_VIDEODRIVER", "dummy", 0);
+    if (!G_HEADLESS) {
+        /* KMS çıkışı varsa EGL'siz yolu kullan: SDL'i dummy sürücüye al,
+         * pencere boyutunu ekran moduna eşitle. */
+        int kw = 0, kh = 0;
+        if (kmsout_open(&kw, &kh) == 0) {
+            G_KMS = 1;
+            if (!G_W_SET) G_W = kw;
+            if (!G_H_SET) G_H = kh;
+            setenv("SDL_VIDEODRIVER", "dummy", 1);
+        }
+    }
     SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0) {
         fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
@@ -459,8 +521,22 @@ int main(int argc, char **argv) {
         fprintf(stderr, "SDL_GetWindowSurface: %s\n", SDL_GetError());
         return 1;
     }
+    fprintf(stderr, "[host] pencere yüzeyi: %dx%d (%s)\n",
+            G_SURF->w, G_SURF->h, SDL_GetPixelFormatName(G_SURF->format->format));
     G_FB = calloc((size_t)G_W * G_H, 4);
     if (!G_FB) return 1;
+    if (G_KMS) {
+        if (evinput_start(G_W, G_H))
+            fprintf(stderr, "[host] evdev girdi başlatılamadı\n");
+        printf("[host] KMS dumb-buffer çıkışı: %dx%d\n", G_W, G_H);
+        /* Hazırlık kanıtı: çekirdek günlüğüne yaz (seri konsola da düşer). */
+        FILE *k = fopen("/dev/kmsg", "w");
+        if (k) {
+            fprintf(k, "<6>arctian-desktop: KMS aktif %dx%d, girdi evdev\n",
+                    G_W, G_H);
+            fclose(k);
+        }
+    }
 
     asi_linux_install_crash_handler();
     if (root) asi_linux_set_root(root);

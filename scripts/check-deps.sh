@@ -25,10 +25,24 @@ if ! dpkg -s debian-archive-keyring >/dev/null 2>&1; then
 	MISSING+=("debian-archive-keyring")
 fi
 
+# Masaüstü .deb paketi host'ta derlenir (build-arctian-deb.sh).
+if ! command -v gcc >/dev/null 2>&1; then
+	MISSING+=("gcc (build-essential)")
+fi
+if ! command -v pkg-config >/dev/null 2>&1; then
+	MISSING+=("pkg-config")
+fi
+if ! pkg-config --exists sdl2 2>/dev/null; then
+	MISSING+=("libsdl2-dev")
+fi
+if ! pkg-config --exists libdrm 2>/dev/null; then
+	MISSING+=("libdrm-dev")
+fi
+
 if [[ ${#MISSING[@]} -gt 0 ]]; then
 	echo "Eksik bağımlılıklar:" >&2
 	printf '  - %s\n' "${MISSING[@]}" >&2
-	echo "Kurulum: sudo apt install live-build xorriso debootstrap debian-archive-keyring" >&2
+	echo "Kurulum: sudo apt install live-build xorriso debootstrap debian-archive-keyring build-essential pkg-config libsdl2-dev libdrm-dev" >&2
 	exit 1
 fi
 

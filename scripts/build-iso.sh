@@ -22,6 +22,11 @@ fi
 echo "[1/6] Bağımlılıklar denetleniyor..."
 bash "$ROOT/scripts/check-deps.sh"
 
+echo "[1.5/6] Arctian masaüstü .deb paketi üretiliyor..."
+bash "$ROOT/scripts/build-arctian-deb.sh"
+mkdir -p "$ROOT/debian/config/includes.chroot/root"
+cp -f "$ROOT"/build/arctian-desktop_*_amd64.deb "$ROOT/debian/config/includes.chroot/root/arctian-desktop.deb"
+
 echo "[2/6] Migrasyon belgeleri imaja kopyalanıyor..."
 mkdir -p "$ROOT/debian/config/includes.chroot/usr/share/doc/arctian-migration"
 cp "$ROOT/docs/migration/ANALIZ.md" "$ROOT/docs/migration/YOL-HARITASI.md" \

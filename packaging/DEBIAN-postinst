@@ -1,0 +1,10 @@
+#!/bin/sh
+# arctian-desktop .deb kurulum sonrası: servisi aç, tty1 metin konsolunu
+# kapat (masaüstü DRM'i devralır), seri konsol dokunulmaz.
+set -e
+
+systemctl enable arctian-desktop.service 2>/dev/null || true
+systemctl mask getty@tty1.service 2>/dev/null || true
+mkdir -p /var/lib/arctian-desktop
+
+exit 0
