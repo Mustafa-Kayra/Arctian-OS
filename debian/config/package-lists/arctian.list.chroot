@@ -33,6 +33,3 @@ e2fsprogs
 parted
 pciutils
 usbutils
-
-# A3: Wayland istemcisi (MOZ_ENABLE_WAYLAND=1)
-firefox-esr

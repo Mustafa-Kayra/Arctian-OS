@@ -40,8 +40,10 @@ static int reap_dead_windows(void) {
     while (*pp) {
         wlwin_t *w = *pp;
         /* lv_obj_is_valid serbest bırakılmış işaretçide tanımsızdır;
-         * pencere kaydı (winrec) üzerinden sorulur. */
-        if (w->win && (!w->rec || !winrec_alive(w->rec))) {
+         * canlılık pencere kaydından (winrec) sorulur. Kaydı olmayan
+         * pencereler (g_recs doluyken açılanlar) sağdır — onları yalnız
+         * yüzey kapandığında bırakırız. */
+        if (w->win && w->rec && !winrec_alive(w->rec)) {
             *pp = w->next;
             wlserver_close_surface(w->id);
             /* Kayıtlı pencereyi win_close_rec zaten sildi; kaydı olmayan
