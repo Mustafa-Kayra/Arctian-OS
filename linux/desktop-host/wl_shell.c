@@ -20,6 +20,7 @@
 typedef struct wlwin {
     intptr_t id;
     lv_obj_t *win, *canvas;
+    winrec_t *rec;          /* LVGL pencere kaydı: canlılık buradan sorulur */
     uint32_t *cvbuf;
     int w, h;
     int sx, sy;             /* canvas ekran koordinatları (isabet testi) */
@@ -29,21 +30,27 @@ typedef struct wlwin {
 static wlwin_t *s_wins;
 static int s_prev_pressed;
 static uint32_t s_prev_btn;
+static intptr_t s_press_surf;   /* basışın yapıldığı istemci yüzeyi */
 
 /* LVGL tarafından (X düğmesi vb.) silinen pencereleri temizle. */
-static void reap_dead_windows(void) {
+static int reap_dead_windows(void) {
+    int reaped = 0;
     wlwin_t **pp = &s_wins;
     while (*pp) {
         wlwin_t *w = *pp;
-        if (w->win && !lv_obj_is_valid(w->win)) {
+        /* lv_obj_is_valid serbest bırakılmış işaretçide tanımsızdır;
+         * pencere kaydı (winrec) üzerinden sorulur. */
+        if (w->win && (!w->rec || !winrec_alive(w->rec))) {
             *pp = w->next;
             wlserver_close_surface(w->id);
             free(w->cvbuf);
             free(w);
+            reaped = 1;
             continue;
         }
         pp = &w->next;
     }
+    return reaped;
 }
 
 static wlwin_t *ww_find(intptr_t id) {
@@ -98,6 +105,7 @@ static wlwin_t *win_create(intptr_t id, const char *title, int w, int h) {
     lv_obj_remove_flag(canvas, LV_OBJ_FLAG_SCROLLABLE);
     w2->win = win;
     w2->canvas = canvas;
+    w2->rec = winrec_of(win);
     w2->next = s_wins;
     s_wins = w2;
     return w2;
@@ -123,10 +131,13 @@ static int win_resize_canvas(wlwin_t *w, int cw, int ch) {
 static void win_blit(wlwin_t *w, wlsrv_info_t *inf) {
     if (!inf->data || !w->cvbuf) return;
     if (inf->stride < inf->w * 4) return;
-    if (inf->w != w->w || inf->h != w->h) {
+    /* Kırpılmış hedef boyutla karşılaştır: ekrandan büyük istemci
+     * yüzeyleri her karede yeniden ayırma tetiklemesin. */
+    int tw = inf->w, th = inf->h;
+    clamp_size(inf->w, inf->h, &tw, &th);
+    if (tw != w->w || th != w->h) {
         if (win_resize_canvas(w, inf->w, inf->h) != 0) return;
     }
-    /* istemci kırpılmışsa yalnız sığan bölümü kopyala */
     int cw = w->w < inf->w ? w->w : inf->w;
     int ch = w->h < inf->h ? w->h : inf->h;
     const uint8_t *src = inf->data;
@@ -163,7 +174,12 @@ static intptr_t hit_client(int mx, int my) {
 void wl_shell_pump(int mx, int my, uint32_t buttons) {
     if (!g_asi || !g_asi->gfx) return;
 
-    reap_dead_windows();
+    /* Kapatılan pencerenin yüzeyi WL thread'de henüz işlenmemiş olabilir;
+     * aynı karede yeniden pencere açmamak için bu pump atlanır. */
+    if (reap_dead_windows()) {
+        wlserver_wake();
+        return;
+    }
 
     wlsrv_info_t arr[16];
     int n = wlsrv_snapshot(arr, 16);
@@ -190,15 +206,24 @@ void wl_shell_pump(int mx, int my, uint32_t buttons) {
     /* odak: yeni tık, istemci penceresi üzerindeyse odağı ver */
     int pressed = (buttons & 1) != 0;
     intptr_t hid0 = hit_client(mx, my);
-    if (pressed && !s_prev_pressed) wlsrv_focus(hid0);
+    if (pressed && !s_prev_pressed) {
+        /* Yerel masaüstüne/pencerelere tıklama Wayland odağını bırakır;
+         * aksi hâlde klavye istemcide kalır. */
+        wlsrv_focus(hid0);
+    }
 
-    /* düğme geçişlerini istemciye ilet (sol/sağ/orta) */
-    if (hid0 && buttons != s_prev_btn) {
+    /* Düğme geçişlerini, basışın yapıldığı yüzeye ilet: istemci dışına
+     * sürükleyip bırakıldığında da bırakma olayı yerine ulaşır. */
+    if (buttons != s_prev_btn) {
         for (int b = 0; b < 3; b++) {
             uint32_t bit = 1u << b;
             int was = (s_prev_btn & bit) != 0;
             int now = (buttons & bit) != 0;
-            if (was != now) wlsrv_pointer_button(b, now ? 1 : 0);
+            if (was == now) continue;
+            if (now) s_press_surf = hid0;
+            intptr_t target = s_press_surf;
+            if (target) wlsrv_pointer_button_to(target, b, now ? 1 : 0);
+            if (!now && s_press_surf == target) s_press_surf = 0;
         }
     }
     s_prev_pressed = pressed;

@@ -43,6 +43,7 @@ enum {
     CMD_PTRBTN  = 5,   /* imleç altındaki istemciye düğme (a2, a3) */
     CMD_PTRMOVE = 6,   /* imleç altındaki istemciye hareket (a2 = x, a3 = y) */
     CMD_PTRPOS  = 7,   /* enter/leave senkronu (a1 = wlsurf*) */
+    CMD_PTRBTN_SURF = 8, /* belirli yüzeye düğme (a1 = wlsurf*, a2, a3) */
 };
 
 typedef struct cmd {
@@ -58,12 +59,13 @@ struct wlpool;
 typedef struct wlbuf {
     struct wl_resource *res;
     struct wlpool *pool;     /* pool yaşam referansı */
-    uint8_t *addr;
+    size_t offset;           /* pool içi konum; adres mremap ile değişebilir */
     int w, h, stride;
     uint32_t format;
     int pins;                /* snapshot/blit sırasında canlı tutma */
     int dead;                /* istemci bıraktı; pins 0 olunca serbest */
 } wlbuf_t;
+
 
 /* ---- shm pool ----
  * wl_shm_pool.destroy yalnız pool nesnesini kaldırır; buffer'lar
@@ -72,12 +74,19 @@ typedef struct wlpool {
     uint8_t *map;
     size_t size;
     int refs;
+    int fd;                  /* resize'te boyut doğrulaması için (dup) */
 } wlpool_t;
+
+/* Buffer'ın güncel veri adresi (pool yeniden eşlenmiş olabilir). */
+static uint8_t *buf_data(wlbuf_t *b) {
+    return b && b->pool && b->pool->map ? b->pool->map + b->offset : NULL;
+}
 
 static void pool_unref(wlpool_t *p) {
     if (!p) return;
     if (--p->refs > 0) return;
     if (p->map) munmap(p->map, p->size);
+    if (p->fd >= 0) close(p->fd);
     free(p);
 }
 
@@ -216,7 +225,7 @@ static void shm_pool_create_buffer(struct wl_client *cl,
     b->res = wl_resource_create(cl, &wl_buffer_interface, 1, id);
     if (!b->res) { free(b); return; }
     (void)cl;
-    b->addr = p->map + offset;
+    b->offset = (size_t)offset;
     b->pool = p;
     p->refs++;
     b->w = width; b->h = height; b->stride = stride; b->format = format;
@@ -230,8 +239,19 @@ static void pool_destroy_req(struct wl_client *cl, struct wl_resource *res) {
 static void pool_resize(struct wl_client *c, struct wl_resource *r, int32_t size) {
     (void)c;
     wlpool_t *p = wl_resource_get_user_data(r);
-    if (!p || size <= 0 || (size_t)size <= p->size) return;
-    /* Yeniden eşle: istemci büyüttüğü alanda buffer yaratabilsin. */
+    if (!p || size <= 0) return;
+    if ((size_t)size <= p->size) {   /* küçültme desteklenmiyor (Wayland izin vermez) */
+        return;
+    }
+    /* Bayt aralığı gerçekten var mı? Aksi hâlde erişim SIGBUS üretir. */
+    struct stat st;
+    if (p->fd < 0 || fstat(p->fd, &st) || st.st_size < (off_t)size) {
+        wl_resource_post_error(r, WL_SHM_ERROR_INVALID_FD,
+                               "resize fd boyutunu asiyor");
+        return;
+    }
+    /* mremap taşıyabilir; buffer adresleri offset'ten türetildiği için
+     * taşınma güvenlidir. */
     void *m = mremap(p->map, p->size, (size_t)size, MREMAP_MAYMOVE);
     if (m == MAP_FAILED) {
         wl_resource_post_no_memory(r);
@@ -271,6 +291,7 @@ static void shm_create_pool(struct wl_client *cl, struct wl_resource *res,
     }
     p->size = (size_t)size;
     p->refs = 1;
+    p->fd = dup(fd);
     struct wl_resource *pool = wl_resource_create(cl, &wl_shm_pool_interface, 1, id);
     if (!pool) {
         munmap(p->map, p->size);
@@ -291,9 +312,22 @@ static void surface_destroy_res(struct wl_resource *res) {
     if (!s) return;
     SDL_LockMutex(s_mu);
     s->closed = 1;
+    s->cur = NULL;
+    s->surface = NULL;
     if (s_focus == s) s_focus = NULL;
-    if (s_ptr_surf == s) { s_ptr_surf = NULL; s_ptr_inside = 0; }
+    if (s_ptr_surf == s) { s_ptr_surf = NULL; }
     SDL_UnlockMutex(s_mu);
+    /* Rol nesneleri de bu yüzeyi user_data olarak tutar: kendi
+     * destructor'larıyla bırakılmazlarsa serbest bırakılmış wlsurf_t'ye
+     * işaret ederler. */
+    if (s->xdg_toplevel) {
+        wl_resource_destroy(s->xdg_toplevel);
+        s->xdg_toplevel = NULL;
+    }
+    if (s->xdg_surface) {
+        wl_resource_destroy(s->xdg_surface);
+        s->xdg_surface = NULL;
+    }
 }
 
 static void surface_attach(struct wl_client *cl, struct wl_resource *res,
@@ -548,6 +582,11 @@ static void ptr_set_cursor(struct wl_client *cl, struct wl_resource *res,
                            int32_t hx, int32_t hy) {
     (void)cl; (void)res; (void)serial; (void)surface; (void)hx; (void)hy;
 }
+static void ptr_destroy_res(struct wl_resource *res) {
+    wlclient_t *c = wl_resource_get_user_data(res);
+    if (c && c->pointer == res) c->pointer = NULL;
+}
+
 static void ptr_release_req(struct wl_client *cl, struct wl_resource *res) {
     (void)cl;
     wl_resource_destroy(res);
@@ -562,7 +601,13 @@ static void seat_get_pointer(struct wl_client *cl, struct wl_resource *res,
                              uint32_t id) {
     wlclient_t *c = wl_resource_get_user_data(res);
     c->pointer = wl_resource_create(cl, &wl_pointer_interface, 5, id);
-    if (c->pointer) wl_resource_set_implementation(c->pointer, &pointer_if, c, NULL);
+    if (c->pointer)
+        wl_resource_set_implementation(c->pointer, &pointer_if, c, ptr_destroy_res);
+}
+
+static void kbd_destroy_res(struct wl_resource *res) {
+    wlclient_t *c = wl_resource_get_user_data(res);
+    if (c && c->keyboard == res) c->keyboard = NULL;
 }
 
 static void kbd_release_req(struct wl_client *cl, struct wl_resource *res) {
@@ -579,7 +624,7 @@ static void seat_get_keyboard(struct wl_client *cl, struct wl_resource *res,
     wlclient_t *c = wl_resource_get_user_data(res);
     c->keyboard = wl_resource_create(cl, &wl_keyboard_interface, 8, id);
     if (!c->keyboard) return;
-    wl_resource_set_implementation(c->keyboard, &keyboard_if, c, NULL);
+    wl_resource_set_implementation(c->keyboard, &keyboard_if, c, kbd_destroy_res);
     if (s_xkb_keymap_str) {
         size_t ks_len = strlen(s_xkb_keymap_str) + 1;
         int kfd = memfd_create("arctian-keymap", 0);
@@ -757,6 +802,7 @@ static void run_cmd(cmd_t *cm) {
         keyboard_focus(f);
         break;
     case CMD_CLOSE: {
+        /* Yalnız bu istemcinin bağlantısı kesilir; diğer istemciler yaşar. */
         SDL_LockMutex(s_mu);
         wlsurf_t *s = cm->a1;
         struct wl_client *cl = s ? s->client : NULL;
@@ -795,6 +841,19 @@ static void run_cmd(cmd_t *cm) {
         wl_pointer_send_motion(cl->pointer, next_serial(),
                                wl_fixed_from_int(cm->a2),
                                wl_fixed_from_int(cm->a3));
+        wl_pointer_send_frame(cl->pointer);
+        break;
+    }
+    case CMD_PTRBTN_SURF: {
+        wlsurf_t *s = cm->a1;
+        if (!s || s->closed) break;
+        wlclient_t *cl = client_of(s->client);
+        if (!cl || !cl->pointer) break;
+        uint32_t btnmap[3] = { 272, 273, 274 };
+        int btn = cm->a2, state = cm->a3;
+        if (btn >= 0 && btn < 3)
+            wl_pointer_send_button(cl->pointer, next_serial(), 0,
+                                   btnmap[btn], state);
         wl_pointer_send_frame(cl->pointer);
         break;
     }
@@ -953,7 +1012,7 @@ int wlsrv_snapshot(wlsrv_info_t *arr, int max) {
         arr[n].title    = s->title;
         arr[n].w        = s->cur->w;
         arr[n].h        = s->cur->h;
-        arr[n].data     = s->cur->addr;
+        arr[n].data     = buf_data(s->cur);
         arr[n].stride   = s->cur->stride;
         arr[n].dirty    = atomic_load(&s->dirty) ? 1 : 0;
         s->cur->pins++;
@@ -1025,6 +1084,18 @@ void wlserver_key_evdev(int code, int down) {
 
 void wlsrv_pointer_button(int btn, int state) {
     post_cmd(CMD_PTRBTN, NULL, btn, state);
+    wlserver_wake();
+}
+
+/* Basışın yapıldığı yüzeye düğme olayı gönderir (imleç dışarı çıksa da). */
+void wlsrv_pointer_button_to(intptr_t id, int btn, int state) {
+    SDL_LockMutex(s_mu);
+    wlsurf_t *s = NULL;
+    for (wlsurf_t *it = s_surfs; it; it = it->next)
+        if ((intptr_t)it == id) { s = it; break; }
+    SDL_UnlockMutex(s_mu);
+    if (!s) return;
+    post_cmd(CMD_PTRBTN_SURF, s, btn, state);
     wlserver_wake();
 }
 
