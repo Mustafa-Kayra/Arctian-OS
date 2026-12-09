@@ -99,7 +99,9 @@ def main():
         if os.path.isfile(LOG):
             with open(LOG, "r", errors="replace") as f:
                 data = f.read()
-            service_seen = ("arctian-desktop" in data) or ("Started" in data)
+            # Uygulamanın /dev/kmsg banneri seri konsola düşer (systemd
+            # durum satırları ise yalnız VGA konsoluna gider).
+            service_seen = "arctian-desktop: KMS aktif" in data
     finally:
         try:
             sock.close()
@@ -124,10 +126,12 @@ def main():
         return 1
 
     # Metin konsolu tipik olarak <40 renk; Liquid Glass masaüstü yüzlerce.
-    if colors >= 60:
+    # GRUB menüsü de renk sayısını geçebildiği için servis kanıtı şart.
+    if colors >= 60 and service_seen:
         print(f"[GEÇTİ] Grafik masaüstü açıldı ({colors} renk; servis göründü: {service_seen})")
         return 0
-    print(f"[KALDI] Ekran metin konsolu gibi görünüyor ({colors} renk).", file=sys.stderr)
+    print(f"[KALDI] Grafik masaüstü kanıtı yok ({colors} renk; servis: {service_seen}).",
+          file=sys.stderr)
     return 1
 
 

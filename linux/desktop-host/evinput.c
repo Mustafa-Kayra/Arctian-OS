@@ -35,6 +35,8 @@ static int        s_mx, s_my;
 static int        s_scr_w = 1280, s_scr_h = 720;
 static int        s_motion_pending;
 static volatile int s_run = 1;
+static uint8_t    s_sc_state[SDL_NUM_SCANCODES];
+static int        s_lalt_down;
 
 /* Linux tuş kodu → SDL tarama kodu */
 static const Uint8 KEY2SC[] = {
@@ -113,8 +115,11 @@ static int bit_set(const unsigned char *bits, int bit) {
 	return bits[bit / 8] & (1u << (bit % 8));
 }
 
+const uint8_t *evinput_keystate(void) { return s_sc_state; }
+
 static void push_key(SDL_Scancode sc, int down, Uint16 repeat) {
 	if (sc == SDL_SCANCODE_UNKNOWN) return;
+	s_sc_state[sc] = down ? 1 : 0;
 	SDL_Event ev = {0};
 	ev.key.type = down ? SDL_KEYDOWN : SDL_KEYUP;
 	ev.key.keysym.scancode = sc;
@@ -167,9 +172,13 @@ static void handle_key(__u16 code, __s32 value) {
 		if (down) s_mods |= kmod;
 		else s_mods &= ~kmod;
 	}
+	if (code == KEY_LEFTALT) s_lalt_down = down;
 	Uint8 sc = code < (int)(sizeof KEY2SC / sizeof KEY2SC[0]) ? KEY2SC[code] : 0;
 	push_key((SDL_Scancode)sc, down, 0);
-	if (down && !kmod && code < 128) {
+	/* Kısayol birleşimlerinde metin üretilmez (Ctrl+C 'c' eklememeli);
+	 * sağ Alt (AltGr) metin üretmeye devam eder. */
+	if (down && !kmod && code < 128 &&
+	    !(s_mods & (KMOD_CTRL | KMOD_GUI)) && !s_lalt_down) {
 		char c = (s_mods & KMOD_SHIFT) ? KEY2CH[code][1] : KEY2CH[code][0];
 		if (c) push_text(c);
 	}
@@ -208,7 +217,7 @@ static void *evinput_thread(void *arg) {
 					if (!d->is_ptr) break;
 					if (ev.code == REL_X) { s_mx += ev.value; s_motion_pending = 1; }
 					else if (ev.code == REL_Y) { s_my += ev.value; s_motion_pending = 1; }
-					else if (ev.code == REL_WHEEL) push_wheel(ev.value > 0 ? -1 : 1);
+					else if (ev.code == REL_WHEEL) push_wheel(ev.value);
 					break;
 				case EV_SYN:
 					if (s_motion_pending) {

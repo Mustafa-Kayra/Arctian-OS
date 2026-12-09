@@ -44,6 +44,7 @@ int  kms_w(void);
 int  kms_h(void);
 /* evinput.c — /dev/input (evdev) girdi okuyucusu */
 int  evinput_start(int scr_w, int scr_h);
+const uint8_t *evinput_keystate(void);
 void evinput_stop(void);
 
 /* ---- durum ---- */
@@ -143,6 +144,13 @@ static int g_set_mode(int w, int h) {
         s_dbg_mode = 1;
         fprintf(stderr, "[host] set_mode(%dx%d) çağrıldı (mod %dx%d)\n", w, h, kms_w(), kms_h());
     }
+    /* KMS'te dumb buffer fiziksel moda bağlı: masaüstü her zaman ekran
+     * çözünürlüğünde çalışır; kayıtlı çözünürlük isteği reddedilir. */
+    if (G_KMS && (w != kms_w() || h != kms_h())) {
+        fprintf(stderr, "[host] KMS fiziksel modu %dx%d kilitli; %dx%d uygulanmadı\n",
+                kms_w(), kms_h(), w, h);
+        return -1;
+    }
     if (w < 320 || h < 240 || w > 3840 || h > 2160) return -1;
     SDL_Surface *ns = 0;
     int resized = 0;
@@ -220,15 +228,23 @@ static int i_hotkey_pop(void) {
     return hk;
 }
 static void i_kbd_layout(int l) { s_kbd_layout_idx = l; (void)l; }
+static const uint8_t *keystate(void) {
+    /* SDL_PushEvent SDL'in kendi klavye durumunu güncellemez; evdev
+     * yolunda durum bizim tablomuzdan okunur. */
+    if (G_KMS) return evinput_keystate();
+    return SDL_GetKeyboardState(0);
+}
 static int mod_down(int code) {
-    return (s_keystate && s_keystate[code] &&
-            s_keystate[code] == s_keystate[code]) ? s_keystate[code] : 0;
+    const uint8_t *ks = keystate();
+    return (ks && ks[code]) ? ks[code] : 0;
 }
 static int i_ctrl_down(void) {
-    return (s_keystate && (s_keystate[SDL_SCANCODE_LCTRL] || s_keystate[SDL_SCANCODE_RCTRL])) ? 1 : 0;
+    const uint8_t *ks = keystate();
+    return (ks && (ks[SDL_SCANCODE_LCTRL] || ks[SDL_SCANCODE_RCTRL])) ? 1 : 0;
 }
 static int i_shift_down(void) {
-    return (s_keystate && (s_keystate[SDL_SCANCODE_LSHIFT] || s_keystate[SDL_SCANCODE_RSHIFT])) ? 1 : 0;
+    const uint8_t *ks = keystate();
+    return (ks && (ks[SDL_SCANCODE_LSHIFT] || ks[SDL_SCANCODE_RSHIFT])) ? 1 : 0;
 }
 static uint32_t i_press_seq(void) { return s_press_seq; }
 static uint32_t i_key_pop_cp(void) {
@@ -254,10 +270,12 @@ static int i_key_pop_utf8(char out[5]) {
 }
 static void i_mouse_delta(int *dx, int *dy) { if (dx) *dx = 0; if (dy) *dy = 0; }
 static int i_alt_down(void) {
-    return (s_keystate && (s_keystate[SDL_SCANCODE_LALT] || s_keystate[SDL_SCANCODE_RALT])) ? 1 : 0;
+    const uint8_t *ks = keystate();
+    return (ks && (ks[SDL_SCANCODE_LALT] || ks[SDL_SCANCODE_RALT])) ? 1 : 0;
 }
 static int i_win_down(void) {
-    return (s_keystate && (s_keystate[SDL_SCANCODE_LGUI] || s_keystate[SDL_SCANCODE_RGUI])) ? 1 : 0;
+    const uint8_t *ks = keystate();
+    return (ks && (ks[SDL_SCANCODE_LGUI] || ks[SDL_SCANCODE_RGUI])) ? 1 : 0;
 }
 
 static asi_input_t s_input = {
@@ -503,6 +521,13 @@ int main(int argc, char **argv) {
         if (evinput_start(G_W, G_H))
             fprintf(stderr, "[host] evdev girdi başlatılamadı\n");
         printf("[host] KMS dumb-buffer çıkışı: %dx%d\n", G_W, G_H);
+        /* Hazırlık kanıtı: çekirdek günlüğüne yaz (seri konsola da düşer). */
+        FILE *k = fopen("/dev/kmsg", "w");
+        if (k) {
+            fprintf(k, "<6>arctian-desktop: KMS aktif %dx%d, girdi evdev\n",
+                    G_W, G_H);
+            fclose(k);
+        }
     }
 
     asi_linux_install_crash_handler();
