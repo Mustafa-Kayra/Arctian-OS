@@ -7,8 +7,18 @@ ConditionPathExists=/usr/bin/arctian-desktop
 [Service]
 Type=simple
 Environment=HOME=/var/lib/arctian-desktop
+Environment=XDG_RUNTIME_DIR=/run/arctian-wayland
+Environment=WAYLAND_DISPLAY=wayland-0
+RuntimeDirectory=arctian-wayland
+RuntimeDirectoryMode=0755
 ExecStartPre=/usr/bin/mkdir -p /var/lib/arctian-desktop
 ExecStart=/usr/bin/arctian-desktop
+# Dizin root'a ait ve yazılamaz (0755): yerel kullanıcı wayland-0 adını
+# önceden oluşturamaz. Soketin kendisi 0666 (istemciler bağlanabilsin).
+# İstemciler kendi yardımcı soketlerini KENDİ XDG_RUNTIME_DIR'lerinde açar;
+# WAYLAND_DISPLAY mutlak yol olarak verilir (bkz. arctian-wl-run).
+# A5'te oturum sahipliğine (logind) taşınacak.
+ExecStartPost=/bin/sh -c 'for i in $(seq 1 50); do [ -S /run/arctian-wayland/wayland-0 ] && chmod 0666 /run/arctian-wayland/wayland-0 && break; sleep 0.1; done'
 Restart=on-failure
 RestartSec=3
 

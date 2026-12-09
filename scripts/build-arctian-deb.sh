@@ -23,7 +23,11 @@ mkdir -p "$STAGE/DEBIAN" \
 	"$STAGE/usr/share/doc/arctian-desktop"
 
 cp "$ROOT/build/host/arctian-desktop" "$STAGE/usr/bin/"
+make -C "$ROOT/linux/desktop-host" wltoy >/dev/null
+cp "$ROOT/build/host/wltoy" "$STAGE/usr/bin/arctian-wltest"
 cp "$ROOT/packaging/arctian-desktop.service" "$STAGE/lib/systemd/system/"
+cp "$ROOT/packaging/arctian-wl-run" "$STAGE/usr/bin/arctian-wl-run"
+chmod 0755 "$STAGE/usr/bin/arctian-wl-run"
 cp "$ROOT/docs/migration/ANALIZ.md" "$ROOT/docs/migration/YOL-HARITASI.md" \
 	"$STAGE/usr/share/doc/arctian-desktop/"
 
@@ -33,7 +37,7 @@ Version: ${VERSION}-linux
 Section: x11
 Priority: optional
 Architecture: amd64
-Depends: libsdl2-2.0-0, libdrm2
+Depends: libsdl2-2.0-0, libdrm2, libwayland-server0, libwayland-client0, libxkbcommon0
 Maintainer: Arctian OS Project <arctian@localhost>
 Homepage: https://github.com/Mustafa-Kayra/Arctian-OS
 Description: Arctian OS Liquid Glass masaüstü kabuğu (Linux portu)
