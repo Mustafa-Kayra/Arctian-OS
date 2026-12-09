@@ -19,7 +19,7 @@
 
 typedef struct wlwin {
     intptr_t id;
-    lv_obj_t *win, *canvas;
+    lv_obj_t *win, *canvas, *bar, *lbl, *btn;
     uint32_t *cvbuf;
     int w, h;
     int sx, sy;             /* canvas ekran koordinatları (isabet testi) */
@@ -99,6 +99,56 @@ static void close_btn_cb(lv_event_t *e) {
     if (win) lv_obj_delete(win);   /* LV_EVENT_DELETE -> yüzey kapanır */
 }
 
+/* Başlık çubuğundan sürükleme (masaüstü pencere yöneticisi kullanılmıyor). */
+typedef struct drag_st { lv_obj_t *win; lv_point_t ofs; int active; } drag_t;
+
+static void bar_press_cb(lv_event_t *e) {
+    drag_t *d = lv_event_get_user_data(e);
+    if (!d || !d->win) return;
+    lv_indev_t *indev = lv_indev_active();
+    lv_point_t p = {0, 0};
+    if (indev) lv_indev_get_point(indev, &p);
+    lv_area_t a;
+    lv_obj_get_coords(d->win, &a);
+    d->ofs.x = p.x - a.x1;
+    d->ofs.y = p.y - a.y1;
+    d->active = 1;
+}
+
+static void bar_pressing_cb(lv_event_t *e) {
+    drag_t *d = lv_event_get_user_data(e);
+    if (!d || !d->win || !d->active) return;
+    lv_indev_t *indev = lv_indev_active();
+    lv_point_t p = {0, 0};
+    if (indev) lv_indev_get_point(indev, &p);
+    lv_obj_set_pos(d->win, p.x - d->ofs.x, p.y - d->ofs.y);
+}
+
+static void bar_release_cb(lv_event_t *e) {
+    drag_t *d = lv_event_get_user_data(e);
+    if (d) d->active = 0;
+}
+
+static int32_t s_restore_x, s_restore_y, s_restore_w, s_restore_h;
+
+static void bar_dbl_cb(lv_event_t *e) {
+    lv_obj_t *win = lv_event_get_user_data(e);
+    if (!win) return;
+    if (lv_obj_has_flag(win, LV_OBJ_FLAG_USER_1)) {
+        lv_obj_set_size(win, s_restore_w, s_restore_h);
+        lv_obj_set_pos(win, s_restore_x, s_restore_y);
+        lv_obj_remove_flag(win, LV_OBJ_FLAG_USER_1);
+        return;
+    }
+    s_restore_x = lv_obj_get_x(win);
+    s_restore_y = lv_obj_get_y(win);
+    s_restore_w = lv_obj_get_width(win);
+    s_restore_h = lv_obj_get_height(win);
+    lv_obj_set_size(win, g_asi->gfx->width() - 2, g_asi->gfx->height() - 2);
+    lv_obj_set_pos(win, 0, 0);
+    lv_obj_add_flag(win, LV_OBJ_FLAG_USER_1);
+}
+
 /*
  * Wayland istemcisi için kendi çerçevemizi çizeriz. Masaüstünün pencere
  * kayıt sistemine (g_recs) girmeyiz: o tablo lv_obj_clean/tema yenileme
@@ -139,6 +189,16 @@ static wlwin_t *win_create(intptr_t id, const char *title, int w, int h) {
     lv_obj_set_pos(bar, 1, 1);
     lv_obj_remove_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
 
+    drag_t *drag = calloc(1, sizeof *drag);
+    if (drag) {
+        drag->win = win;
+        lv_obj_add_flag(bar, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(bar, bar_press_cb, LV_EVENT_PRESSED, drag);
+        lv_obj_add_event_cb(bar, bar_pressing_cb, LV_EVENT_PRESSING, drag);
+        lv_obj_add_event_cb(bar, bar_release_cb, LV_EVENT_RELEASED, drag);
+        lv_obj_add_event_cb(bar, bar_dbl_cb, LV_EVENT_DOUBLE_CLICKED, win);
+    }
+
     lv_obj_t *lbl = lv_label_create(bar);
     lv_label_set_text(lbl, title && title[0] ? title : "Wayland");
     lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
@@ -173,6 +233,9 @@ static wlwin_t *win_create(intptr_t id, const char *title, int w, int h) {
     lv_obj_remove_flag(canvas, LV_OBJ_FLAG_SCROLLABLE);
     w2->win = win;
     w2->canvas = canvas;
+    w2->bar = bar;
+    w2->lbl = lbl;
+    w2->btn = cl;
     lv_obj_add_event_cb(win, on_win_deleted, LV_EVENT_DELETE, w2);
     w2->next = s_wins;
     s_wins = w2;
@@ -195,6 +258,10 @@ static int win_resize_canvas(wlwin_t *w, int cw, int ch) {
     int tbh = dpi_px(36);
     lv_obj_set_size(w->win, sw + 2, sh + tbh + 2);
     lv_obj_set_pos(w->canvas, 1, tbh + 1);
+    /* Başlık çubuğu ve düğme yeni genişliğe uyar. */
+    if (w->bar) lv_obj_set_size(w->bar, sw, tbh);
+    if (w->lbl) lv_obj_set_width(w->lbl, sw - dpi_px(56));
+    if (w->btn) lv_obj_align(w->btn, LV_ALIGN_RIGHT_MID, -dpi_px(8), 0);
     return 0;
 }
 

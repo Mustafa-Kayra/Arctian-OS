@@ -863,13 +863,18 @@ static void run_cmd(cmd_t *cm) {
         keyboard_focus(f);
         break;
     case CMD_CLOSE: {
-        /* İstemciyi zorla düşürmek yerine kapatma isteği gönderilir:
-         * zaten kapanmış bir wl_client üzerinde wl_client_destroy
-         * çağırmak libwayland içinde çöküyor. */
-        wlsurf_t *s = cm->a1;
-        if (!s || s->closed) break;
-        if (s->xdg_toplevel)
-            xdg_toplevel_send_close(s->xdg_toplevel);
+        /* Kuyruğa işaretçi değil kimlik konur: yüzey bu arada serbest
+         * bırakılmış olabilir. İstemci zorla düşürülmez (zaten kapanmış
+         * bir wl_client üzerinde wl_client_destroy çöküyor), kapatma
+         * isteği gönderilir. */
+        intptr_t id = (intptr_t)cm->a1;
+        SDL_LockMutex(s_mu);
+        wlsurf_t *s = NULL;
+        for (wlsurf_t *it = s_surfs; it; it = it->next)
+            if ((intptr_t)it == id) { s = it; break; }
+        SDL_UnlockMutex(s_mu);
+        if (!s) break;
+        if (s->xdg_toplevel) xdg_toplevel_send_close(s->xdg_toplevel);
         break;
     }
     case CMD_KEY: {
@@ -1169,8 +1174,12 @@ void wlserver_close_surface(intptr_t id) {
     wlsurf_t *s = NULL;
     for (wlsurf_t *it = s_surfs; it; it = it->next)
         if ((intptr_t)it == id) { s = it; break; }
+    /* Pencere masaüstü tarafından kapatıldı: bundan sonra çizilmesin ve
+     * yeniden pencere açılmasın (istemci kendi yüzeyini yok edene kadar
+     * kayıt tabloda kalır, bu yüzden serbest bırakılmaz). */
+    if (s) s->closed = 1;
     SDL_UnlockMutex(s_mu);
-    if (s) post_cmd(CMD_CLOSE, s, 0, 0);
+    if (s) post_cmd(CMD_CLOSE, (void *)(intptr_t)id, 0, 0);
 }
 
 void wlserver_key_evdev(int code, int down) {
