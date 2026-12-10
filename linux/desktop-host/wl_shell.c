@@ -297,6 +297,8 @@ static void win_blit(wlwin_t *w, wlsrv_info_t *inf) {
      * wl_shm_pool.resize yapsa bile eşleme taşınamaz. */
     if (wlsrv_copy_pixels(inf->cookie, w->cvbuf, w->w * 4, cw, ch) <= 0)
         return;
+    /* Alt yüzeyler ebeveyn penceresinin içine çizilir. */
+    wlsrv_composite(w->id, w->cvbuf, w->w * 4, cw, ch);
     static int dbg;
     if (dbg < 2) {
         dbg++;
@@ -348,7 +350,7 @@ void wl_shell_pump(int mx, int my, uint32_t buttons) {
             if (w) fprintf(stderr, "[wlshell] pencere: %s %dx%d\n",
                            arr[i].title ? arr[i].title : "?", arr[i].w, arr[i].h);
         }
-        if (w && arr[i].dirty >= 1) {
+        if (w && (arr[i].dirty >= 1 || wlsrv_parent_dirty(arr[i].id))) {
             win_blit(w, &arr[i]);
             wlsrv_present(arr[i].id, arr[i].cookie);
         } else {
@@ -358,10 +360,24 @@ void wl_shell_pump(int mx, int my, uint32_t buttons) {
 
     /* odak: yeni tık, istemci penceresi üzerindeyse odağı ver */
     int pressed = (buttons & 1) != 0;
-    intptr_t hid0 = hit_client(mx, my);
+    /* Alt yüzeyler kendi penceresini almaz: işaretçi hedefi olarak
+     * pencerenin alt yüzey ağacındaki en üst yüzey seçilir. */
+    intptr_t win0 = hit_client(mx, my);
+    intptr_t hid0 = win0;
+    int hx0 = 0, hy0 = 0;
+    if (win0) {
+        wlwin_t *w0 = ww_find(win0);
+        int lx = mx - w0->sx, ly = my - w0->sy;
+        hx0 = lx;
+        hy0 = ly;
+        intptr_t t = wlsrv_hit_test(win0, lx, ly, &hx0, &hy0);
+        if (t) hid0 = t;
+    }
     if (pressed && !s_prev_pressed) {
         /* Yerel masaüstüne/pencerelere tıklama Wayland odağını bırakır;
-         * aksi hâlde klavye istemcide kalır. */
+         * aksi hâlde klavye istemcide kalır. Tıklanan pencere öne gelir. */
+        wlwin_t *wp = ww_find(win0);
+        if (wp && wp->win && !wp->dead) lv_obj_move_foreground(wp->win);
         wlsrv_focus(hid0);
     }
 
@@ -383,16 +399,55 @@ void wl_shell_pump(int mx, int my, uint32_t buttons) {
     s_prev_btn = buttons;
 
     /* imleç: hangi istemcinin altındaysa koordinatları aktar */
-    intptr_t hid = hit_client(mx, my);
-    if (hid) {
-        wlwin_t *w = ww_find(hid);
-        wlsrv_pointer_position(hid, mx - w->sx, my - w->sy);
+    intptr_t win = hit_client(mx, my);
+    if (win) {
+        wlwin_t *w = ww_find(win);
+        int lx = mx - w->sx, ly = my - w->sy;
+        int hx = lx, hy = ly;
+        intptr_t t = wlsrv_hit_test(win, lx, ly, &hx, &hy);
+        wlsrv_pointer_position(t ? t : win, hx, hy);
     } else {
         wlsrv_pointer_position(0, 0, 0);
     }
 }
 
+/* Alt+Tab / Alt+Shift+Tab: Wayland pencereleri arasında geçiş.
+ * Pencereler LVGL nesnesi olduğundan sıra lv_obj_move_foreground ile
+ * belirlenir; klavye odağı da yeni pencereye verilir. */
+static int s_alt_down, s_shift_down;
+
+static void win_cycle(int dir) {
+    wlwin_t *live[32];
+    int n = 0;
+    for (wlwin_t *w = s_wins; w && n < (int)(sizeof live / sizeof live[0]); w = w->next)
+        if (w->win && !w->dead) live[n++] = w;
+    if (n == 0) return;
+    intptr_t cur = wlsrv_focused_id();
+    int idx = -1;
+    for (int i = 0; i < n; i++)
+        if (live[i]->id == cur) idx = i;
+    int nxt = idx < 0 ? 0 : ((idx + dir) % n + n) % n;
+    lv_obj_move_foreground(live[nxt]->win);
+    wlsrv_focus(live[nxt]->id);
+}
+
 /* evinput tuş kancası: istemci odağı varsa olayı ona aktar */
 void wl_shell_key(int code, int down) {
+    switch (code) {
+    case 56: case 100:            /* sol/sağ Alt */
+        s_alt_down = down;
+        return;
+    case 42: case 54:             /* sol/sağ Shift */
+        s_shift_down = down;
+        return;
+    case 15:                      /* Tab */
+        if (s_alt_down) {
+            if (down) win_cycle(s_shift_down ? -1 : 1);
+            return;
+        }
+        break;
+    default:
+        break;
+    }
     if (wlsrv_focused_id()) wlserver_key_evdev(code, down);
 }

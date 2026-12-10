@@ -41,7 +41,15 @@ intptr_t wlsrv_focused_id(void);
 void wlserver_close_surface_serial(uint64_t serial);  /* seri ile kapat (güvenli) */
 void wlsrv_forget(intptr_t id);
 void wlsrv_unpin(void *cookie);                   /* snapshot buffer'ını bırak */
-int  wlsrv_copy_pixels(void *cookie, void *dst, int dst_stride, int max_w, int max_h);                      /* kapanmış yüzeyi tablodan sil */
+int  wlsrv_copy_pixels(void *cookie, void *dst, int dst_stride, int max_w, int max_h);
+/* Ebeveyn yüzeyin canvas'ına alt yüzeyleri çizer. Çizilen yüzey sayısı. */
+int  wlsrv_composite(intptr_t id, void *dst, int dst_stride, int max_w, int max_h);
+/* Alt yüzey commit ettiyse 1 döner (pencere yeniden çizilmeli). */
+int  wlsrv_parent_dirty(intptr_t id);                      /* kapanmış yüzeyi tablodan sil */
+/* Pencere yüzeyinin alt yüzey ağacında isabet testi; koordinatları
+ * hedef yüzeye göre çevirir. 0 dönerse pencere yüzeyi geçerli. */
+intptr_t wlsrv_hit_test(intptr_t win_id, int x, int y, int *out_x, int *out_y);
+void wlsrv_pointer_position(intptr_t id, int x, int y);
 void wlsrv_pointer_button(int btn, int state);  /* 0 sol, 1 sağ, 2 orta */
 void wlsrv_pointer_button_to(intptr_t id, int btn, int state);  /* basış yüzeyine */
 void wlserver_key_evdev(int code, int down);    /* odaklı istemciye tuş */

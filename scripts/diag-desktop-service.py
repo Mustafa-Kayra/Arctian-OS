@@ -79,7 +79,7 @@ def main():
             return 1
         time.sleep(0.5)
         send("arctian")
-        if expect([r"Password:"], 30, "parola") is None:
+        if expect([r"(Password|Parola):"], 30, "parola") is None:
             return 1
         time.sleep(0.5)
         send("live")

@@ -30,7 +30,7 @@ fi
 sed -i 's/^# *tr_TR.UTF-8 UTF-8/tr_TR.UTF-8 UTF-8/' /etc/locale.gen
 sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen
 locale-gen
-printf 'LANG=C.UTF-8\n' > /etc/default/locale
+printf 'LANG=tr_TR.UTF-8\nLANGUAGE=tr_TR:tr\n' > /etc/default/locale
 
 # --- konsol klavye: Türkçe Q düzeni (GUI aşamasında LVGL tablolarıyla eşleşecek) ---
 cat > /etc/default/keyboard <<EOF
