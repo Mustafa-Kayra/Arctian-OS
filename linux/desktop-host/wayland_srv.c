@@ -1271,8 +1271,15 @@ int wlserver_start(const char *sock_dir) {
 
     s_xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     if (s_xkb_ctx) {
+        /* Türkçe Q varsayılan; ARCTIAN_XKB_LAYOUT ile değiştirilebilir
+         * (örn. "us" veya "tr,us" — gruplar arasında geçiş A5'te). */
+        const char *layout = getenv("ARCTIAN_XKB_LAYOUT");
+        if (!layout || !*layout) layout = getenv("XKB_DEFAULT_LAYOUT");
+        if (!layout || !*layout) layout = "tr";
+        const char *variant = getenv("ARCTIAN_XKB_VARIANT");
         struct xkb_rule_names names = {
-            .rules = "evdev", .model = "pc105", .layout = "us",
+            .rules = "evdev", .model = "pc105", .layout = layout,
+            .variant = (variant && *variant) ? variant : NULL,
         };
         s_xkb_keymap = xkb_keymap_new_from_names(s_xkb_ctx, &names,
                                                  XKB_KEYMAP_COMPILE_NO_FLAGS);
