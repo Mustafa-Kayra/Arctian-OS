@@ -7,10 +7,15 @@
  * arabelleğine kopyalanıp present edilir (release + frame callback).
  */
 #define _GNU_SOURCE
+#include <errno.h>
+#include <grp.h>
+#include <pwd.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <unistd.h>
 
 #include "lvgl.h"
 #include "dsk.h"
@@ -416,13 +421,37 @@ void wl_shell_pump(int mx, int my, uint32_t buttons) {
  * belirlenir; klavye odağı da yeni pencereye verilir. */
 static int s_alt_down, s_shift_down, s_meta_down;
 
+
 /* Süper+F: Firefox'u Wayland istemcisi olarak başlat (masaüstü
  * başlatıcısı için ilk kısayol; kabuk içinden tek süreç). */
 static void launch_firefox(void) {
     if (fork() == 0) {
         setsid();
+        /* Masaüstü servisi DRM master için root çalışır; Firefox root
+         * oturumunda açılmayı reddeder. İstemciyi arctian kullanıcısına
+         * düşür (kendi HOME'u ve XDG diziniyle). */
+        struct passwd *pw = getpwnam("arctian");
+        if (pw) {
+            if (setgid(pw->pw_gid) == 0) {
+                initgroups(pw->pw_name, pw->pw_gid);
+                setuid(pw->pw_uid);
+            }
+        }
+        int lfd = open("/tmp/firefox-launch.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (lfd >= 0) { dup2(lfd, 1); dup2(lfd, 2); if (lfd > 2) close(lfd); }
+        /* Servis ortamında HOME=/var/lib/arctian-desktop; Firefox kendi
+         * profilini kullanıcı evinde açar. */
+        setenv("HOME", (pw && pw->pw_dir) ? pw->pw_dir : "/home/arctian", 1);
+        setenv("USER", "arctian", 1);
+        /* Servis ortamındaki XDG_RUNTIME_DIR (/run/arctian-wayland) root'a
+         * ait; istemci kendi 0700 dizinini kursun. */
+        unsetenv("XDG_RUNTIME_DIR");
+        setenv("LOGNAME", "arctian", 1);
+        setenv("GDK_BACKEND", "wayland", 1);
+        setenv("MOZ_ENABLE_WAYLAND", "1", 1);
         execlp("arctian-wl-run", "arctian-wl-run", "firefox-esr",
                "--no-remote", "about:blank", (char *)NULL);
+        fprintf(stderr, "exec hatasi: %s\n", strerror(errno));
         _exit(127);
     }
 }
