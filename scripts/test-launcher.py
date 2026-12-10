@@ -69,7 +69,7 @@ def main():
     def expect(patterns, timeout, desc):
         nonlocal buf
         deadline = time.time() + timeout
-        rx = [re.compile(p.encode()) for p in patterns]
+        rx = [re.compile(p.encode(), re.M) for p in patterns]
         while time.time() < deadline:
             for r in rx:
                 m = r.search(buf)
@@ -125,18 +125,21 @@ def main():
         time.sleep(12)
 
         send("cat /tmp/wlshell-keys.log 2>/dev/null | tail -8; printf 'IZI-SON-%s\\n' \"$(date +%s)\"")
-        expect([r"^IZI-SON-1[0-9]{9}$"], 20, "tuş izi")
+        if expect([r"IZI-SON-1[0-9]{9}"], 20, "tuş izi") is None:
+            print("[uyari] tuş izi alınamadı", file=sys.stderr)
         send("tail -6 /tmp/firefox-launch.log 2>/dev/null; printf 'BASLATMA-SON-%s\\n' \"$(date +%s)\"")
-        expect([r"^BASLATMA-SON-1[0-9]{9}$"], 20, "başlatma günlüğü")
+        if expect([r"BASLATMA-SON-1[0-9]{9}"], 20, "başlatma günlüğü") is None:
+            print("[uyari] başlatma günlüğü alınamadı", file=sys.stderr)
         send("printf 'SAYIM-BAS-%s\\n' \"$(date +%s)\"")
-        expect([r"^SAYIM-BAS-1[0-9]{9}$"], 20, "sayım başı")
+        if expect([r"SAYIM-BAS-1[0-9]{9}"], 20, "sayım başı") is None:
+            return 1
         send("pgrep -c firefox-esr || echo 0")
         send("printf 'SAYIM-SON-%s\\n' \"$(date +%s)\"")
-        if expect([r"^SAYIM-SON-1[0-9]{9}$"], 30, "süreç sayımı") is None:
+        if expect([r"SAYIM-SON-1[0-9]{9}"], 30, "süreç sayımı") is None:
             return 1
         text = open(LOG, "rb").read().decode(errors="replace")
         text = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", text)
-        seg = re.search(r"SAYIM-BAS-1[0-9]{9}\n(.*?)SAYIM-SON-1[0-9]{9}", text, re.S)
+        seg = re.search(r"SAYIM-BAS-1[0-9]{9}\r?\n(.*?)SAYIM-SON-1[0-9]{9}", text, re.S)
         nums = re.findall(r"^\s*(\d+)\s*$", seg.group(1), re.M) if seg else []
         n = int(nums[-1]) if nums else 0
         print(f"[launcher] firefox-esr süreç sayısı: {n}")

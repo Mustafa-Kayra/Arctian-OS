@@ -7,10 +7,16 @@
  * arabelleğine kopyalanıp present edilir (release + frame callback).
  */
 #define _GNU_SOURCE
+#include <errno.h>
+#include <grp.h>
+#include <pwd.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "lvgl.h"
 #include "dsk.h"
@@ -31,6 +37,7 @@ typedef struct wlwin {
 } wlwin_t;
 
 static wlwin_t *s_wins;
+static pid_t s_launch_pid;   /* kısayolle başlatılan istemci (zombi birikmesin) */
 static int s_prev_pressed;
 static uint32_t s_prev_btn;
 static intptr_t s_press_surf;   /* basışın yapıldığı istemci yüzeyi */
@@ -328,6 +335,10 @@ static intptr_t hit_client(int mx, int my) {
 void wl_shell_pump(int mx, int my, uint32_t buttons) {
     if (!g_asi || !g_asi->gfx) return;
 
+    /* Kısayolle başlatılan istemci çıktıysa zombisini topla. */
+    if (s_launch_pid > 0 && waitpid(s_launch_pid, NULL, WNOHANG) == s_launch_pid)
+        s_launch_pid = 0;
+
     /* Kapatılan pencerenin yüzeyi WL thread'de henüz işlenmemiş olabilir;
      * aynı karede yeniden pencere açmamak için bu pump atlanır. */
     if (reap_dead_windows()) {
@@ -414,7 +425,45 @@ void wl_shell_pump(int mx, int my, uint32_t buttons) {
 /* Alt+Tab / Alt+Shift+Tab: Wayland pencereleri arasında geçiş.
  * Pencereler LVGL nesnesi olduğundan sıra lv_obj_move_foreground ile
  * belirlenir; klavye odağı da yeni pencereye verilir. */
-static int s_alt_down, s_shift_down;
+static int s_alt_down, s_shift_down, s_meta_down, s_f_down;
+
+
+/* Süper+F: Firefox'u Wayland istemcisi olarak başlat (masaüstü
+ * başlatıcısı için ilk kısayol; kabuk içinden tek süreç). */
+static void launch_firefox(void) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        /* Masaüstü servisi DRM master için root çalışır; Firefox root
+         * oturumunda açılmayı reddeder. İstemciyi arctian kullanıcısına
+         * düşür (kendi HOME'u ve XDG diziniyle). */
+        struct passwd *pw = getpwnam("arctian");
+        if (!pw) _exit(1);
+        if (geteuid() == 0) {
+            /* Herhangi bir adım başarısızsa root yetkisiyle devam etme. */
+            if (setgid(pw->pw_gid) != 0) _exit(1);
+            if (initgroups(pw->pw_name, pw->pw_gid) != 0) _exit(1);
+            if (setuid(pw->pw_uid) != 0) _exit(1);
+        }
+        int lfd = open("/tmp/firefox-launch.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (lfd >= 0) { dup2(lfd, 1); dup2(lfd, 2); if (lfd > 2) close(lfd); }
+        /* Servis ortamında HOME=/var/lib/arctian-desktop; Firefox kendi
+         * profilini kullanıcı evinde açar. */
+        setenv("HOME", (pw && pw->pw_dir) ? pw->pw_dir : "/home/arctian", 1);
+        setenv("USER", "arctian", 1);
+        /* Servis ortamındaki XDG_RUNTIME_DIR (/run/arctian-wayland) root'a
+         * ait; istemci kendi 0700 dizinini kursun. */
+        unsetenv("XDG_RUNTIME_DIR");
+        setenv("LOGNAME", "arctian", 1);
+        setenv("GDK_BACKEND", "wayland", 1);
+        setenv("MOZ_ENABLE_WAYLAND", "1", 1);
+        execlp("arctian-wl-run", "arctian-wl-run", "firefox-esr",
+               "--no-remote", "about:blank", (char *)NULL);
+        fprintf(stderr, "exec hatasi: %s\n", strerror(errno));
+        _exit(127);
+    }
+    if (pid > 0) s_launch_pid = pid;
+}
 
 static void win_cycle(int dir) {
     wlwin_t *live[32];
@@ -437,6 +486,21 @@ void wl_shell_key(int code, int down) {
     case 56: case 100:            /* sol/sağ Alt */
         s_alt_down = down;
         return;
+    case 125: case 126:           /* sol/sağ Super */
+        s_meta_down = down;
+        return;
+    case 33:                      /* F */
+        if (s_meta_down) {
+            /* Otomatik tuş tekrarı yeni Firefox başlatmasın. */
+            if (down && !s_f_down) {
+                s_f_down = 1;
+                launch_firefox();
+            } else if (!down) {
+                s_f_down = 0;
+            }
+            return;
+        }
+        break;
     case 42: case 54:             /* sol/sağ Shift */
         s_shift_down = down;
         return;
