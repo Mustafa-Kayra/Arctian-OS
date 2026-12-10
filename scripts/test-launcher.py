@@ -124,17 +124,21 @@ def main():
         print(f"  [qmp] {resp.strip()[:200]}")
         time.sleep(12)
 
-        send("cat /tmp/wlshell-keys.log 2>/dev/null | tail -8; echo IZI-SON")
-        expect([r"IZI-SON"], 20, "tuş izi")
-        send("tail -6 /tmp/firefox-launch.log 2>/dev/null; echo BASLATMA-SON")
-        expect([r"BASLATMA-SON"], 20, "başlatma günlüğü")
+        send("cat /tmp/wlshell-keys.log 2>/dev/null | tail -8; printf 'IZI-SON-%s\\n' \"$(date +%s)\"")
+        expect([r"^IZI-SON-1[0-9]{9}$"], 20, "tuş izi")
+        send("tail -6 /tmp/firefox-launch.log 2>/dev/null; printf 'BASLATMA-SON-%s\\n' \"$(date +%s)\"")
+        expect([r"^BASLATMA-SON-1[0-9]{9}$"], 20, "başlatma günlüğü")
+        send("printf 'SAYIM-BAS-%s\\n' \"$(date +%s)\"")
+        expect([r"^SAYIM-BAS-1[0-9]{9}$"], 20, "sayım başı")
         send("pgrep -c firefox-esr || echo 0")
-        if expect([r"arctian@arctian:~\$ "], 30, "süreç sayımı") is None:
+        send("printf 'SAYIM-SON-%s\\n' \"$(date +%s)\"")
+        if expect([r"^SAYIM-SON-1[0-9]{9}$"], 30, "süreç sayımı") is None:
             return 1
         text = open(LOG, "rb").read().decode(errors="replace")
         text = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", text)
-        m = re.findall(r"pgrep -c firefox-esr.*?\n(\d+)", text, re.S)
-        n = int(m[-1]) if m else 0
+        seg = re.search(r"SAYIM-BAS-1[0-9]{9}\n(.*?)SAYIM-SON-1[0-9]{9}", text, re.S)
+        nums = re.findall(r"^\s*(\d+)\s*$", seg.group(1), re.M) if seg else []
+        n = int(nums[-1]) if nums else 0
         print(f"[launcher] firefox-esr süreç sayısı: {n}")
         if n > 0:
             print("[GEÇTİ] Süper+F Firefox'u başlattı")

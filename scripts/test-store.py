@@ -26,8 +26,9 @@ def main():
         print(f"ISO yok: {ISO}", file=sys.stderr)
         return 1
     qmp_path = os.path.join(OUT, "qmp.sock")
-    if os.path.exists(qmp_path):
-        os.remove(qmp_path)
+    for f in (qmp_path, SHOT_PPM, SHOT_PNG):
+        if os.path.exists(f):
+            os.remove(f)
 
     cmd = ["qemu-system-x86_64", "-m", "2048", "-smp", "2",
            "-vga", "none", "-device", "virtio-gpu-pci",
@@ -101,8 +102,19 @@ def main():
         time.sleep(0.4)
         s.sendall(('{"execute":"screendump","arguments":{"filename":"%s"}}\n'
                    % SHOT_PPM).encode())
-        time.sleep(3)
+        time.sleep(0.8)
+        try:
+            resp = s.recv(65536).decode(errors="replace")
+        except Exception:
+            resp = ""
         s.close()
+        if '"error"' in resp:
+            print(f"[kaldi] screendump: {resp.strip()[:200]}", file=sys.stderr)
+            return 1
+        for _ in range(20):
+            if os.path.isfile(SHOT_PPM) and os.path.getsize(SHOT_PPM) > 0:
+                break
+            time.sleep(0.25)
     finally:
         try:
             proc.kill()
