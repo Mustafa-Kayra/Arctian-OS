@@ -391,15 +391,29 @@ static void surface_attach(struct wl_client *cl, struct wl_resource *res,
     SDL_UnlockMutex(s_mu);
 }
 
+/* İstemci frame callback'i kendisi yok edebilir (wl_callback.destroy).
+ * Bu durumda s->frame_cb dangling kalıp CMD_RELEASE'te çöp bir nesneye
+ * done göndermemize yol açıyordu; destroy listener bunu temizler. */
+static void frame_cb_destroyed(struct wl_resource *res) {
+    wlsurf_t *s = wl_resource_get_user_data(res);
+    if (!s) return;
+    SDL_LockMutex(s_mu);
+    if (s->frame_cb == res) s->frame_cb = NULL;
+    SDL_UnlockMutex(s_mu);
+}
+
 static void surface_frame(struct wl_client *cl, struct wl_resource *res,
                           uint32_t cb_id) {
     wlsurf_t *s = wl_resource_get_user_data(res);
     struct wl_resource *cb = wl_resource_create(cl, &wl_callback_interface, 1, cb_id);
     if (!cb) return;
+    wl_resource_set_implementation(cb, NULL, s, frame_cb_destroyed);
+    struct wl_resource *old;
     SDL_LockMutex(s_mu);
-    if (s->frame_cb) wl_resource_destroy(s->frame_cb);
+    old = s->frame_cb;
     s->frame_cb = cb;
     SDL_UnlockMutex(s_mu);
+    if (old) wl_resource_destroy(old);
 }
 
 static void surface_commit(struct wl_client *cl, struct wl_resource *res) {
@@ -1067,12 +1081,15 @@ static void run_cmd(cmd_t *cm) {
                     (void *)s, s ? (void *)s->frame_cb : NULL);
         }
         buf_unpin(b);
-        if (s && s->frame_cb) {
-            wl_callback_send_done(s->frame_cb, next_serial());
-            wl_resource_destroy(s->frame_cb);
+        if (s) {
             SDL_LockMutex(s_mu);
+            struct wl_resource *cb = s->frame_cb;
             s->frame_cb = NULL;
             SDL_UnlockMutex(s_mu);
+            if (cb) {
+                wl_callback_send_done(cb, next_serial());
+                wl_resource_destroy(cb);
+            }
         }
         break;
     }
