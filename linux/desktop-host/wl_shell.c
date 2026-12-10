@@ -360,7 +360,19 @@ void wl_shell_pump(int mx, int my, uint32_t buttons) {
 
     /* odak: yeni tık, istemci penceresi üzerindeyse odağı ver */
     int pressed = (buttons & 1) != 0;
-    intptr_t hid0 = hit_client(mx, my);
+    /* Alt yüzeyler kendi penceresini almaz: işaretçi hedefi olarak
+     * pencerenin alt yüzey ağacındaki en üst yüzey seçilir. */
+    intptr_t win0 = hit_client(mx, my);
+    intptr_t hid0 = win0;
+    int hx0 = 0, hy0 = 0;
+    if (win0) {
+        wlwin_t *w0 = ww_find(win0);
+        int lx = mx - w0->sx, ly = my - w0->sy;
+        hx0 = lx;
+        hy0 = ly;
+        intptr_t t = wlsrv_hit_test(win0, lx, ly, &hx0, &hy0);
+        if (t) hid0 = t;
+    }
     if (pressed && !s_prev_pressed) {
         /* Yerel masaüstüne/pencerelere tıklama Wayland odağını bırakır;
          * aksi hâlde klavye istemcide kalır. */
@@ -385,10 +397,13 @@ void wl_shell_pump(int mx, int my, uint32_t buttons) {
     s_prev_btn = buttons;
 
     /* imleç: hangi istemcinin altındaysa koordinatları aktar */
-    intptr_t hid = hit_client(mx, my);
-    if (hid) {
-        wlwin_t *w = ww_find(hid);
-        wlsrv_pointer_position(hid, mx - w->sx, my - w->sy);
+    intptr_t win = hit_client(mx, my);
+    if (win) {
+        wlwin_t *w = ww_find(win);
+        int lx = mx - w->sx, ly = my - w->sy;
+        int hx = lx, hy = ly;
+        intptr_t t = wlsrv_hit_test(win, lx, ly, &hx, &hy);
+        wlsrv_pointer_position(t ? t : win, hx, hy);
     } else {
         wlsrv_pointer_position(0, 0, 0);
     }

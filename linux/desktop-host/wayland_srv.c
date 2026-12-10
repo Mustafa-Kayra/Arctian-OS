@@ -364,7 +364,17 @@ static void surface_destroy_res(struct wl_resource *res) {
     struct wl_resource *surface_res = s->xdg_surface;
     s->xdg_toplevel = NULL;
     s->xdg_surface = NULL;
+    /* Bekleyen frame callback'i burada bırak: yüzey serbest bırakıldıktan
+     * sonra destructor'ı s-> üzerinden erişirse use-after-free olur. */
+    struct wl_resource *cb_res = s->frame_cb;
+    s->frame_cb = NULL;
+    if (cb_res) wl_resource_set_user_data(cb_res, NULL);
+    /* Yüzey gidince alt yüzeyleri "unmapped" olur: ebeveyn işaretçileri
+     * sarkan bir wlsurf_t'ye bakmasın. */
+    for (wlsurf_t *c = s->children; c; c = c->sub_next) c->parent = NULL;
+    s->children = NULL;
     SDL_UnlockMutex(s_mu);
+    if (cb_res) wl_resource_destroy(cb_res);
     /* Destructor'lar wlsurf_t'ye geri yazar; yüzey bu arada
      * wlsrv_forget ile serbest bırakılabileceği için user_data önce
      * NULL'lanır. */
@@ -432,8 +442,12 @@ static void surface_commit(struct wl_client *cl, struct wl_resource *res) {
         xdg_surface_send_configure(s->xdg_surface, next_serial());
     }
     if (s->cur) atomic_store(&s->dirty, 1);
-    /* Alt yüzey kendi penceresini almaz: ebeveyn yeniden çizilsin. */
-    if (s->parent) atomic_store(&s->parent->parent_dirty, 1);
+    /* Alt yüzey kendi penceresini almaz: en üst ebeveyn yeniden çizilsin. */
+    if (s->parent) {
+        wlsurf_t *top = s;
+        while (top->parent) top = top->parent;
+        atomic_store(&top->parent_dirty, 1);
+    }
     SDL_UnlockMutex(s_mu);
 }
 
@@ -833,36 +847,56 @@ static void subsurface_set_position(struct wl_client *cl, struct wl_resource *re
     SDL_UnlockMutex(s_mu);
 }
 
-/* Yığın sırası: liste başı en üstte. place_above -> ebeveynin en üstü. */
-static void subsurface_place_above(struct wl_client *cl, struct wl_resource *res,
-                                   struct wl_resource *sibling) {
-    (void)cl; (void)sibling;
-    wlsurf_t *c = wl_resource_get_user_data(res);
-    if (!c || !c->parent) return;
-    SDL_LockMutex(s_mu);
+/* Yığın sırası: liste başı en üstte. place_above/place_below verilen
+ * kardeşe GÖRE konumlandırır (protokol gereği); kardeş yoksa en üste ya
+ * da en alta eklenir. */
+static void sub_place(wlsurf_t *c, struct wl_resource *sibling_res, int above) {
     wlsurf_t *p = c->parent;
+    if (!p) return;
+    wlsurf_t *sib = sibling_res ? wl_resource_get_user_data(sibling_res) : NULL;
+    if (sib && sib->parent != p) sib = NULL;
     sub_unlink(c);
     c->parent = p;
-    c->sub_next = p->children;
-    p->children = c;
+    if (!sib) {
+        if (above) {
+            c->sub_next = p->children;
+            p->children = c;
+        } else {
+            wlsurf_t **q = &p->children;
+            while (*q) q = &(*q)->sub_next;
+            c->sub_next = NULL;
+            *q = c;
+        }
+    } else if (above) {
+        wlsurf_t **q = &p->children;
+        while (*q && *q != sib) q = &(*q)->sub_next;
+        c->sub_next = sib;
+        *q = c;
+    } else {
+        c->sub_next = sib->sub_next;
+        sib->sub_next = c;
+    }
+    atomic_store(&p->dirty, 1);
     atomic_store(&p->parent_dirty, 1);
+}
+
+static void subsurface_place_above(struct wl_client *cl, struct wl_resource *res,
+                                   struct wl_resource *sibling) {
+    (void)cl;
+    wlsurf_t *c = wl_resource_get_user_data(res);
+    if (!c) return;
+    SDL_LockMutex(s_mu);
+    sub_place(c, sibling, 1);
     SDL_UnlockMutex(s_mu);
 }
 
 static void subsurface_place_below(struct wl_client *cl, struct wl_resource *res,
                                    struct wl_resource *sibling) {
-    (void)cl; (void)sibling;
+    (void)cl;
     wlsurf_t *c = wl_resource_get_user_data(res);
-    if (!c || !c->parent) return;
+    if (!c) return;
     SDL_LockMutex(s_mu);
-    wlsurf_t *p = c->parent;
-    sub_unlink(c);
-    c->parent = p;
-    wlsurf_t **pp = &p->children;
-    while (*pp) pp = &(*pp)->sub_next;
-    c->sub_next = NULL;
-    *pp = c;
-    atomic_store(&p->parent_dirty, 1);
+    sub_place(c, sibling, 0);
     SDL_UnlockMutex(s_mu);
 }
 
@@ -1352,6 +1386,21 @@ void wlsrv_forget(intptr_t id) {
         if (s_focus == s) s_focus = NULL;
         if (s_ptr_surf == s) s_ptr_surf = NULL;
         if (s_ptr_sent == s) s_ptr_sent = NULL;
+        /* Ebeveyn serbest kalırken alt yüzeylerde sarkan işaretçi
+         * bırakma; kaynağı kalmamış olanları da tablodan düşür. */
+        wlsurf_t *c = s->children, *nx;
+        s->children = NULL;
+        for (; c; c = nx) {
+            nx = c->sub_next;
+            c->parent = NULL;
+            c->sub_next = NULL;
+            if (c->closed && !c->surface && !c->subsurface) {
+                wlsurf_t **cp = &s_surfs;
+                while (*cp && *cp != c) cp = &(*cp)->next;
+                if (*cp) *cp = c->next;
+                free(c);
+            }
+        }
     } else {
         s = NULL;   /* hâlâ WL thread'de rol nesnesi var: sonra bırakılır */
     }
@@ -1392,6 +1441,47 @@ int wlsrv_copy_pixels(void *cookie, void *dst, int dst_stride, int max_w, int ma
     return rows;
 }
 
+/* Alt yüzey ağacında (x, y) noktasının üstündeki en üst yüzey.
+ * Liste başı en üstte olduğundan baştan taranır; koordinatlar her
+ * seviyede çocuğa göre çevrilir. Bulunamazsa 0 (pencere yüzeyi). */
+static intptr_t hit_node(wlsurf_t *p, int x, int y, int *hx, int *hy, int depth) {
+    if (!p || depth > 8) return 0;
+    wlsurf_t *order[32];
+    int n = 0;
+    for (wlsurf_t *c = p->children; c && n < (int)(sizeof order / sizeof order[0]); c = c->sub_next)
+        order[n++] = c;
+    for (int i = 0; i < n; i++) {
+        wlsurf_t *c = order[i];
+        int lx = x - c->sub_x, ly = y - c->sub_y;
+        intptr_t r = hit_node(c, lx, ly, hx, hy, depth + 1);
+        if (r) return r;
+        if (!c->closed && c->cur && lx >= 0 && ly >= 0 &&
+            lx < c->cur->w && ly < c->cur->h) {
+            *hx = lx;
+            *hy = ly;
+            return (intptr_t)c;
+        }
+    }
+    return 0;
+}
+
+intptr_t wlsrv_hit_test(intptr_t win_id, int x, int y, int *out_x, int *out_y) {
+    intptr_t hit = 0;
+    SDL_LockMutex(s_mu);
+    for (wlsurf_t *it = s_surfs; it; it = it->next)
+        if ((intptr_t)it == win_id) {
+            int hx = x, hy = y;
+            hit = hit_node(it, x, y, &hx, &hy, 0);
+            if (hit) {
+                if (out_x) *out_x = hx;
+                if (out_y) *out_y = hy;
+            }
+            break;
+        }
+    SDL_UnlockMutex(s_mu);
+    return hit;
+}
+
 int wlsrv_parent_dirty(intptr_t id) {
     int d = 0;
     SDL_LockMutex(s_mu);
@@ -1408,73 +1498,105 @@ int wlsrv_parent_dirty(intptr_t id) {
 /* Alt yüzeyleri ebeveyn penceresinin canvas'ına (sub_x, sub_y) konumuna
  * alfa harmanıyla çizer. Kopyalama kilit altında yapılır; bittikten sonra
  * kullanılan çocuk buffer'ları için release + frame done gönderilir. */
+/* Havuzun gerçekten kaç satır sağladığı: istemci ftruncate ile
+ * küçültmüş olabilir; EOF ötesine dokunmamak SIGBUS'u önler. */
+static int buf_rows_avail(wlbuf_t *b, int want) {
+    if (!b || !b->pool || b->pool->fd < 0) return want;
+    struct stat st;
+    if (fstat(b->pool->fd, &st) != 0) return 0;
+    off_t avail = st.st_size - (off_t)b->offset;
+    int max_rows = avail > 0 ? (int)(avail / (b->stride > 0 ? b->stride : 1)) : 0;
+    return want > max_rows ? max_rows : want;
+}
+
+/* Tek bir shm buffer'ı (px, py) konumuna alfa harmanıyla çizer.
+ * XRGB8888 buffer'lar opaktır: yüksek bayt alfa değil, dolgu baytıdır. */
+static void blend_buf(wlbuf_t *b, int px, int py, void *dst, int dst_stride,
+                      int max_w, int max_h) {
+    if (!b || b->w <= 0 || b->h <= 0 || b->stride <= 0) return;
+    uint8_t *src = buf_data(b);
+    if (!src) return;
+    int cw = b->w, ch = buf_rows_avail(b, b->h);
+    int opaque = (b->format == WL_SHM_FORMAT_XRGB8888);
+    for (int y = 0; y < ch; y++) {
+        int dy = py + y;
+        if (dy < 0 || dy >= max_h) continue;
+        uint32_t *drow = (uint32_t *)((uint8_t *)dst + (size_t)dy * dst_stride);
+        const uint32_t *srow = (const uint32_t *)(src + (size_t)y * b->stride);
+        for (int x = 0; x < cw; x++) {
+            int dx = px + x;
+            if (dx < 0 || dx >= max_w) continue;
+            uint32_t sp = srow[x];
+            unsigned a = opaque ? 255u : (sp >> 24);
+            if (a == 0) continue;
+            if (a >= 255) { drow[dx] = sp & 0x00ffffffu; continue; }
+            uint32_t dp = drow[dx];
+            unsigned ia = 255 - a;
+            unsigned r = (sp & 0xff) + ((dp & 0xff) * ia) / 255;
+            unsigned g = ((sp >> 8) & 0xff) + (((dp >> 8) & 0xff) * ia) / 255;
+            unsigned bl = ((sp >> 16) & 0xff) + (((dp >> 16) & 0xff) * ia) / 255;
+            if (r > 255) r = 255;
+            if (g > 255) g = 255;
+            if (bl > 255) bl = 255;
+            drow[dx] = r | (g << 8) | (bl << 16);
+        }
+    }
+}
+
+/* Alt yüzey ağacını çizer. Liste başı en üstte; bu yüzden önce en
+ * alttaki (listenin sonu) boyanır. Offset'ler birikerek iç içe alt
+ * yüzeyler de doğru yere düşer. Kilit çağıran tarafta tutulur. */
+static void composite_node(wlsurf_t *p, int ox, int oy, void *dst, int dst_stride,
+                           int max_w, int max_h, wlbuf_t **rel,
+                           wlsurf_t **relsurf, int *nrel, int maxrel, int depth) {
+    if (!p || depth > 8) return;
+    wlsurf_t *order[32];
+    int n = 0;
+    for (wlsurf_t *c = p->children; c && n < (int)(sizeof order / sizeof order[0]); c = c->sub_next)
+        order[n++] = c;
+
+    for (int i = n - 1; i >= 0; i--) {
+        wlsurf_t *c = order[i];
+        int cx = ox + c->sub_x, cy = oy + c->sub_y;
+        wlbuf_t *b = c->closed ? NULL : c->cur;
+        if (b) {
+            blend_buf(b, cx, cy, dst, dst_stride, max_w, max_h);
+            /* Release komutu kuyruğa girerken buffer pinlenmeli: istemci
+             * bu arada wl_buffer'ı yok edebilir (use-after-free). */
+            if (atomic_load(&c->dirty)) {
+                b->pins++;
+                if (*nrel < maxrel) {
+                    rel[*nrel] = b;
+                    relsurf[*nrel] = c;
+                    (*nrel)++;
+                } else {
+                    b->pins--;
+                }
+                atomic_store(&c->dirty, 0);
+            }
+        }
+        composite_node(c, cx, cy, dst, dst_stride, max_w, max_h,
+                       rel, relsurf, nrel, maxrel, depth + 1);
+    }
+}
+
 int wlsrv_composite(intptr_t id, void *dst, int dst_stride, int max_w, int max_h) {
     if (!dst) return 0;
     wlbuf_t *rel[16];
     wlsurf_t *relsurf[16];
-    int nrel = 0, drawn = 0;
+    int nrel = 0;
 
     SDL_LockMutex(s_mu);
     wlsurf_t *p = NULL;
     for (wlsurf_t *it = s_surfs; it; it = it->next)
         if ((intptr_t)it == id) { p = it; break; }
-    if (!p) {
-        SDL_UnlockMutex(s_mu);
-        return 0;
-    }
-    for (wlsurf_t *c = p->children; c; c = c->sub_next) {
-        wlbuf_t *b = c->cur;
-        if (!b || c->closed) continue;
-        uint8_t *src = buf_data(b);
-        if (!src || b->stride <= 0) continue;
-        int cw = b->w, ch = b->h;
-        /* Havuz gerçekten bu? Küçültülmüş olabilir: SIGBUS'a izin verme. */
-        if (b->pool && b->pool->fd >= 0) {
-            struct stat st;
-            if (fstat(b->pool->fd, &st) != 0) continue;
-            off_t avail = st.st_size - (off_t)b->offset;
-            int max_rows = avail > 0 ? (int)(avail / b->stride) : 0;
-            if (ch > max_rows) ch = max_rows;
-        }
-        for (int y = 0; y < ch; y++) {
-            int dy = c->sub_y + y;
-            if (dy < 0 || dy >= max_h) continue;
-            uint32_t *drow = (uint32_t *)((uint8_t *)dst + (size_t)dy * dst_stride);
-            const uint32_t *srow = (const uint32_t *)(src + (size_t)y * b->stride);
-            for (int x = 0; x < cw; x++) {
-                int dx = c->sub_x + x;
-                if (dx < 0 || dx >= max_w) continue;
-                uint32_t sp = srow[x];
-                unsigned a = sp >> 24;
-                if (a == 0) continue;
-                if (a >= 255) { drow[dx] = sp & 0x00ffffffu; continue; }
-                uint32_t dp = drow[dx];
-                unsigned ia = 255 - a;
-                unsigned r = (sp & 0xff) + ((dp & 0xff) * ia) / 255;
-                unsigned g = ((sp >> 8) & 0xff) + (((dp >> 8) & 0xff) * ia) / 255;
-                unsigned bl = ((sp >> 16) & 0xff) + (((dp >> 16) & 0xff) * ia) / 255;
-                if (r > 255) r = 255;
-                if (g > 255) g = 255;
-                if (bl > 255) bl = 255;
-                drow[dx] = r | (g << 8) | (bl << 16);
-            }
-        }
-        /* Release yalnızca yeni kare için: aynı buffer'ı her blit'te
-         * serbest bırakmak GTK/cairo'nun staging yüzey sayımını bozar. */
-        if (atomic_load(&c->dirty)) {
-            atomic_store(&c->dirty, 0);
-            if (nrel < (int)(sizeof rel / sizeof rel[0])) {
-                rel[nrel] = b;
-                relsurf[nrel] = c;
-                nrel++;
-            }
-        }
-        drawn++;
-    }
+    if (p)
+        composite_node(p, 0, 0, dst, dst_stride, max_w, max_h,
+                       rel, relsurf, &nrel, (int)(sizeof rel / sizeof rel[0]), 0);
     SDL_UnlockMutex(s_mu);
 
     for (int i = 0; i < nrel; i++) post_cmd4(CMD_RELEASE, rel[i], 0, 0, relsurf[i]);
-    return drawn;
+    return nrel;
 }
 
 void wlsrv_present(intptr_t id, void *cookie) {
