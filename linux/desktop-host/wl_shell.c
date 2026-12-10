@@ -414,7 +414,18 @@ void wl_shell_pump(int mx, int my, uint32_t buttons) {
 /* Alt+Tab / Alt+Shift+Tab: Wayland pencereleri arasında geçiş.
  * Pencereler LVGL nesnesi olduğundan sıra lv_obj_move_foreground ile
  * belirlenir; klavye odağı da yeni pencereye verilir. */
-static int s_alt_down, s_shift_down;
+static int s_alt_down, s_shift_down, s_meta_down;
+
+/* Süper+F: Firefox'u Wayland istemcisi olarak başlat (masaüstü
+ * başlatıcısı için ilk kısayol; kabuk içinden tek süreç). */
+static void launch_firefox(void) {
+    if (fork() == 0) {
+        setsid();
+        execlp("arctian-wl-run", "arctian-wl-run", "firefox-esr",
+               "--no-remote", "about:blank", (char *)NULL);
+        _exit(127);
+    }
+}
 
 static void win_cycle(int dir) {
     wlwin_t *live[32];
@@ -437,6 +448,15 @@ void wl_shell_key(int code, int down) {
     case 56: case 100:            /* sol/sağ Alt */
         s_alt_down = down;
         return;
+    case 125: case 126:           /* sol/sağ Super */
+        s_meta_down = down;
+        return;
+    case 33:                      /* F */
+        if (s_meta_down) {
+            if (down) launch_firefox();
+            return;
+        }
+        break;
     case 42: case 54:             /* sol/sağ Shift */
         s_shift_down = down;
         return;
