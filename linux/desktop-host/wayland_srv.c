@@ -132,6 +132,7 @@ typedef struct wlclient {
     struct wl_client *client;
     struct wl_resource *pointer, *keyboard;
     struct wl_resource *data_device;
+    uint32_t offer_seq;      /* sunucu id aralığında ardışık offer kimliği */
     struct xkb_state *xkb_state;
     struct wlclient *next;
     /* wl_client_destroy, kaynakları yok etmeden önce destroy listener'ı
@@ -755,6 +756,8 @@ static const struct wl_seat_interface seat_if = {
  * wl_data_offer olarak duyurulur, receive() çağrısında kaynağa send()
  * ile fd geçirilir. DnD (start_drag) henüz yok. */
 
+static void client_unref(client_wrap_t *w);
+
 #define ARCTIAN_MIME_MAX 16
 #define ARCTIAN_MIME_LEN 96
 
@@ -767,10 +770,13 @@ typedef struct datasrc {
 
 typedef struct dataoff {
     datasrc_t *src;
+    struct wl_resource *res;
+    struct dataoff *next;
 } dataoff_t;
 
+static dataoff_t *s_offers;   /* açık offer'lar: kaynak ölünce src NULL'lanır */
+
 static datasrc_t *s_selection;
-static uint32_t s_offer_seq = 0x10000000u;
 
 static void selection_changed(datasrc_t *ds, struct wl_client *owner);
 
@@ -800,6 +806,8 @@ static const struct wl_data_source_interface data_source_if = {
 static void data_source_destroy_res(struct wl_resource *res) {
     datasrc_t *ds = wl_resource_get_user_data(res);
     if (!ds) return;
+    for (dataoff_t *o = s_offers; o; o = o->next)
+        if (o->src == ds) o->src = NULL;
     if (s_selection == ds) {
         s_selection = NULL;
         selection_changed(NULL, NULL);
@@ -808,7 +816,11 @@ static void data_source_destroy_res(struct wl_resource *res) {
 }
 
 static void data_offer_destroy_res(struct wl_resource *res) {
-    free(wl_resource_get_user_data(res));
+    dataoff_t *o = wl_resource_get_user_data(res);
+    if (!o) return;
+    for (dataoff_t **pp = &s_offers; *pp; pp = &(*pp)->next)
+        if (*pp == o) { *pp = o->next; break; }
+    free(o);
 }
 
 static void data_offer_accept(struct wl_client *cl, struct wl_resource *res,
@@ -854,18 +866,20 @@ static void selection_changed(datasrc_t *ds, struct wl_client *owner) {
             wl_data_device_send_selection(c->data_device, NULL);
             continue;
         }
-        uint32_t id = 0;
-        for (uint32_t tries = 0; tries < 64; tries++) {
-            uint32_t cand = s_offer_seq++;
-            if (cand && !wl_client_get_object(c->client, cand)) { id = cand; break; }
-        }
-        if (!id) continue;
+        /* Sunucu id aralığı [0xff000000, 0xffffffff] ve her istemci için
+         * ardışık olmalı; libwayland istemcisi aksi hâlde bağlantıyı atar. */
+        if (!c->offer_seq) c->offer_seq = 0xff000000u;
+        uint32_t id = c->offer_seq++;
+        if (!id || wl_client_get_object(c->client, id)) continue;
         struct wl_resource *off = wl_resource_create(c->client,
                                      &wl_data_offer_interface, 3, id);
         if (!off) continue;
         dataoff_t *o = calloc(1, sizeof *o);
         if (!o) { wl_resource_destroy(off); continue; }
         o->src = ds;
+        o->res = off;
+        o->next = s_offers;
+        s_offers = o;
         wl_resource_set_implementation(off, &data_offer_if, o, data_offer_destroy_res);
         for (int i = 0; i < ds->nmimes; i++)
             wl_data_offer_send_offer(off, ds->mimes[i]);
@@ -899,8 +913,11 @@ static const struct wl_data_device_interface data_device_if = {
 };
 
 static void data_device_destroy_res(struct wl_resource *res) {
-    wlclient_t *c = wl_resource_get_user_data(res);
-    if (c && c->data_device == res) c->data_device = NULL;
+    client_wrap_t *w = wl_resource_get_user_data(res);
+    if (!w) return;
+    if (w->wc.data_device == res) w->wc.data_device = NULL;
+    /* ddm_get_data_device'te alınan referans burada bırakılır. */
+    client_unref(w);
 }
 
 static void ddm_create_data_source(struct wl_client *cl, struct wl_resource *res,
@@ -921,7 +938,9 @@ static void ddm_get_data_device(struct wl_client *cl, struct wl_resource *res,
         if (it->client == cl) { c = it; break; }
     struct wl_resource *r = wl_resource_create(cl, &wl_data_device_interface, 3, id);
     if (!r) { wl_resource_post_no_memory(res); return; }
-    wl_resource_set_implementation(r, &data_device_if, c, data_device_destroy_res);
+    client_wrap_t *w = c ? (client_wrap_t *)((char *)c - offsetof(client_wrap_t, wc)) : NULL;
+    if (w) w->wc.refs++;
+    wl_resource_set_implementation(r, &data_device_if, w, data_device_destroy_res);
     if (c) {
         if (c->data_device && c->data_device != r) wl_resource_destroy(c->data_device);
         c->data_device = r;
