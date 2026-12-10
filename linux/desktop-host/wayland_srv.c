@@ -67,6 +67,7 @@ typedef struct wlbuf {
     uint32_t format;
     int pins;                /* snapshot/blit sırasında canlı tutma */
     int dead;                /* istemci bıraktı; pins 0 olunca serbest */
+    int released;            /* bu attach döneminde release gönderildi */
 } wlbuf_t;
 
 
@@ -389,6 +390,9 @@ static void surface_attach(struct wl_client *cl, struct wl_resource *res,
     SDL_LockMutex(s_mu);
     s->cur = b;
     SDL_UnlockMutex(s_mu);
+    /* Aynı buffer iki yüzeye attach edilse bile her commit döneminde
+     * istemciye tek wl_buffer.release gider. */
+    if (b) b->released = 0;
 }
 
 /* İstemci frame callback'i kendisi yok edebilir (wl_callback.destroy).
@@ -1065,8 +1069,10 @@ static void run_cmd(cmd_t *cm) {
     case CMD_RELEASE: {
         wlbuf_t *b = cm->a1;
         if (!b) break;
-        if (b->res)
+        if (b->res && !b->released) {
+            b->released = 1;
             wl_buffer_send_release(b->res);
+        }
         wlsurf_t *s = (wlsurf_t *)cm->a4;
         if (!s) {
             SDL_LockMutex(s_mu);
