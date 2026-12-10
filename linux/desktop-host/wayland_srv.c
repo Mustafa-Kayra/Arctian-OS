@@ -116,6 +116,7 @@ typedef struct wlsurf {
     struct wlsurf *children;
     struct wlsurf *sub_next;
     int sub_x, sub_y;
+    int unmapped;            /* ebeveyni yok edildi: çizilmez, pencere olmaz */
     atomic_int parent_dirty; /* alt yüzey commit etti: ebeveyn yeniden çizilsin */
 
     /* yalnız LVGL thread */
@@ -372,7 +373,10 @@ static void surface_destroy_res(struct wl_resource *res) {
     if (cb_res) wl_resource_set_user_data(cb_res, NULL);
     /* Yüzey gidince alt yüzeyleri "unmapped" olur: ebeveyn işaretçileri
      * sarkan bir wlsurf_t'ye bakmasın. */
-    for (wlsurf_t *c = s->children; c; c = c->sub_next) c->parent = NULL;
+    for (wlsurf_t *c = s->children; c; c = c->sub_next) {
+        c->parent = NULL;
+        c->unmapped = 1;   /* ebeveyn gitti: alt yüzey eşlenmemiş sayılır */
+    }
     s->children = NULL;
     SDL_UnlockMutex(s_mu);
     if (cb_res) wl_resource_destroy(cb_res);
@@ -984,6 +988,7 @@ static void sub_place(wlsurf_t *c, struct wl_resource *sibling_res, int above) {
     if (!p) return;
     wlsurf_t *sib = sibling_res ? wl_resource_get_user_data(sibling_res) : NULL;
     if (sib && sib->parent != p) sib = NULL;
+    if (sib == c) return;   /* kendini kardeş göstermek listeyi bozar */
     sub_unlink(c);
     c->parent = p;
     if (!sib) {
@@ -1199,8 +1204,9 @@ static void send_modifiers(wlclient_t *c) {
     wl_keyboard_send_modifiers(c->keyboard, next_serial(), dep, lat, loc, grp);
 }
 
+static wlsurf_t *s_last_focus;   /* wlsrv_forget temizler */
+
 static void keyboard_focus(wlsurf_t *s) {
-    static wlsurf_t *s_last_focus;
     if (s_last_focus == s) return;
     /* eski odaktan çık (yüzey kaynağı yaşamaya devam eder; closed ise atla) */
     if (s_last_focus && !s_last_focus->closed) {
@@ -1479,8 +1485,9 @@ int wlsrv_snapshot(wlsrv_info_t *arr, int max) {
     int n = 0;
     SDL_LockMutex(s_mu);
     for (wlsurf_t *s = s_surfs; s && n < max; s = s->next) {
-        /* Alt yüzeyler kendi penceresini almaz (bkz. wlsrv_composite). */
-        if (s->parent) continue;
+        /* Alt yüzeyler kendi penceresini almaz (bkz. wlsrv_composite);
+         * ebeveyni yok edilmiş olanlar da eşlenmemiştir. */
+        if (s->parent || s->unmapped) continue;
         if (s->closed) {
             arr[n].id = (intptr_t)s;
             arr[n].serial = s->serial;
@@ -1520,6 +1527,7 @@ void wlsrv_forget(intptr_t id) {
     if (s && s->closed && !s->xdg_surface && !s->xdg_toplevel) {
         *pp = s->next;
         if (s_focus == s) s_focus = NULL;
+        if (s_last_focus == s) s_last_focus = NULL;
         if (s_ptr_surf == s) s_ptr_surf = NULL;
         if (s_ptr_sent == s) s_ptr_sent = NULL;
         /* Ebeveyn serbest kalırken alt yüzeylerde sarkan işaretçi
