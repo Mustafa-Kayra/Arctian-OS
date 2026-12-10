@@ -932,6 +932,8 @@ static void global_bind(struct wl_client *cl, void *data, uint32_t ver, uint32_t
         wl_output_send_done(r);
     } else if (iface == &wl_data_device_manager_interface)
         wl_resource_set_implementation(r, &ddm_if, NULL, NULL);
+    else if (iface == &wl_subcompositor_interface)
+        wl_resource_set_implementation(r, &subcompositor_if, NULL, NULL);
     else if (iface == &xdg_wm_base_interface)
         wl_resource_set_implementation(r, &wm_base_if, NULL, NULL);
     else
