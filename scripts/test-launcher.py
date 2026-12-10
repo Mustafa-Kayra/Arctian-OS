@@ -125,17 +125,17 @@ def main():
         time.sleep(12)
 
         send("cat /tmp/wlshell-keys.log 2>/dev/null | tail -8; printf 'IZI-SON-%s\\n' \"$(date +%s)\"")
-        if expect([r"^IZI-SON-1[0-9]{9}$"], 20, "tuş izi") is None:
+        if expect([r"IZI-SON-1[0-9]{9}"], 20, "tuş izi") is None:
             print("[uyari] tuş izi alınamadı", file=sys.stderr)
         send("tail -6 /tmp/firefox-launch.log 2>/dev/null; printf 'BASLATMA-SON-%s\\n' \"$(date +%s)\"")
-        if expect([r"^BASLATMA-SON-1[0-9]{9}$"], 20, "başlatma günlüğü") is None:
+        if expect([r"BASLATMA-SON-1[0-9]{9}"], 20, "başlatma günlüğü") is None:
             print("[uyari] başlatma günlüğü alınamadı", file=sys.stderr)
         send("printf 'SAYIM-BAS-%s\\n' \"$(date +%s)\"")
-        if expect([r"^SAYIM-BAS-1[0-9]{9}$"], 20, "sayım başı") is None:
+        if expect([r"SAYIM-BAS-1[0-9]{9}"], 20, "sayım başı") is None:
             return 1
         send("pgrep -c firefox-esr || echo 0")
         send("printf 'SAYIM-SON-%s\\n' \"$(date +%s)\"")
-        if expect([r"^SAYIM-SON-1[0-9]{9}$"], 30, "süreç sayımı") is None:
+        if expect([r"SAYIM-SON-1[0-9]{9}"], 30, "süreç sayımı") is None:
             return 1
         text = open(LOG, "rb").read().decode(errors="replace")
         text = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", text)
