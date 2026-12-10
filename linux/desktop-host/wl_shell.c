@@ -297,6 +297,8 @@ static void win_blit(wlwin_t *w, wlsrv_info_t *inf) {
      * wl_shm_pool.resize yapsa bile eşleme taşınamaz. */
     if (wlsrv_copy_pixels(inf->cookie, w->cvbuf, w->w * 4, cw, ch) <= 0)
         return;
+    /* Alt yüzeyler ebeveyn penceresinin içine çizilir. */
+    wlsrv_composite(w->id, w->cvbuf, w->w * 4, cw, ch);
     static int dbg;
     if (dbg < 2) {
         dbg++;
@@ -348,7 +350,7 @@ void wl_shell_pump(int mx, int my, uint32_t buttons) {
             if (w) fprintf(stderr, "[wlshell] pencere: %s %dx%d\n",
                            arr[i].title ? arr[i].title : "?", arr[i].w, arr[i].h);
         }
-        if (w && arr[i].dirty >= 1) {
+        if (w && (arr[i].dirty >= 1 || wlsrv_parent_dirty(arr[i].id))) {
             win_blit(w, &arr[i]);
             wlsrv_present(arr[i].id, arr[i].cookie);
         } else {

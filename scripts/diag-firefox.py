@@ -34,16 +34,19 @@ sleep 25
 if kill -0 $FFPID 2>/dev/null; then echo "FF-DURUM: calisiyor"; else
   wait $FFPID; echo "FF-DURUM: cikti kod=$?"
 fi
-echo "--- dmesg segfault ---"
-dmesg | grep -iE 'segfault|trap|general protection' | tail -5
-echo "--- ff.log son 60 ---"
-wc -l /tmp/ff.log
-tail -60 /tmp/ff.log
+echo "--- surec ---"
+pgrep -c firefox-esr || echo "firefox yok"
+echo "--- dmesg ---"
+dmesg | tail -25
+echo "--- ff.log ilk 40 ---"
+head -40 /tmp/ff.log
+echo "--- ff.log son 25 ---"
+tail -25 /tmp/ff.log
 echo "--- minidump ---"
 find /home/arctian/.mozilla -name '*.dmp' -o -name '*.extra' 2>/dev/null | head -5
 echo "--- core ---"
 ls -la /tmp/core.* 2>/dev/null | head -3
-echo "TANI-BITTI"
+echo "TANI-BITTI-$(date +%s)"
 """)
 
 
@@ -72,6 +75,7 @@ def main():
                             stderr=subprocess.STDOUT)
     logf = open(LOG, "wb")
     buf = b""
+    raw = open(os.path.join(OUT, "qemu-serial.log"), "wb")
 
     def pump(dur=0.25):
         nonlocal buf
@@ -85,6 +89,8 @@ def main():
             if not chunk:
                 return False
             buf += chunk
+            raw.write(chunk)
+            raw.flush()
             logf.write(chunk)
             logf.flush()
         return True
@@ -128,22 +134,30 @@ def main():
         for line in RUN.rstrip("\n").split("\n"):
             send(line)
             time.sleep(0.12)
-        if expect([r"TANI-BITTI"], 180, "tanılama çıktısı") is None:
+        if expect([r"TANI-BITTI-1[0-9]{9}"], 180, "tanılama çıktısı") is None:
             print("[ff-diag] tanılama tamamlanmadı; serial.log'a bak", file=sys.stderr)
             return 1
         pump(2)
     finally:
         logf.close()
+        raw.close()
         try:
             proc.kill()
         except Exception:
             pass
 
     text = open(LOG, "rb").read().decode(errors="replace")
-    i = text.find("FF-DURUM")
-    start = text.rfind("ulimit", 0, i) if i > 0 else 0
+    lines = text.splitlines()
+    end = None
+    for n, line in enumerate(lines):
+        if re.match(r"^TANI-BITTI-1[0-9]{9}$", line.strip()):
+            end = n
+    if end is None:
+        print("\n[ff-diag] işaret satırı bulunamadı", file=sys.stderr)
+        return 1
+    start = max(0, end - 140)
     print("\n===== TANILAMA ÇIKTISI =====")
-    print(text[start:].strip()[:8000])
+    print("\n".join(lines[start:end + 1])[:9000])
     return 0
 
 

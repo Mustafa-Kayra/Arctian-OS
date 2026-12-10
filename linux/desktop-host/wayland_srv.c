@@ -107,6 +107,15 @@ typedef struct wlsurf {
     atomic_int dirty;      /* LVGL henüz blitlemedi */
     atomic_int have_win;   /* LVGL penceresi kuruldu */
 
+    /* wl_subsurface: ebeveyn penceresinin içine (sub_x, sub_y) konumuna
+     * kompozit edilir; kendi penceresi olmaz. */
+    struct wl_resource *subsurface;
+    struct wlsurf *parent;
+    struct wlsurf *children;
+    struct wlsurf *sub_next;
+    int sub_x, sub_y;
+    atomic_int parent_dirty; /* alt yüzey commit etti: ebeveyn yeniden çizilsin */
+
     /* yalnız LVGL thread */
     void *win, *canvas, *img;
     uint32_t *cvbuf;
@@ -399,6 +408,8 @@ static void surface_commit(struct wl_client *cl, struct wl_resource *res) {
         xdg_surface_send_configure(s->xdg_surface, next_serial());
     }
     if (s->cur) atomic_store(&s->dirty, 1);
+    /* Alt yüzey kendi penceresini almaz: ebeveyn yeniden çizilsin. */
+    if (s->parent) atomic_store(&s->parent->parent_dirty, 1);
     SDL_UnlockMutex(s_mu);
 }
 
@@ -753,6 +764,138 @@ static const struct wl_data_device_manager_interface ddm_if = {
     .get_data_device = ddm_get_data_device,
 };
 
+/* ---- wl_subcompositor / wl_subsurface ----
+ * Firefox (ve bazı GTK uygulamaları) wl_subcompositor global'i yoksa
+ * çalışmayı reddeder: MOZ_RELEASE_ASSERT(GetSubcompositor())
+ * "(We're missing subcompositor interface!)". Alt yüzeyler kendi
+ * penceresini almaz; ebeveyn penceresinin canvas'ına (sub_x, sub_y)
+ * konumuna alfa harmanıyla kompozit edilir. */
+
+static void sub_unlink(wlsurf_t *c) {
+    wlsurf_t *p = c->parent;
+    if (!p) return;
+    wlsurf_t **pp = &p->children;
+    while (*pp && *pp != c) pp = &(*pp)->sub_next;
+    if (*pp) *pp = c->sub_next;
+    c->parent = NULL;
+    c->sub_next = NULL;
+    atomic_store(&p->dirty, 1);
+    atomic_store(&p->parent_dirty, 1);
+}
+
+static void subsurface_destroy_req(struct wl_client *cl, struct wl_resource *res) {
+    (void)cl;
+    wl_resource_destroy(res);
+}
+
+static void subsurface_destroy_res(struct wl_resource *res) {
+    wlsurf_t *c = wl_resource_get_user_data(res);
+    if (!c) return;
+    SDL_LockMutex(s_mu);
+    c->subsurface = NULL;
+    sub_unlink(c);
+    SDL_UnlockMutex(s_mu);
+}
+
+static void subsurface_set_position(struct wl_client *cl, struct wl_resource *res,
+                                    int32_t x, int32_t y) {
+    (void)cl;
+    wlsurf_t *c = wl_resource_get_user_data(res);
+    if (!c) return;
+    SDL_LockMutex(s_mu);
+    c->sub_x = x;
+    c->sub_y = y;
+    if (c->parent) atomic_store(&c->parent->parent_dirty, 1);
+    SDL_UnlockMutex(s_mu);
+}
+
+/* Yığın sırası: liste başı en üstte. place_above -> ebeveynin en üstü. */
+static void subsurface_place_above(struct wl_client *cl, struct wl_resource *res,
+                                   struct wl_resource *sibling) {
+    (void)cl; (void)sibling;
+    wlsurf_t *c = wl_resource_get_user_data(res);
+    if (!c || !c->parent) return;
+    SDL_LockMutex(s_mu);
+    wlsurf_t *p = c->parent;
+    sub_unlink(c);
+    c->parent = p;
+    c->sub_next = p->children;
+    p->children = c;
+    atomic_store(&p->parent_dirty, 1);
+    SDL_UnlockMutex(s_mu);
+}
+
+static void subsurface_place_below(struct wl_client *cl, struct wl_resource *res,
+                                   struct wl_resource *sibling) {
+    (void)cl; (void)sibling;
+    wlsurf_t *c = wl_resource_get_user_data(res);
+    if (!c || !c->parent) return;
+    SDL_LockMutex(s_mu);
+    wlsurf_t *p = c->parent;
+    sub_unlink(c);
+    c->parent = p;
+    wlsurf_t **pp = &p->children;
+    while (*pp) pp = &(*pp)->sub_next;
+    c->sub_next = NULL;
+    *pp = c;
+    atomic_store(&p->parent_dirty, 1);
+    SDL_UnlockMutex(s_mu);
+}
+
+/* Senkron mod desteklenmiyor: commit'ler doğrudan uygulanır (desync gibi). */
+static void subsurface_set_sync(struct wl_client *cl, struct wl_resource *res) { (void)cl; (void)res; }
+static void subsurface_set_desync(struct wl_client *cl, struct wl_resource *res) { (void)cl; (void)res; }
+
+static const struct wl_subsurface_interface subsurface_if = {
+    .destroy = subsurface_destroy_req,
+    .set_position = subsurface_set_position,
+    .place_above = subsurface_place_above,
+    .place_below = subsurface_place_below,
+    .set_sync = subsurface_set_sync,
+    .set_desync = subsurface_set_desync,
+};
+
+static void subcompositor_destroy_req(struct wl_client *cl, struct wl_resource *res) {
+    (void)cl;
+    wl_resource_destroy(res);
+}
+
+static void subcompositor_get_subsurface(struct wl_client *cl, struct wl_resource *res,
+                                         uint32_t id, struct wl_resource *surface_res,
+                                         struct wl_resource *parent_res) {
+    wlsurf_t *c = wl_resource_get_user_data(surface_res);
+    wlsurf_t *p = wl_resource_get_user_data(parent_res);
+    if (!c || !p || c == p) {
+        wl_resource_post_error(res, WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE,
+                               "geçersiz alt yüzey/ebeveyn");
+        return;
+    }
+    if (c->xdg_surface || c->subsurface) {
+        wl_resource_post_error(res, WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE,
+                               "yüzeyin zaten bir rolü var");
+        return;
+    }
+    struct wl_resource *r = wl_resource_create(cl, &wl_subsurface_interface, 1, id);
+    if (!r) {
+        wl_resource_post_no_memory(res);
+        return;
+    }
+    SDL_LockMutex(s_mu);
+    c->parent = p;
+    c->subsurface = r;
+    c->sub_next = p->children;
+    p->children = c;
+    atomic_store(&p->parent_dirty, 1);
+    SDL_UnlockMutex(s_mu);
+    wl_resource_set_implementation(r, &subsurface_if, c, subsurface_destroy_res);
+    fprintf(stderr, "[wlserver] alt yüzey: %p -> ebeveyn %p\n", (void *)c, (void *)p);
+}
+
+static const struct wl_subcompositor_interface subcompositor_if = {
+    .destroy = subcompositor_destroy_req,
+    .get_subsurface = subcompositor_get_subsurface,
+};
+
 /* ---- globals ---- */
 
 static void global_bind(struct wl_client *cl, void *data, uint32_t ver, uint32_t id) {
@@ -1082,6 +1225,8 @@ int wlserver_start(const char *sock_dir) {
     wl_global_create(s_disp, &xdg_wm_base_interface, 2, (void *)&xdg_wm_base_interface, global_bind);
     wl_global_create(s_disp, &wl_data_device_manager_interface, 3,
                      (void *)&wl_data_device_manager_interface, global_bind);
+    wl_global_create(s_disp, &wl_subcompositor_interface, 1,
+                     (void *)&wl_subcompositor_interface, global_bind);
 
     if (pipe(s_wake)) { s_wake[0] = s_wake[1] = -1; }
     else {
@@ -1131,6 +1276,8 @@ int wlsrv_snapshot(wlsrv_info_t *arr, int max) {
     int n = 0;
     SDL_LockMutex(s_mu);
     for (wlsurf_t *s = s_surfs; s && n < max; s = s->next) {
+        /* Alt yüzeyler kendi penceresini almaz (bkz. wlsrv_composite). */
+        if (s->parent) continue;
         if (s->closed) {
             arr[n].id = (intptr_t)s;
             arr[n].serial = s->serial;
@@ -1210,6 +1357,81 @@ int wlsrv_copy_pixels(void *cookie, void *dst, int dst_stride, int max_w, int ma
     }
     SDL_UnlockMutex(s_mu);
     return rows;
+}
+
+int wlsrv_parent_dirty(intptr_t id) {
+    int d = 0;
+    SDL_LockMutex(s_mu);
+    for (wlsurf_t *it = s_surfs; it; it = it->next)
+        if ((intptr_t)it == id) {
+            d = atomic_load(&it->parent_dirty) ? 1 : 0;
+            atomic_store(&it->parent_dirty, 0);
+            break;
+        }
+    SDL_UnlockMutex(s_mu);
+    return d;
+}
+
+/* Alt yüzeyleri ebeveyn penceresinin canvas'ına (sub_x, sub_y) konumuna
+ * alfa harmanıyla çizer. Kopyalama kilit altında yapılır; bittikten sonra
+ * kullanılan çocuk buffer'ları için release + frame done gönderilir. */
+int wlsrv_composite(intptr_t id, void *dst, int dst_stride, int max_w, int max_h) {
+    if (!dst) return 0;
+    wlbuf_t *rel[16];
+    int nrel = 0, drawn = 0;
+
+    SDL_LockMutex(s_mu);
+    wlsurf_t *p = NULL;
+    for (wlsurf_t *it = s_surfs; it; it = it->next)
+        if ((intptr_t)it == id) { p = it; break; }
+    if (!p) {
+        SDL_UnlockMutex(s_mu);
+        return 0;
+    }
+    for (wlsurf_t *c = p->children; c; c = c->sub_next) {
+        wlbuf_t *b = c->cur;
+        if (!b || c->closed) continue;
+        uint8_t *src = buf_data(b);
+        if (!src || b->stride <= 0) continue;
+        int cw = b->w, ch = b->h;
+        /* Havuz gerçekten bu? Küçültülmüş olabilir: SIGBUS'a izin verme. */
+        if (b->pool && b->pool->fd >= 0) {
+            struct stat st;
+            if (fstat(b->pool->fd, &st) != 0) continue;
+            off_t avail = st.st_size - (off_t)b->offset;
+            int max_rows = avail > 0 ? (int)(avail / b->stride) : 0;
+            if (ch > max_rows) ch = max_rows;
+        }
+        for (int y = 0; y < ch; y++) {
+            int dy = c->sub_y + y;
+            if (dy < 0 || dy >= max_h) continue;
+            uint32_t *drow = (uint32_t *)((uint8_t *)dst + (size_t)dy * dst_stride);
+            const uint32_t *srow = (const uint32_t *)(src + (size_t)y * b->stride);
+            for (int x = 0; x < cw; x++) {
+                int dx = c->sub_x + x;
+                if (dx < 0 || dx >= max_w) continue;
+                uint32_t sp = srow[x];
+                unsigned a = sp >> 24;
+                if (a == 0) continue;
+                if (a >= 255) { drow[dx] = sp & 0x00ffffffu; continue; }
+                uint32_t dp = drow[dx];
+                unsigned ia = 255 - a;
+                unsigned r = (sp & 0xff) + ((dp & 0xff) * ia) / 255;
+                unsigned g = ((sp >> 8) & 0xff) + (((dp >> 8) & 0xff) * ia) / 255;
+                unsigned bl = ((sp >> 16) & 0xff) + (((dp >> 16) & 0xff) * ia) / 255;
+                if (r > 255) r = 255;
+                if (g > 255) g = 255;
+                if (bl > 255) bl = 255;
+                drow[dx] = r | (g << 8) | (bl << 16);
+            }
+        }
+        if (nrel < (int)(sizeof rel / sizeof rel[0])) rel[nrel++] = b;
+        drawn++;
+    }
+    SDL_UnlockMutex(s_mu);
+
+    for (int i = 0; i < nrel; i++) post_cmd(CMD_RELEASE, rel[i], 0, 0);
+    return drawn;
 }
 
 void wlsrv_present(intptr_t id, void *cookie) {
