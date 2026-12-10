@@ -130,6 +130,7 @@ typedef struct wlsurf {
 typedef struct wlclient {
     struct wl_client *client;
     struct wl_resource *pointer, *keyboard;
+    struct wl_resource *data_device;
     struct xkb_state *xkb_state;
     struct wlclient *next;
     /* wl_client_destroy, kaynakları yok etmeden önce destroy listener'ı
@@ -745,16 +746,44 @@ static const struct wl_seat_interface seat_if = {
     .release = seat_release,
 };
 
-/* ---- wl_data_device_manager (pano/DnD) ----
- * İşlevsel pano A5 kapsamında; şimdilik istemcilerin (GTK/Firefox)
- * seat oluşturabilmesi için protokol yüzeyi sağlanır. */
+/* ---- wl_data_device_manager (pano) ----
+ * Pano: bir istemci set_selection ile kaynak bildirir, diğer istemcilere
+ * wl_data_offer olarak duyurulur, receive() çağrısında kaynağa send()
+ * ile fd geçirilir. DnD (start_drag) henüz yok. */
+
+#define ARCTIAN_MIME_MAX 16
+#define ARCTIAN_MIME_LEN 96
+
+typedef struct datasrc {
+    struct wl_resource *res;
+    struct wl_client   *client;
+    char mimes[ARCTIAN_MIME_MAX][ARCTIAN_MIME_LEN];
+    int  nmimes;
+} datasrc_t;
+
+typedef struct dataoff {
+    datasrc_t *src;
+} dataoff_t;
+
+static datasrc_t *s_selection;
+static uint32_t s_offer_seq = 0x10000000u;
+
+static void selection_changed(datasrc_t *ds, struct wl_client *owner);
 
 static void data_source_offer(struct wl_client *cl, struct wl_resource *res,
-                              const char *mime) { (void)cl; (void)res; (void)mime; }
+                              const char *mime) {
+    (void)cl;
+    datasrc_t *ds = wl_resource_get_user_data(res);
+    if (!ds || !mime || ds->nmimes >= ARCTIAN_MIME_MAX) return;
+    snprintf(ds->mimes[ds->nmimes], ARCTIAN_MIME_LEN, "%s", mime);
+    ds->nmimes++;
+}
+
 static void data_source_destroy(struct wl_client *cl, struct wl_resource *res) {
     (void)cl;
     wl_resource_destroy(res);
 }
+
 static void data_source_set_actions(struct wl_client *cl, struct wl_resource *res,
                                     uint32_t actions) { (void)cl; (void)res; (void)actions; }
 
@@ -764,15 +793,96 @@ static const struct wl_data_source_interface data_source_if = {
     .set_actions = data_source_set_actions,
 };
 
+static void data_source_destroy_res(struct wl_resource *res) {
+    datasrc_t *ds = wl_resource_get_user_data(res);
+    if (!ds) return;
+    if (s_selection == ds) {
+        s_selection = NULL;
+        selection_changed(NULL, NULL);
+    }
+    free(ds);
+}
+
+static void data_offer_destroy_res(struct wl_resource *res) {
+    free(wl_resource_get_user_data(res));
+}
+
+static void data_offer_accept(struct wl_client *cl, struct wl_resource *res,
+                              uint32_t serial, const char *mime) {
+    (void)cl; (void)serial; (void)mime; (void)res;
+}
+
+static void data_offer_receive(struct wl_client *cl, struct wl_resource *res,
+                               const char *mime, int32_t fd) {
+    (void)cl;
+    dataoff_t *o = wl_resource_get_user_data(res);
+    if (o && o->src && o->src->res && mime)
+        wl_data_source_send_send(o->src->res, mime, fd);
+    /* wl_closure fd'yi dup eder; kendi kopyamız burada kapanır. */
+    close(fd);
+}
+
+static void data_offer_destroy(struct wl_client *cl, struct wl_resource *res) {
+    (void)cl;
+    wl_resource_destroy(res);
+}
+
+static void data_offer_set_actions(struct wl_client *cl, struct wl_resource *res,
+                                   uint32_t actions, uint32_t preferred) {
+    (void)cl; (void)res; (void)actions; (void)preferred;
+}
+
+static const struct wl_data_offer_interface data_offer_if = {
+    .accept = data_offer_accept,
+    .receive = data_offer_receive,
+    .destroy = data_offer_destroy,
+    .finish = data_offer_destroy,
+    .set_actions = data_offer_set_actions,
+};
+
+/* Yeni pano kaynağını tüm istemcilere duyur. owner: set_selection yapan
+ * istemci (kendisine offer gönderilmez). */
+static void selection_changed(datasrc_t *ds, struct wl_client *owner) {
+    s_selection = ds;
+    for (wlclient_t *c = s_clients; c; c = c->next) {
+        if (!c->data_device || c->client == owner) continue;
+        if (!ds) {
+            wl_data_device_send_selection(c->data_device, NULL);
+            continue;
+        }
+        uint32_t id = 0;
+        for (uint32_t tries = 0; tries < 64; tries++) {
+            uint32_t cand = s_offer_seq++;
+            if (cand && !wl_client_get_object(c->client, cand)) { id = cand; break; }
+        }
+        if (!id) continue;
+        struct wl_resource *off = wl_resource_create(c->client,
+                                     &wl_data_offer_interface, 3, id);
+        if (!off) continue;
+        dataoff_t *o = calloc(1, sizeof *o);
+        if (!o) { wl_resource_destroy(off); continue; }
+        o->src = ds;
+        wl_resource_set_implementation(off, &data_offer_if, o, data_offer_destroy_res);
+        for (int i = 0; i < ds->nmimes; i++)
+            wl_data_offer_send_offer(off, ds->mimes[i]);
+        wl_data_device_send_selection(c->data_device, off);
+    }
+}
+
 static void data_device_start_drag(struct wl_client *cl, struct wl_resource *res,
         struct wl_resource *src, struct wl_resource *origin,
         struct wl_resource *icon, uint32_t serial) {
     (void)cl; (void)res; (void)src; (void)origin; (void)icon; (void)serial;
 }
+
 static void data_device_set_selection(struct wl_client *cl, struct wl_resource *res,
         struct wl_resource *src, uint32_t serial) {
-    (void)cl; (void)res; (void)src; (void)serial;
+    (void)serial;
+    datasrc_t *ds = src ? wl_resource_get_user_data(src) : NULL;
+    if (ds == s_selection) return;
+    selection_changed(ds, cl);
 }
+
 static void data_device_release(struct wl_client *cl, struct wl_resource *res) {
     (void)cl;
     wl_resource_destroy(res);
@@ -784,17 +894,36 @@ static const struct wl_data_device_interface data_device_if = {
     .release = data_device_release,
 };
 
+static void data_device_destroy_res(struct wl_resource *res) {
+    wlclient_t *c = wl_resource_get_user_data(res);
+    if (c && c->data_device == res) c->data_device = NULL;
+}
+
 static void ddm_create_data_source(struct wl_client *cl, struct wl_resource *res,
                                    uint32_t id) {
-    struct wl_resource *r = wl_resource_create(cl, &wl_data_source_interface, 3, id);
-    if (r) wl_resource_set_implementation(r, &data_source_if, NULL, NULL);
+    datasrc_t *ds = calloc(1, sizeof *ds);
+    if (!ds) { wl_resource_post_no_memory(res); return; }
+    ds->res = wl_resource_create(cl, &wl_data_source_interface, 3, id);
+    if (!ds->res) { free(ds); wl_resource_post_no_memory(res); return; }
+    ds->client = cl;
+    wl_resource_set_implementation(ds->res, &data_source_if, ds, data_source_destroy_res);
 }
 
 static void ddm_get_data_device(struct wl_client *cl, struct wl_resource *res,
                                 uint32_t id, struct wl_resource *seat_res) {
     (void)seat_res;
+    wlclient_t *c = NULL;
+    for (wlclient_t *it = s_clients; it; it = it->next)
+        if (it->client == cl) { c = it; break; }
     struct wl_resource *r = wl_resource_create(cl, &wl_data_device_interface, 3, id);
-    if (r) wl_resource_set_implementation(r, &data_device_if, NULL, NULL);
+    if (!r) { wl_resource_post_no_memory(res); return; }
+    wl_resource_set_implementation(r, &data_device_if, c, data_device_destroy_res);
+    if (c) {
+        if (c->data_device && c->data_device != r) wl_resource_destroy(c->data_device);
+        c->data_device = r;
+        /* Yeni istemciye mevcut pano hemen duyurulur. */
+        if (s_selection && s_selection->client != cl) selection_changed(s_selection, cl);
+    }
 }
 
 static const struct wl_data_device_manager_interface ddm_if = {
