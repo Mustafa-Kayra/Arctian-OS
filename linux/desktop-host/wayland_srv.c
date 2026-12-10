@@ -53,6 +53,7 @@ typedef struct cmd {
     int type;
     void *a1;
     int  a2, a3;
+    void *a4;               /* CMD_RELEASE: buffer'ın ait olduğu yüzey */
 } cmd_t;
 
 /* ---- shm buffer (wl_buffer user_data) ---- */
@@ -167,15 +168,20 @@ static struct xkb_context *s_xkb_ctx;
 static struct xkb_keymap  *s_xkb_keymap;
 static char *s_xkb_keymap_str;
 
-static void post_cmd(int type, void *a1, int a2, int a3) {
+static void post_cmd4(int type, void *a1, int a2, int a3, void *a4) {
     cmd_t *c = malloc(sizeof *c);
     if (!c) return;
     c->next = NULL; c->type = type; c->a1 = a1; c->a2 = a2; c->a3 = a3;
+    c->a4 = a4;
     SDL_LockMutex(s_mu);
     if (s_cmds_tail) s_cmds_tail->next = c;
     else s_cmds = c;
     s_cmds_tail = c;
     SDL_UnlockMutex(s_mu);
+}
+
+static void post_cmd(int type, void *a1, int a2, int a3) {
+    post_cmd4(type, a1, a2, a3, NULL);
 }
 
 static uint32_t next_serial(void) { return ++s_serial; }
@@ -1047,11 +1053,13 @@ static void run_cmd(cmd_t *cm) {
         if (!b) break;
         if (b->res)
             wl_buffer_send_release(b->res);
-        wlsurf_t *s;
-        SDL_LockMutex(s_mu);
-        for (s = s_surfs; s; s = s->next)
-            if (s->cur == b) break;
-        SDL_UnlockMutex(s_mu);
+        wlsurf_t *s = (wlsurf_t *)cm->a4;
+        if (!s) {
+            SDL_LockMutex(s_mu);
+            for (s = s_surfs; s; s = s->next)
+                if (s->cur == b) break;
+            SDL_UnlockMutex(s_mu);
+        }
         static int s_dbg_rel;
         if (s_dbg_rel < 3) {
             s_dbg_rel++;
@@ -1380,6 +1388,7 @@ int wlsrv_parent_dirty(intptr_t id) {
 int wlsrv_composite(intptr_t id, void *dst, int dst_stride, int max_w, int max_h) {
     if (!dst) return 0;
     wlbuf_t *rel[16];
+    wlsurf_t *relsurf[16];
     int nrel = 0, drawn = 0;
 
     SDL_LockMutex(s_mu);
@@ -1427,12 +1436,21 @@ int wlsrv_composite(intptr_t id, void *dst, int dst_stride, int max_w, int max_h
                 drow[dx] = r | (g << 8) | (bl << 16);
             }
         }
-        if (nrel < (int)(sizeof rel / sizeof rel[0])) rel[nrel++] = b;
+        /* Release yalnızca yeni kare için: aynı buffer'ı her blit'te
+         * serbest bırakmak GTK/cairo'nun staging yüzey sayımını bozar. */
+        if (atomic_load(&c->dirty)) {
+            atomic_store(&c->dirty, 0);
+            if (nrel < (int)(sizeof rel / sizeof rel[0])) {
+                rel[nrel] = b;
+                relsurf[nrel] = c;
+                nrel++;
+            }
+        }
         drawn++;
     }
     SDL_UnlockMutex(s_mu);
 
-    for (int i = 0; i < nrel; i++) post_cmd(CMD_RELEASE, rel[i], 0, 0);
+    for (int i = 0; i < nrel; i++) post_cmd4(CMD_RELEASE, rel[i], 0, 0, relsurf[i]);
     return drawn;
 }
 
