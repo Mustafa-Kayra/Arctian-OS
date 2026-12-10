@@ -375,7 +375,9 @@ void wl_shell_pump(int mx, int my, uint32_t buttons) {
     }
     if (pressed && !s_prev_pressed) {
         /* Yerel masaüstüne/pencerelere tıklama Wayland odağını bırakır;
-         * aksi hâlde klavye istemcide kalır. */
+         * aksi hâlde klavye istemcide kalır. Tıklanan pencere öne gelir. */
+        wlwin_t *wp = ww_find(win0);
+        if (wp && wp->win && !wp->dead) lv_obj_move_foreground(wp->win);
         wlsrv_focus(hid0);
     }
 
@@ -409,7 +411,43 @@ void wl_shell_pump(int mx, int my, uint32_t buttons) {
     }
 }
 
+/* Alt+Tab / Alt+Shift+Tab: Wayland pencereleri arasında geçiş.
+ * Pencereler LVGL nesnesi olduğundan sıra lv_obj_move_foreground ile
+ * belirlenir; klavye odağı da yeni pencereye verilir. */
+static int s_alt_down, s_shift_down;
+
+static void win_cycle(int dir) {
+    wlwin_t *live[32];
+    int n = 0;
+    for (wlwin_t *w = s_wins; w && n < (int)(sizeof live / sizeof live[0]); w = w->next)
+        if (w->win && !w->dead) live[n++] = w;
+    if (n == 0) return;
+    intptr_t cur = wlsrv_focused_id();
+    int idx = -1;
+    for (int i = 0; i < n; i++)
+        if (live[i]->id == cur) idx = i;
+    int nxt = idx < 0 ? 0 : ((idx + dir) % n + n) % n;
+    lv_obj_move_foreground(live[nxt]->win);
+    wlsrv_focus(live[nxt]->id);
+}
+
 /* evinput tuş kancası: istemci odağı varsa olayı ona aktar */
 void wl_shell_key(int code, int down) {
+    switch (code) {
+    case 56: case 100:            /* sol/sağ Alt */
+        s_alt_down = down;
+        return;
+    case 42: case 54:             /* sol/sağ Shift */
+        s_shift_down = down;
+        return;
+    case 15:                      /* Tab */
+        if (s_alt_down) {
+            if (down) win_cycle(s_shift_down ? -1 : 1);
+            return;
+        }
+        break;
+    default:
+        break;
+    }
     if (wlsrv_focused_id()) wlserver_key_evdev(code, down);
 }
