@@ -6,8 +6,8 @@
 # soketleri için XDG_RUNTIME_DIR kullanıcıya ait, 0700 bir dizin olur.
 set -e
 : "${XDG_RUNTIME_DIR:=${HOME:-/tmp}/.arctian-runtime}"
-mkdir -p "$XDG_RUNTIME_DIR"
-chmod 700 "$XDG_RUNTIME_DIR"
+mkdir -p "$XDG_RUNTIME_DIR" 2>/dev/null || true
+chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
 export XDG_RUNTIME_DIR
 export WAYLAND_DISPLAY="${ARCTIAN_WAYLAND_DISPLAY:-/run/arctian-wayland/wayland-0}"
 export MOZ_ENABLE_WAYLAND=1

@@ -1726,7 +1726,7 @@ static void s_page_view(void) {
             }
         }
         if (!found) {
-            sdesc(c3, "Henüz özel .wp görseli bulunamadı; yenilerini DuckStore'dan indirebilirsiniz.");
+            sdesc(c3, "Henüz özel .wp görseli bulunamadı; yenilerini Arctian Store'dan indirebilirsiniz.");
         }
     }
 
@@ -1857,10 +1857,10 @@ static void s_apps_card(void) {
 
     lv_obj_t *c2 = scard(g_content);
     stitle(c2, "Kurulu Paketler");
-    sdesc(c2, "DuckStore üzerinden yüklenen DPK uygulamaları.");
+    sdesc(c2, "Arctian Store üzerinden yüklenen DPK uygulamaları.");
     int ic = (arctian_store && arctian_store->count_installed) ? arctian_store->count_installed() : 0;
     if (ic <= 0) {
-        sdesc(c2, "Henüz ek paket kurulmadı. DuckStore'dan uygulama kurabilirsiniz.");
+        sdesc(c2, "Henüz ek paket kurulmadı. Arctian Store'dan uygulama kurabilirsiniz.");
     } else {
         for (int i = 0; i < ic; i++) {
             const char *id = arctian_store->installed_id(i);
