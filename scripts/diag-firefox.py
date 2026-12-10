@@ -40,10 +40,12 @@ echo "--- dmesg ---"
 dmesg | tail -25
 echo "--- ff.log ilk 40 ---"
 head -40 /tmp/ff.log
-echo "--- ff.log son 25 ---"
-tail -25 /tmp/ff.log
+echo "--- ff.log son 40 ---"
+tail -40 /tmp/ff.log
+echo "--- compositor gunlugu ---"
+journalctl -u arctian-desktop --no-pager 2>/dev/null | tail -14
 echo "--- minidump ---"
-find /home/arctian/.mozilla -name '*.dmp' -o -name '*.extra' 2>/dev/null | head -5
+find /home/arctian/.config/mozilla -name "*.extra" 2>/dev/null | head -3
 echo "--- core ---"
 ls -la /tmp/core.* 2>/dev/null | head -3
 echo "TANI-BITTI-$(date +%s)"
