@@ -123,7 +123,7 @@ def main():
         if expect([r"login:"], 420, "login istemi") is None:
             return 1
         send("arctian")
-        if expect([r"Password:"], 60, "parola") is None:
+        if expect([r"(Password|Parola):"], 60, "parola") is None:
             return 1
         send("live")
         if expect([r"arctian@arctian:~\$ "], 90, "kabuk") is None:
