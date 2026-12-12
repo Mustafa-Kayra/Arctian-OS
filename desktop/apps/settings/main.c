@@ -7,7 +7,8 @@
 
 #define S_NAV_W   220
 #define S_POOL    64
-#define S_NPAGES  7
+#define S_DIAG_PAGE 7
+#define S_NPAGES   (S_DIAG_PAGE + 1)
 
 static asi_t    *s_asi;
 static lv_obj_t *g_win;
@@ -74,7 +75,7 @@ static int         s_scan_has_threat = 0;
 
 static const char *const g_nav_labels[S_NPAGES] = {
     "Görünüm", "Ağ ve internet", "Bildirimler", "Gizlilik ve güvenlik",
-    "Güncelleme", "Hakkında", "Hesaplar"
+    "Güncelleme", "Hakkında", "Hesaplar", "Sistem Tanılama"
 };
 
 static const char *const g_nav_icons[S_NPAGES] = {
@@ -85,6 +86,7 @@ static const char *const g_nav_icons[S_NPAGES] = {
     "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#94A3B8\" stroke-width=\"1.8\"><path d=\"M4 12a8 8 0 0 1 14-5M20 12a8 8 0 0 1-14 5M18 3v4h-4M6 21v-4h4\"/></svg>",
     "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#94A3B8\" stroke-width=\"1.8\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 11v5M12 8h.01\"/></svg>",
     "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#94A3B8\" stroke-width=\"1.8\"><circle cx=\"12\" cy=\"8\" r=\"4\"/><path d=\"M4 20a8 8 0 0 1 16 0\"/></svg>",
+    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#94A3B8\" stroke-width=\"1.8\"><rect x=\"2\" y=\"4\" width=\"20\" height=\"14\" rx=\"2\"/><path d=\"M5 11h3l2-4 4 8 2-4h3M9 21h6M12 18v3\"/></svg>",
 };
 
 static const char *const g_hdr_icons[S_NPAGES + 1] = {
@@ -95,6 +97,7 @@ static const char *const g_hdr_icons[S_NPAGES + 1] = {
     "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#60A5FA\" stroke-width=\"1.9\"><path d=\"M4 12a8 8 0 0 1 14-5M20 12a8 8 0 0 1-14 5M18 3v4h-4M6 21v-4h4\"/></svg>",
     "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#60A5FA\" stroke-width=\"1.9\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 11v5M12 8h.01\"/></svg>",
     "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#60A5FA\" stroke-width=\"1.9\"><circle cx=\"12\" cy=\"8\" r=\"4\"/><path d=\"M4 20a8 8 0 0 1 16 0\"/></svg>",
+    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#60A5FA\" stroke-width=\"1.9\"><rect x=\"2\" y=\"4\" width=\"20\" height=\"14\" rx=\"2\"/><path d=\"M5 11h3l2-4 4 8 2-4h3M9 21h6M12 18v3\"/></svg>",
     "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#60A5FA\" stroke-width=\"2\"><circle cx=\"11\" cy=\"11\" r=\"7\"/><path d=\"M20 20l-4-4\"/></svg>",
 };
 
@@ -2251,6 +2254,49 @@ static void s_page_privacy(void) {
     if (s_shield_state != SHIELD_PASS_STEP) s_crypt_focus();
 }
 
+static void s_diag_metric(lv_obj_t *row, const char *label, const char *value) {
+    lv_obj_t *c = scard(row);
+    lv_obj_set_width(c, 0);
+    lv_obj_set_flex_grow(c, 1);
+    lv_obj_set_style_pad_row(c, dk_s(6), 0);
+    sdesc(c, label);
+    lv_obj_t *v = lv_label_create(c);
+    lv_label_set_text(v, value && value[0] ? value : "Bilinmiyor");
+    lv_obj_set_width(v, LV_PCT(100));
+    lv_label_set_long_mode(v, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_color(v, lv_color_hex(ADL_TEXT), 0);
+    if (f22) lv_obj_set_style_text_font(v, f22, 0);
+}
+
+static void s_diag_driver(lv_obj_t *card, asi_dev_t *dev, int index,
+                          const char *label, int last) {
+    const char *status = dev->status(index);
+    const char *name = seq(status, ASI_DEV_ACTIVE) ? dev->name(index) : 0;
+    if (!name || !name[0]) name = seq(status, "yok") ? "Etkin sürücü yok" : "Bilinmiyor";
+    s_gtexts(s_grow(card, last), label, name);
+}
+
+static void s_page_diagnostics(void) {
+    s_phead(S_DIAG_PAGE, "Sistem › Tanılama", "Sistem Tanılama",
+            "Bu oturumun açılış bilgileri ve kullanılan sürücüler");
+    asi_dev_t *dev = s_asi ? s_asi->dev : 0;
+    /* Eski cekirdekte ve Linux portunda bu satirlar yoktur. */
+    if (!dev || !dev->count || !dev->name || !dev->status ||
+        dev->count() < ASI_DEV_DIAG_COUNT) {
+        sdesc(scard(g_content), "Bu oturumda Arctian çekirdeğinin tanılama verileri sunulmuyor.");
+        return;
+    }
+    lv_obj_t *row = srow(g_content, LV_SIZE_CONTENT);
+    s_diag_metric(row, "Açılış modu", dev->status(ASI_DEV_BOOT_MODE));
+    s_diag_metric(row, "Etkin mantıksal CPU", dev->status(ASI_DEV_ONLINE_CPUS));
+    s_diag_metric(row, "RAM (çekirdek)", dev->status(ASI_DEV_RAM));
+
+    lv_obj_t *drivers = s_gcard();
+    s_diag_driver(drivers, dev, ASI_DEV_DISPLAY, "Grafik sürücüsü", 0);
+    s_diag_driver(drivers, dev, ASI_DEV_AUDIO, "Ses sürücüsü", 1);
+    sdesc(g_content, "RAM değeri çekirdeğin gördüğü bellektir. Donanıma ayrılan alanlar nedeniyle takılı bellekten farklı olabilir.");
+}
+
 static void s_page_about(void) {
     char v[48];
     s_phead(5, "Sistem \xe2\x80\xba Hakkında", "Hakkında",
@@ -2659,6 +2705,7 @@ static const s_search_item_t s_search_items[] = {
     { "Sistem Güncelleme", "guncelleme ota otomatik surum", 4 },
     { "Sistem Bilgisi, Güç ve Uygulamalar", "hakkinda sistem guc pil acpi uygulama paket kisayol", 5 },
     { "Kullanıcı Hesapları ve Parola", "kullanici hesap parola sifre ekle", 6 },
+    { "Sistem Tanılama", "tanilama tanılama bios uefi acilis cpu islemci cekirdek ram bellek gpu grafik ses surucu donanim", S_DIAG_PAGE },
 };
 
 static void s_jump_page_cb(lv_event_t *e) {
@@ -2754,6 +2801,7 @@ static void s_page(int p) {
         case 3: s_page_privacy(); break;
         case 4: s_page_update(); break;
         case 5: s_page_about(); break;
+        case S_DIAG_PAGE: s_page_diagnostics(); break;
         default: s_page_accounts(); break;
     }
 }
@@ -2773,7 +2821,8 @@ static void s_build_nav(void) {
     lv_obj_set_style_pad_bottom(g_nav, dk_s(12), 0);
     lv_obj_set_style_pad_row(g_nav, dk_s(5), 0);
     lv_obj_set_flex_flow(g_nav, LV_FLEX_FLOW_COLUMN);
-    lv_obj_remove_flag(g_nav, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(g_nav, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(g_nav, LV_DIR_VER);
 
     const char *uname = arctian_auth_current();
     if (!uname || !uname[0]) uname = arctian_auth_username();
