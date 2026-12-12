@@ -8,7 +8,17 @@
 - `84527a5` (1.3) ELF64 WLF ve Shield, `a77cf29` (1.4) dinamik ELF/Wayland, `9786e43` (1.4.1) AFS, ağ, ses, sinyal ve grafik değişikliklerini getirdi. [Mimari kılavuzun](../mimari.md) son değişikliği 1.1; WLF anlatımı sonraki ELF dalını kapsamıyor.
 - `git diff --stat 9786e43..28b0cab`: 8 commit, 70 dosya. `bf69644` Debian live-build, `c39075b` ve `3b17338` host/DRM, `f227ccf`–`815a883` Wayland protokolleri, `4e84fe1` mağaza görünen adı, `28b0cab` Süper+F. Bu aralıkta `boot/`, `main_kernel/`, `kernel_plus/`, `install/`, `lib/`, `sdk/` değişmedi. Ortak masaüstü, ASI, recovery başlığı ve Makefile değişti. `make` hâlâ bağımsız hedefi seçer.
 
-## Bu oturumdaki doğrulama
+## İzleyen çalışma: temiz yerel derleme
+
+Üst düzey [Makefile](../../Makefile), yerel C derlemesine `include/freestanding` arama yolunu ekler. [`string.h`](../../include/freestanding/string.h) ve [`stdio.h`](../../include/freestanding/stdio.h), Arctian'ın zaten sağladığı işlevleri bildirir. Derleyici ve mbedTLS böylece bu iki başlık için host glibc'nin `__*_chk` sarmalayıcılarına bağlanmaz. Derleme dizini anahtarı yeni arama yolunu içerir; eski nesneler yeniden kullanılmaz. Linux host Makefile'ı, SDK, çalışma zamanı, ABI, testler ve CI değişmedi.
+
+- Ubuntu 24.04 / GCC 13.3.0: temiz `make -j4 efi && make -j4 pack` özel bayrak olmadan geçti. ISO 60.180.480 bayt. `xorriso` BIOS ve UEFI girdilerini gösterdi. CI hesabında Slot B 53.432. sektörde bitiyor; 12.104 sektör boş. Bu, OTA geri dönüş testi değil.
+- Bu ISO, QEMU'da BIOS/i440FX ve UEFI/Q35 (OVMF pflash) ile `[inst] picker ready` noktasına ulaştı. `make test-uefi </dev/null` geçti; seri logda `ebs=OK`, `[mk] start` ve erken VMM öz-testleri görüldü. Hedef disk eklenmedi; kurulum ve yeniden açılış bu testin parçası değildi.
+- `nm -u` dört yerel ELF'te çözümlenmemiş sembol, mbedTLS arşivinde ise glibc `__*_chk` referansı bulmadı. İlk incelemedeki teşhis imajıyla karşılaştırıldığında dört ELF'in global sembol adları ve türleri değişmedi. Linux host derleme komutlarına yeni başlık yolu girmedi; host GCC'nin fortification seviyesi değişmedi.
+- Ek teşhis bayrağı olmadan `make test-smp </dev/null` yine beklenen debug satırı olmadığı için kaldı; `AP online=3/3`, LAPIC tick'leri, ilerleyen sayaçlar ve masaüstüne geçiş işareti görüldü. İzolasyon imajı Ring-3 WLF öz-testini geçti, sonra bilinen `panic: Debug` durumunu yeniden gösterdi. Bunlar bu derleme düzeltmesinin kapsamı dışında kalan ayrı kabul sorunlarıdır.
+- Terminalde `memcpy` ve `memmove` için önceden var olan bildirim uyarıları sürüyor. Bu çalışmanın kapsamı varsayılan yerel derlemenin bağlama hatası.
+
+## İlk incelemedeki doğrulama
 
 Ubuntu 24.04 x86-64, GCC 13.3.0, binutils 2.42, QEMU 8.2.2. Derlemeler kaynak revizyonunun ayrı `git archive` kopyalarında yapıldı. Host araçları CI listesinden, `sfdisk` için ayrıca `fdisk` paketinden sağlandı. Aşağıdakiler yerel sonuçlardır; GitHub Actions sonucu değildir.
 
