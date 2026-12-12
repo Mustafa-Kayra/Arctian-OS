@@ -537,6 +537,18 @@ typedef struct {
     int  (*flush)(void);
 } asi_log_t;
 
+/* Bagimsiz cekirdegin cihaz satirlari. Ilk 15 satirin sirasi sabittir.
+ * Yeni satirlari okumadan once count() kontrol edilir; ASI yerlesimi ayni. */
+enum {
+    ASI_DEV_DISPLAY = 0,
+    ASI_DEV_AUDIO = 8,
+    ASI_DEV_BOOT_MODE = 15,
+    ASI_DEV_ONLINE_CPUS,
+    ASI_DEV_RAM,
+    ASI_DEV_DIAG_COUNT
+};
+#define ASI_DEV_ACTIVE "aktif"
+
 typedef struct {
     int         (*count)(void);
     const char *(*name)(int i);

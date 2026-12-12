@@ -11,6 +11,7 @@
 #include "memory_map.h"
 #include "asi.h"
 #include "media.h"
+#include "bootinfo.h"
 #include "loader.h"
 #include "idt.h"
 #include "pic.h"
@@ -380,13 +381,39 @@ static int  log_flush_fn(void) { return klog_flush(); }
 /* Cihaz listesi — 0.5'te surucu sayisi genisletildi:
  * ag icin birden fazla surucu ailesi (E1000 / RTL8139 / RTL8169 / PCnet /
  * Wi-Fi iwl / Wi-Fi generic) listelenir. */
-#define DEV_ROWS 15
+/* AP baslatma bittikten sonra bir kez hazirla. ASI okurlari ayni
+ * tamponlari paylasir; status() cagrilari tamponlara yazmaz. */
+static char s_online_cpus[12], s_ram[16];
 
-static int dev_count_fn(void) { return DEV_ROWS; }
+static void dev_init_summary(void) {
+    uint32_t cpus = percpu_online_count();
+    if (cpus) itoa((int)cpus, s_online_cpus, 10);
+    const vmm_state_t *vm = VMM_STATE;
+    if (vm->magic == VMM_MAGIC && vm->ready) {
+        /* mem->info.total yalnizca ayrilabilir cerceve havuzudur. */
+        uint64_t mib = vm->phys_ram_total >> 20;
+        if (mib && mib <= INT32_MAX) {
+            itoa((int)mib, s_ram, 10);
+            strcat(s_ram, " MiB");
+        }
+    }
+}
+
+static const char *dev_boot_mode(const arctian_bootinfo_t *bi) {
+    if (arctian_bootinfo_is_uefi(bi)) return "UEFI";
+    /* stage2.asm eski VBE on ekini doldurur, ek alanlari sifirlar. */
+    if (arctian_bootinfo_valid(bi) &&
+        (bi->source == ARCTIAN_BOOT_SRC_BIOS ||
+         (!bi->struct_size && bi->source == ARCTIAN_BOOT_SRC_UNKNOWN && !bi->flags)))
+        return "BIOS";
+    return "Bilinmiyor";
+}
+
+static int dev_count_fn(void) { return ASI_DEV_DIAG_COUNT; }
 
 static const char *dev_name_fn(int i) {
-    if (i == 0 && gpu_is_ready()) return gpu_status_name();
-    if (i == 8) {
+    if (i == ASI_DEV_DISPLAY && gpu_is_ready()) return gpu_status_name();
+    if (i == ASI_DEV_AUDIO) {
         switch (audio_backend()) {
             case AUDIO_BACKEND_HDA:        return "Ses (Intel HDA)";
             case AUDIO_BACKEND_VIRTIO_SND: return "Ses (VirtIO-Sound)";
@@ -395,8 +422,8 @@ static const char *dev_name_fn(int i) {
             default:                       return "Ses";
         }
     }
-    static const char *n[DEV_ROWS] = {
-        "Ekran (Bochs VBE)",
+    static const char *n[ASI_DEV_DIAG_COUNT] = {
+        "Ekran (VESA)",
         "Disk",
         "Ag - Intel E1000 surucusu",
         "Ag - Realtek RTL8139 surucusu",
@@ -410,14 +437,17 @@ static const char *dev_name_fn(int i) {
         "Fare (PS/2)",
         "RTC",
         "MbedTLS / HTTPS",
-        "Ag - VirtIO-Net surucusu"
+        "Ag - VirtIO-Net surucusu",
+        [ASI_DEV_BOOT_MODE] = "Önyükleme modu",
+        [ASI_DEV_ONLINE_CPUS] = "Etkin mantıksal işlemciler",
+        [ASI_DEV_RAM] = "RAM (VMM)"
     };
-    return (i >= 0 && i < DEV_ROWS) ? n[i] : 0;
+    return (i >= 0 && i < ASI_DEV_DIAG_COUNT) ? n[i] : 0;
 }
 
 static const char *dev_status_fn(int i) {
     switch (i) {
-        case 0: return (gpu_is_ready() || vesa_is_enabled()) ? "aktif" : "yok";
+        case ASI_DEV_DISPLAY: return (gpu_is_ready() || vesa_is_enabled()) ? ASI_DEV_ACTIVE : "yok";
         case 1: return blockdev_count() > 0 ? "aktif" : "yok";
         case 2: return net_driver_type() == 0 ? "aktif" : "beklemede";
         case 3: return net_driver_type() == 1 ? "aktif" : "beklemede";
@@ -425,11 +455,14 @@ static const char *dev_status_fn(int i) {
         case 5: return net_driver_type() == 3 ? "aktif" : "beklemede";
         case 6: return wifi_driver_name()[0] ? "aktif" : "sürücü yok";
         case 7: return wifi_hw_detected() ? "kart var" : "yok";
-        case 8: return audio_present() ? "aktif" : "yok";
+        case ASI_DEV_AUDIO: return audio_present() ? ASI_DEV_ACTIVE : "yok";
         case 9: return usb_device_count > 0 ? "aktif" : "cihaz yok";
         case 10: case 11: case 12: return "aktif";
         case 13: return "aktif";
         case 14: return net_driver_type() == NET_TYPE_VIRTIO ? "aktif" : "beklemede";
+        case ASI_DEV_BOOT_MODE: return dev_boot_mode(arctian_bootinfo());
+        case ASI_DEV_ONLINE_CPUS: return s_online_cpus[0] ? s_online_cpus : "Bilinmiyor";
+        case ASI_DEV_RAM: return s_ram[0] ? s_ram : "Bilinmiyor";
     }
     return "?";
 }
@@ -1368,6 +1401,7 @@ void kernel_plus_main(void *arg) {
     s_log.get = log_get_fn;
     s_log.clear = log_clear_fn;
     s_log.flush = log_flush_fn;
+    dev_init_summary();
     s_dev.count = dev_count_fn;
     s_dev.name = dev_name_fn;
     s_dev.status = dev_status_fn;
