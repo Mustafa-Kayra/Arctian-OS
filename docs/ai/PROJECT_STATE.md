@@ -1,5 +1,17 @@
 # Arctian OS 1.4.1 | Teknik durum raporu
 
+## 13 Aralık 2026 · Debug önizlemesi ve çift ISO yayın akışı
+
+**Kaynak:** [`main@b9e4124`](https://github.com/Mustafa-Kayra/Arctian-OS/commit/b9e412444db55042d59b34e466180c078f9bd8ac), #13 sonrası. İşletim sistemi, Makefile ve sürüm değiştirilmedi. [Yayın akışındaki](../../.github/workflows/release.yml) yerel doğrulama ile GitHub’da yayın yapmak farklı işlemlerdir.
+
+- **Tek seferlik özel önizleme:** GCC 13.3.0, `ARCTIAN_REQUIRE_UEFI=1 make -j6 debug`. ISO 60.164.096 bayt; SHA-256 `e341666ef5eb6f81f5fa1e69e1bda70b5fa84d2bc15b9b68304abe2f55d44fff`. ZIP açılarak özgün ISO ile karşılaştırıldı. Sistem Tanılama tabanda; ayrı Store filtre yaması ve ek WLF paketleri dahil değil. Kurulum ve hesap ekranı atlandığından gerçek veri bağlamadan sanal makinede dene.
+- **Eski yayın zinciri:** `v*` etiketi zaten iki ISO amaçlıyordu. Ancak depoda olmayan `tools/build_office.sh` ilk derlemeyi, `tools/make_update.py` ise sonraki paketleme adımını engelliyordu. Yalnız ISO adımları ayrı denendi: `make debug` tüm ağacı temizlemez; `build/arctian.iso` üzerine yazıp `arctian-debug.iso` kopyası çıkarır. Sonraki `make pack` normal ISO’yu ve bu koşuda en yeni nesneleri üretti. Zaman damgası güvenilir bir seçim sözleşmesi değil.
+- **Yeni akışın yerel denemesi:** Debian GCC 13.3.0 ile iş akışındaki `make pack` ve ayrı temiz kopyada `make debug` çalıştı. Terminaldeki iki eski GCC uyarısı sürüyor. İki ISO’da El Torito BIOS/UEFI girişleri, kurulum modülünün doğru sürümü ve `SHA256SUMS.txt` kontrol edildi. Bu ikinci derlemenin özeti, ayrı saatte üretilen özel önizlemeyle aynı olmak zorunda değil.
+- **QEMU 10.0.13 TCG:** 4 vCPU, 1024 MiB, ağ ve hedef disk yok. SeaBIOS `pc` ve OVMF `q35` altında normal ISO doğru MBR/GPT seçicisine, debug ISO 1280×720 masaüstüne ulaştı (4/4). Özel önizleme de her iki firmware ile ayrıca açıldı. Geçişten 4 ve 10 saniye sonra ekran görüntüleri kontrol edildi; gözlemde panik yok. Bunlar yerel testlerdir; iş akışı her etikette QEMU başlatmaz.
+- **Doğrulama:** actionlint 1.7.12, `bash -n` ve yerel yayın simülasyonu geçti. Yanlış sürüm, eksik debug, bozuk dosya, taşınmış etiket, API hatası ve mevcut sürüm/taslak reddedildi. Arctian’ın kendi okuyucusu depodaki imzalı test manifestosunu kabul edip imzasız ve yanlış sürüm girdilerini reddetti. Office/OTA yokluğu çıktıda açıklandı. Yeni imza üretilmedi; gerçek anahtar, canlı GitHub Actions, yayın API’sine yazma, VirtualBox, fiziksel donanım ve kurulum sınanmadı.
+
+## #13 öncesi doğrulamalar
+
 **13 Aralık 2026 · [taban `bff8966`](https://github.com/Mustafa-Kayra/Arctian-OS/commit/bff8966293c6ca5d1472abc98ffc386b02ef04bd), #10 (`49bc088`, #9’u içerir) ve #11 (`cdb76e6`).** Altı ortak belge içeriklerine göre birleştirildi. #10’un kök Makefile ve iki başlık değişikliği aynen korundu.
 
 **Sonuç:** Bağımsız sistem Debian GCC 13.3 ile derlendi. Normal ISO, BIOS ve UEFI’de disk seçicisine ulaştı. **GCC 14.2’de paketleme hâlâ başarısız.** Ubuntu’daki eski `__*_chk` bağlama sorunu ile ortak terminaldeki eksik C bildirimleri farklı hatalardır. Önceki bir koşunun masaüstü görüntüsü veya bir Ring-3 başarı satırı tek başına sürüm kabulü değildir.
@@ -123,7 +135,7 @@ Kök [Makefile](../../Makefile) varsayılan olarak bağımsız hedefi bağlar. `
 | `wf install firefox` | `sdk/userland/apps/terminal_r3.c`, `/apps/fetch.wlf` ve `withermen/Arctian-OS` deposundaki `apps-v1` kataloğunu kullanıyor. `sdk/firefox/firefox_launcher.c` ilk açılışta BusyBox ve paket içi çalışma ortamına ihtiyaç duyuyor. | Temiz ISO’dan uçtan uca Firefox 161.0.1 doğrulanmadı. `Süper+F` ile Linux Firefox ESR ayrı kanaldır. |
 | SDK’da anahtarsız derleme sonrası doğrudan kurulum beklentisi | `wlfpack.py --inspect` checksum kontrol ediyor. Ayrı bir host kontrolünde gerçek `desktop/sig.c:sig_verify_pkg`, izlenen `pyrt`, `sayac`, `uidemo` için 0; yeni imzasız `sayac` için −1 verdi. `wlf_validate` imza istiyor. | Checksum ile imzayı ayır. İmzalı örneklerin tamamı çalıştırılmış sayılmaz. |
 | Debian yol haritasında DRM ve Wayland halen açık | `kmsout.c`, `evinput.c`, `wayland_srv.c`, `wl_shell.c` ve systemd birimi var. `asi_linux.c:w_run_image` ve `w_run_image_body` ise −1 döndürüyor. | Port kısmen uygulanmış. Native libWolf köprüsü tamamlanmadı. APT terminal desteği, Store GUI’nin APT yönetimi anlamına gelmez. |
-| CI / yayımlama zinciri | [CI](../../.github/workflows/ci.yml) bağlantı kontrolüyle aynı sekiz dosyada tek kırık yerel bağlantı: README → `tools/sig_keygen.py`. [Release](../../.github/workflows/release.yml) ağaçta olmayan `tools/build_office.sh` ve `tools/make_update.py` araçlarını çağırıyor. | Bunlar statik olarak saptanan engellerdir. GitHub Actions veya imzalı yayın çalıştırılmadı. |
+| CI / yayımlama zinciri | [CI](../../.github/workflows/ci.yml) bağlantı kontrolüyle aynı sekiz dosyada tek kırık yerel bağlantı: README → `tools/sig_keygen.py`. O revizyondaki release akışı ağaçta olmayan `tools/build_office.sh` ve `tools/make_update.py` araçlarını çağırıyor. | Bunlar statik olarak saptanan engellerdir. GitHub Actions veya imzalı yayın çalıştırılmadı. |
 
 ### Ek kaynak karşılaştırmaları (#9)
 

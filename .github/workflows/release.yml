@@ -1,71 +1,207 @@
-name: Arctian OS Release & Signed OTA
+name: Arctian OS Release
 
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: arctian-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  release:
+  build:
+    if: github.event.created && !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      CC: gcc-13
+      ARCTIAN_REQUIRE_UEFI: '1'
+    outputs:
+      commit: ${{ steps.version.outputs.commit }}
+      bundle: arctian-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
-      - name: Install build dependencies
+      - name: Check release tag and source version
+        id: version
+        run: |
+          set -euo pipefail
+          VER=$(jq -er '.version | strings' version.json)
+          if [[ ! "$VER" =~ ^[0-9]+([.][0-9]+)+(-[0-9A-Za-z.-]+)?$ || "$GITHUB_REF_NAME" != "v$VER" ]]; then
+            echo "::error::Expected a v<version.json version> tag."
+            exit 1
+          fi
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Install native build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential gcc nasm binutils xorriso mtools dosfstools python3
+            build-essential gcc-13 nasm binutils xorriso mtools dosfstools python3
 
-      - name: Build Office .wlf Apps
-        run: bash tools/build_office.sh
-
-      - name: Build Debug & Release Hybrid BIOS+UEFI ISOs
+      - name: Build Office packages when available
+        id: office
         run: |
-          VER=$(python3 -c "import json; print(json.load(open('version.json'))['version'])")
-          make -j$(nproc) efi
-          make -j$(nproc) debug
-          cp -f build/arctian-debug.iso "build/arctian-${VER}-debug.iso"
-          make -j$(nproc) pack
-          cp -f build/arctian.iso "build/arctian-${VER}.iso"
-          echo "VER=${VER}" >> "$GITHUB_ENV"
+          set -euo pipefail
+          if [[ ! -f tools/build_office.sh ]]; then
+            echo "::notice::No tools/build_office.sh; building without Office."
+            exit 0
+          fi
+          bash tools/build_office.sh
+          for app in safak murekkep abakus sahne mercek; do
+            test -s "build/wlf/$app.wlf"
+          done
+          echo "available=true" >> "$GITHUB_OUTPUT"
 
-      - name: Generate Signed OTA Update Pack
+      - name: Build and verify both hybrid ISOs
+        run: |
+          set -euo pipefail
+          # make debug also writes build/arctian.iso. Keep the normal tree for OTA.
+          preview="$RUNNER_TEMP/arctian-preview"
+          mkdir "$preview" stage stage/assets
+          git archive HEAD | tar -x -C "$preview"
+          make -j"$(nproc)" pack
+          ARCTIAN_OFFICE_DIR="$PWD/build/wlf" make -C "$preview" -j"$(nproc)" debug
+          cp build/arctian.iso "stage/assets/arctian-$VER.iso"
+          cp "$preview/build/arctian-debug.iso" "stage/assets/arctian-$VER-debug.iso"
+          for suffix in '' -debug; do
+            iso="stage/assets/arctian-$VER$suffix.iso"
+            test -s "$iso"
+            xorriso -osirrox on -indev "$iso" -report_el_torito plain \
+              -extract /install.bin "$RUNNER_TEMP/install$suffix.bin" > "$RUNNER_TEMP/catalog"
+            grep -Eq 'El Torito boot img : +[0-9]+ +BIOS +y' "$RUNNER_TEMP/catalog"
+            grep -Eq 'El Torito boot img : +[0-9]+ +UEFI +y' "$RUNNER_TEMP/catalog"
+          done
+          grep -aFq '[inst] grafiksel kurulum baslatiliyor' "$RUNNER_TEMP/install.bin"
+          grep -aFq '[inst] debug build: kurulum atlandi' "$RUNNER_TEMP/install-debug.bin"
+
+      - name: Generate signed OTA only with all prerequisites
+        id: ota
+        if: steps.office.outputs.available == 'true' && hashFiles('tools/make_update.py') != ''
         env:
           ARCTIAN_SIGN_KEY_PEM: ${{ secrets.ARCTIAN_SIGN_KEY }}
         run: |
-          REL_OBJ=$(dirname "$(dirname "$(ls -t build/obj-*/desktop/desktop.bin | head -n 1)")")
-          mkdir -p build/release-out
-          cp -f "build/arctian-${VER}.iso" "build/arctian-${VER}-debug.iso" build/release-out/
-          if [ -n "${ARCTIAN_SIGN_KEY_PEM}" ]; then
-            printf '%s\n' "${ARCTIAN_SIGN_KEY_PEM}" > /tmp/arctian_sign.key
-            chmod 600 /tmp/arctian_sign.key
-            export ARCTIAN_SIGN_KEY=/tmp/arctian_sign.key
+          set -euo pipefail
+          if [[ -z "$ARCTIAN_SIGN_KEY_PEM" ]]; then
+            echo "::notice::Signing key unavailable; no OTA will be published."
+            exit 0
           fi
-          cp -f "${REL_OBJ}/main_kernel/main_kernel.elf" /tmp/KERNEL.ELF
-          ARCTIAN_OBJ="${REL_OBJ}" python3 tools/make_update.py \
-            --version "${VER}" \
-            --notes "Arctian OS ${VER} automated release" \
-            --out build/release-out \
-            --system kernel_plus="${REL_OBJ}/kernel_plus/kernel_plus.bin" \
-            --system desktop="${REL_OBJ}/desktop/desktop.bin" \
-            --image KERNEL.ELF=/tmp/KERNEL.ELF \
-            safak=build/wlf/safak.wlf \
-            murekkep=build/wlf/murekkep.wlf \
-            abakus=build/wlf/abakus.wlf \
-            sahne=build/wlf/sahne.wlf \
-            mercek=build/wlf/mercek.wlf
-          rm -f /tmp/arctian_sign.key /tmp/KERNEL.ELF
-          (cd build/release-out && sha256sum * > SHA256SUMS.txt)
+          objects=(build/obj-*/desktop/desktop.bin)
+          [[ ${#objects[@]} == 1 && -s "${objects[0]}" ]]
+          REL_OBJ=${objects[0]%/desktop/desktop.bin}
+          tmp=$(mktemp -d "$RUNNER_TEMP/ota.XXXXXXXX")
+          trap 'rm -f "$tmp/key" "$tmp/KERNEL.ELF"; rmdir "$tmp"' EXIT
+          umask 077
+          printf '%s\n' "$ARCTIAN_SIGN_KEY_PEM" > "$tmp/key"
+          unset ARCTIAN_SIGN_KEY_PEM
+          cp "$REL_OBJ/main_kernel/main_kernel.elf" "$tmp/KERNEL.ELF"
+          ARCTIAN_SIGN_KEY="$tmp/key" ARCTIAN_OBJ="$REL_OBJ" python3 tools/make_update.py \
+            --version "$VER" --notes "Arctian OS $VER automated release" \
+            --out stage/assets \
+            --system kernel_plus="$REL_OBJ/kernel_plus/kernel_plus.bin" \
+            --system desktop="$REL_OBJ/desktop/desktop.bin" \
+            --image KERNEL.ELF="$tmp/KERNEL.ELF" \
+            safak=build/wlf/safak.wlf murekkep=build/wlf/murekkep.wlf \
+            abakus=build/wlf/abakus.wlf sahne=build/wlf/sahne.wlf mercek=build/wlf/mercek.wlf
+          echo "generated=true" >> "$GITHUB_OUTPUT"
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Verify generated OTA with the OS manifest reader
+        if: steps.ota.outputs.generated == 'true'
+        run: |
+          set -euo pipefail
+          "$CC" -Iinclude/arctian -Idesktop -Ilib -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            desktop/update.c desktop/sig.c -x c -o "$RUNNER_TEMP/verify-update" - <<'C'
+          #include <stdio.h>
+          #include <string.h>
+          #include "update.h"
+          int main(int argc, char **argv) {
+              char buf[65536];
+              size_t n = fread(buf, 1, sizeof buf, stdin);
+              if (argc != 2 || ferror(stdin) || n == sizeof buf) return 1;
+              update_test_parse(buf, n);
+              if (!update_manifest_verified()) return 1;
+              return strcmp(update_manifest()->version, argv[1]) != 0;
+          }
+          C
+          "$RUNNER_TEMP/verify-update" "$VER" < stage/assets/update.txt
+
+      - name: Require both ISOs, checksums and accurate release notes
+        env:
+          OFFICE: ${{ steps.office.outputs.available }}
+          OTA: ${{ steps.ota.outputs.generated }}
+        run: |
+          set -euo pipefail
+          cd stage/assets
+          test -s "arctian-$VER.iso"
+          test -s "arctian-$VER-debug.iso"
+          if [[ "$OTA" != true ]]; then
+            files=(*)
+            [[ ${#files[@]} == 2 ]]
+          fi
+          export LC_ALL=C
+          sha256sum -- * > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt .
+          sha256sum --check --strict SHA256SUMS.txt
+          {
+            echo "Arctian OS $VER: kurulum ISO’su ve kurulum gerektirmeyen debug masaüstü önizlemesi (BIOS + UEFI)."
+            echo "Dosyaları SHA256SUMS.txt ile doğrulayın. Debug otomatik oturum açar; ayrı bir sanal makinede kullanın."
+            if [[ "$OFFICE" != true ]]; then echo "Office paketleri bu sürüme dahil değil."; fi
+            if [[ "$OTA" != true ]]; then echo "İmzalı OTA paketi yok. Yalnızca iki ISO ve SHA-256 listesi sunuluyor."; fi
+          } | tee ../NOTES.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: Arctian OS ${{ env.VER }}
-          make_latest: true
-          files: build/release-out/*
+          name: arctian-${{ github.run_id }}-${{ github.run_attempt }}
+          path: stage/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.bundle }}
+          path: stage
+
+      - name: Recheck assets, tag and release; publish once
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          set -euo pipefail
+          cd stage/assets
+          VER=${GITHUB_REF_NAME#v}
+          test -s "arctian-$VER.iso"
+          test -s "arctian-$VER-debug.iso"
+          test -s ../NOTES.md
+          mv SHA256SUMS.txt ..
+          export LC_ALL=C
+          sha256sum -- * | cmp - ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt .
+          repo="repos/$GITHUB_REPOSITORY"
+          existing=$(gh api --paginate "$repo/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$GITHUB_REF_NAME" <<< "$existing"; then
+            echo "::error::Release or draft already exists; review it manually. No assets replaced."
+            exit 1
+          fi
+          ref=$(gh api "$repo/git/ref/tags/$GITHUB_REF_NAME" --jq '.object')
+          if [[ $(jq -r .type <<< "$ref") == tag ]]; then
+            ref=$(gh api "$repo/git/tags/$(jq -r .sha <<< "$ref")" --jq '.object')
+          fi
+          jq -e --arg sha "$SOURCE_COMMIT" '.type == "commit" and .sha == $sha' <<< "$ref"
+          mode=--latest
+          if [[ "$VER" == *-* ]]; then mode=--prerelease; fi
+          gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag "$mode" --title "Arctian OS $VER" --notes-file ../NOTES.md
