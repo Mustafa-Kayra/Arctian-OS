@@ -17,4 +17,6 @@ Yeni karar eklerken kapsamı, gerekçeyi, durumu ve dayanağı yaz. Kaynakta gö
 | Aynı kabuğun iki hedefte derlenmesi | LVGL ve ASI masaüstü kodunun tekrar kullanılmasını sağlar. Portun host hizmetleri yerel çekirdeğin hizmetleriyle bire bir aynı değildir. `c39075b`, [ASI](../../include/arctian/asi.h) ve [host uygulaması](../../linux/desktop-host/asi_linux.c). |
 | Diskte A/B yuva ve ayrı kullanıcı verisi | Güncelleme denemesinin sonucunu açılışta izlemek ve gerektiğinde önceki modüllere dönmek için [medya](../../lib/media.c), [güncelleme](../../desktop/update.c) ve [kabuk](../../desktop/main.c) aynı durumu paylaşır. Bu mekanizma tek başına veri kurtarma testi değildir. |
 
-Bu kayıt yeni bir ABI, disk düzeni, sürüm, imzalama yöntemi veya derleyici bayrağı seçmez. Açık konular [görevlerde](TASKS.md).
+## 2026-12-12 — Yerel başlık sınırı
+
+Bağımsız derleme, bellek/dize ve sınırlı biçimlendirme bildirimleri için [freestanding başlıklarını](../../include/freestanding) kullanır. Bunlar `lib/util.c`, `lib/mbedtls_port.c` ve masaüstü CRT'sindeki mevcut sembolleri bildirir. Böylece host glibc'ye özgü sarmalayıcılar linke girmez; çalışma zamanı işlevleri yeniden yazılmaz, sahte `__*_chk` sembolleri ya da genel `_FORTIFY_SOURCE` değişikliği eklenmez. Kalan host başlığı bağımlılıklarının tümü bu değişiklikle kaldırılmış değildir. Açık konular [görevlerde](TASKS.md).

@@ -63,6 +63,7 @@ endif
 # surum bayragi ayri bir degiskende tutulur; aksi halde surum hep "0.0"
 # (version.h yedegi) olarak gomuluyordu.
 VERSION_CFLAGS := -DARCTIAN_VERSION_STR='"$(VERSION_STR)"'
+NATIVE_LIBC_CFLAGS := -Iinclude/freestanding
 
 # Derleme bayraklari degisince TUM nesneler gecersiz olur: DEBUG, T06_TEST,
 # AUTOUSER gibi -D'ler farkli kod uretir. Onceden bayrak degisimi mevcut .o'lari
@@ -73,7 +74,7 @@ VERSION_CFLAGS := -DARCTIAN_VERSION_STR='"$(VERSION_STR)"'
 # Onceki surumde .flags degisince butun .o'lar siliniyordu; 9p dosya sisteminde
 # (WSL -> Windows) yuzlerce dosyayi silmek make'i kilitliyordu. Artik her bayrak
 # kumesi kendi dizinini kullanir; gecis aninda silme islemi yoktur.
-FLAGS_HASH := $(shell printf '%s' '$(EXTRA_CFLAGS) $(VERSION_CFLAGS)' | md5sum | cut -c1-8)
+FLAGS_HASH := $(shell printf '%s' '$(EXTRA_CFLAGS) $(VERSION_CFLAGS) $(NATIVE_LIBC_CFLAGS)' | md5sum | cut -c1-8)
 BUILD = $(OUT_DIR)/obj-$(FLAGS_HASH)
 IMG_DIR = $(OUT_DIR)
 
@@ -82,7 +83,7 @@ IMG_DIR = $(OUT_DIR)
 COMMON = -std=gnu11 -m64 -ffreestanding -nostdlib -nostartfiles -nodefaultlibs \
          -Wall -Wextra -O2 -fno-pic -fno-asynchronous-unwind-tables \
          -mno-red-zone -fno-stack-protector -DNDEBUG -MMD -MP \
-         $(VERSION_CFLAGS) $(EXTRA_CFLAGS)
+         $(NATIVE_LIBC_CFLAGS) $(VERSION_CFLAGS) $(EXTRA_CFLAGS)
 
 INCLUDES = -Iinclude/arctian -Imain_kernel -Ikernel_plus/drivers -Ikernel_plus/net \
            -Ikernel_plus/tls -Ikernel_plus/posix \
