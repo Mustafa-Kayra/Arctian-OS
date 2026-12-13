@@ -1,8 +1,8 @@
 # Arctian OS | Oturum devri
 
-**13 Aralık 2026 · bağımsız Arctian OS 1.4.1 · [entegrasyon tabanı](https://github.com/Mustafa-Kayra/Arctian-OS/commit/bff8966293c6ca5d1472abc98ffc386b02ef04bd)**
+**13 Aralık 2026 · bağımsız Arctian OS 1.4.1 · [kaynak tabanı](https://github.com/Mustafa-Kayra/Arctian-OS/commit/b9e412444db55042d59b34e466180c078f9bd8ac)**
 
-Sistem Tanılama (#12) tabanda. #9 (`32fd522`) → #10 (`49bc088`) ve #11 (`cdb76e6`) ayrı geçmişlerden aynı altı belgeyi getirdi. Bu kayıt, tek belge kümesine ve #10’un üç derleme dosyasına aittir. GitHub’daki güncel durumu eski bir devir notundan çıkarma. Türkçe konuş, kod adlarını koru.
+Sistem Tanılama (#12) tabanda. #9 (`32fd522`) → #10 (`49bc088`) ve #11 (`cdb76e6`) ayrı geçmişlerden aynı altı belgeyi getirdi. #13 bu üç çalışmayı birleştirdi. GitHub’daki güncel durumu eski bir devir notundan çıkarma. Türkçe konuş, kod adlarını koru.
 
 ## İlk iki dakika
 
@@ -14,7 +14,7 @@ git diff --stat
 git diff --cached --stat
 ```
 
-Önce [AGENTS.md](../../AGENTS.md), sonra [teknik durum](PROJECT_STATE.md), [görevler](TASKS.md), [kararlar](DECISIONS.md) ve [bağımlılık haritasını](ARCHITECTURE.md) oku. Son inceleme tabanı `bff8966293c6ca5d1472abc98ffc386b02ef04bd`. Yeni HEAD varsa önce `git diff --stat bff8966..HEAD` ile ilgili farkları bul. Taban nesnesi yoksa geçmişi doğrula; eski satır numaralarına güvenme.
+Önce [AGENTS.md](../../AGENTS.md), sonra [teknik durum](PROJECT_STATE.md), [görevler](TASKS.md), [kararlar](DECISIONS.md) ve [bağımlılık haritasını](ARCHITECTURE.md) oku. Son inceleme tabanı `b9e412444db55042d59b34e466180c078f9bd8ac`. Yeni HEAD varsa önce `git diff --stat b9e4124..HEAD` ile ilgili farkları bul. Taban nesnesi yoksa geçmişi doğrula; eski satır numaralarına güvenme.
 
 ## Teslim kapsamı
 
@@ -27,7 +27,9 @@ git diff --cached --stat
 | `docs/ai/TASKS.md` | İş sırası ve kabul ölçütleri. |
 | `docs/ai/HANDOFF.md` | Bu oturumu bırakırken bilinmesi gerekenler ve ilk adım. |
 
-`bff8966` üzerine bu altı belge ile [Makefile](../../Makefile), [stdio.h](../../include/freestanding/stdio.h) ve [string.h](../../include/freestanding/string.h) gelir. #10’un kodu değiştirilmedi. Çekirdek çalışma zamanı, terminal, testler, Linux portu, sürüm, CI ve yayın iş akışları aynı kaldı.
+Son çalışma yalnız [release.yml](../../.github/workflows/release.yml) ve `docs/ai/{PROJECT_STATE,DECISIONS,TASKS,HANDOFF}.md` kapsamındadır. Önizleme ZIP’i ve ISO’lar depoya eklenmedi. İşletim sistemi kaynakları, mevcut kurulum yolu ve `version.json` aynı kaldı.
+
+**Yayın devri:** `make debug` için yeni bir çalışma kopyası kullan; bu hedef normal `build/arctian.iso` yolunu da yazar. Yeni yayın akışı bu nedenle iki kopya kullanır. İlk yetkili sürümde [R-01](TASKS.md) ile iki ISO’yu ve ortak özeti denetle. İş akışı ancak onu içeren commit’e yeni ve eşleşen sürüm etiketi gönderildiğinde otomatik yayın yapar. Mevcut sürümleri geriye dönük değiştirme. Yerel test için etiket gerekmiyor.
 
 ## Devralanın bilmesi gerekenler
 

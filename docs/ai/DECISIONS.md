@@ -54,6 +54,12 @@
 
 **Durum:** 13 Aralık 2026. #10 zaten #9’un devamıdır; #11 aynı altı belgeyi ayrı oluşturdu. İki dalın geçmişini koru, #11 düzeninde Ubuntu ve Debian kanıtlarını revizyon ve ortam bazında ayır. Aynı başlıkta iki kayıt tutmak yerine yeni sonuçla eski ölçümün kapsamını açıkça belirt. #10’un kodu aynen korunur. Daha önce ayrı teslim edilen açılış testi bu değişikliğin parçası değildir.
 
+## K-09 · Tek sürüm etiketi, iki doğrulanmış ISO
+
+**13 Aralık 2026 · `b9e4124`.** [Mevcut yayın akışında](../../.github/workflows/release.yml) yeni `v<version.json değeri>` etiketi kurulum ISO’sunu, debug önizlemesini ve `SHA256SUMS.txt` listesini birlikte gerektirir. `make debug` normal ISO yolunu da kullandığı için ayrı kaynak kopyasında çalışır. OTA yalnız normal nesnelerden üretilir; eksik araçlar veya imza anahtarı imzasız paket üretme gerekçesi değildir. Mevcut bir araç hata verirse veya üretilen imza doğrulanmazsa yayın durur.
+
+**Yetki ve sonuç:** Derleme işi depoyu yalnız okur; yazma izni sadece kaynak kodunu çalıştırmayan yayın işindedir. Etiket hâlâ aynı commit’i gösteriyorsa ve sürüm veya taslak yoksa `gh release create --verify-tag` iki ISO’yu birlikte yayımlar. Kararlı sürüm `--latest`, tireli ön sürüm `--prerelease` kullanır. Etiket oluşturmak, eski sürümlere dosya eklemek veya yarım taslağı değiştirmek bu akışın görevi değildir.
+
 ## Açık kararlar
 
 - Linux portunun gelecekteki dağıtım statüsü ve sürümleme ilişkisi belirlenmedi. Şimdilik bağımsız hedef korunur.
