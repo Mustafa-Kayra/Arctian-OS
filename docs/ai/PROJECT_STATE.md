@@ -1,5 +1,73 @@
 # Arctian OS 1.4.1 | Teknik durum raporu
 
+## 13 Aralık 2026 · Özel önizleme, rapor ve açılış denetimi
+
+`7105772` + Pond/UI Polish + bu turun [kod ve belge kapsamı](HANDOFF.md). Sınanan kaynak ağacı `81329101fb740e9274f85b7fae5e109ea51d6516` (son belge kaydı hariç). Yalnız yerel aday. Varsayılan Arctian, Pond isteğe bağlı. Çekirdek, ASI, kimlik doğrulama, depolama biçimi, sürüm ve yayın akışı değişmedi. Aşağıdaki önceki kayıtlar tarihsel; özellikle GCC 14 engeli bu aday için artık geçerli değil.
+
+| Ayrı temiz ağaç | Birim | Normal ISO · SeaBIOS / OVMF | Debug ISO · SeaBIOS / OVMF |
+|---|---|---|---|
+| `make -j4 CC=gcc-14 test-boot` (14.2) | 7/7 | seçici / seçici | ilk kare / ilk kare |
+| `make -j3 CC=x86_64-linux-gnu-gcc-13 test-boot` (13.3) | 7/7 | seçici / seçici | ilk kare / ilk kare |
+
+[Matris](../../tests/boot/README.md): QEMU 10.0.13 TCG, pc + SeaBIOS, q35 + OVMF, 4 vCPU ve 1024 MiB, ağ ve hedef disk yok. Her hedefin ardından beş saniye gözlem. Derleyici uyarıları var. `actionlint .github/workflows/boot.yml` geçti. Gerçek Actions çalışması yok. GCC 14.2 debug ISO: 60.200.960 bayt, SHA-256 `b5741e4b8d5ccc78d293d4203aca4369745a6a4f122dea48864534e964af9faa`, iki El Torito girdisi. ISO tarihi farklı bir derlemede özeti değiştirir.
+
+**Ayrı etkileşimler (GCC 14.2, QMP girişleri ve gerçek PNG):**
+
+- 1280×720: Başlat → Tab → Enter ile Ayarlar açıldı, eski menü uygulama altında kalmadı. `goruntu` ve `görüntü` Fotoğraf Görüntüleyici'yi buldu. UEFI'de her iki başlatıcıda `tarayıcı`, `tarayIcI`, `tarayici`, `tarayİcİ` tek Tarayıcı sonucuna gitti. Boş ve çoklu sonuçlar, Esc, temalar, takvim ve hızlı ayarlar gözlendi. Pond sol kenarında tek tutamaç ve fareyle açılma; 1920×1080 Pond, 2560×1440 Pond ve Arctian başlatıcı görselleri kontrol edildi. Tam uygulama matrisi bu yüksek çözünürlüklerde tekrarlanmadı.
+- BIOS'ta standart `arctian.img` dosyasının atılabilir yazılabilir kopyalarında ilk kurulumda Win, ardından ayrı ayrı Atla ve tamamlama denendi. Her birinde Win → term → Enter ve `echo` Terminal'e ulaştı. Önceki ara sürümde yanlış odak tanılama düğmesini yeniden tetikleyebiliyordu. Son adayda fare ve Tab/Enter ile iki rapor oluştuktan sonra Terminal açılışı üçüncüyü yaratmadı. Dosya Yöneticisi → Belgeler → Metin Düzenleyici ile içerik okundu. Pond'da açık kullanıcı eylemiyle üçüncü çıktı üretildi.
+- Aynı AFS ile VM soğuk başlatıldı. Pond tercihi geri geldi. [Denetleyici](../../tests/diagnostics/check_report.py) üç adet 222 baytlık UTF-8 raporu tam beklenen içerikle eşleştirdi; yeniden açma öncesi ve sonrası baytlar aynı. Disksiz debug'da başarısız yazım kullanıcıya bildirildi. Ayrı tanılama ağacında (`462be28`) geçici dosya çakışması da denendi; birleşik ağacın tekrarı değildir.
+- Minimap ile etkin Terminal ikinci alana taşındı. Normal BIOS'ta parolasız test hesabının Pond kilidi ve Enter ile dönüş görüldü. UEFI debug'da mevcut `ARCTIAN_AUTOUSER` nedeniyle kilit doğrulaması yok. Gönderilmemiş komut Arctian → Pond (normal BIOS) ve Pond → Arctian (debug UEFI) geçişlerinde korunup çalıştı. Soğuk oturum açılırken Arctian arka planı kısa süre görülebiliyor; Pond, firmware değil oturum kabuğudur.
+- Host tarafında değişen sekiz ortak nesne derlendi; arama karşılaştırması için 32 yerel doğrulama geçti. Linux masaüstünün tamamı, gerçek kurulum/yükseltme, VirtualBox, fiziksel donanım, eşzamanlı yazıcılar, güç kesintisi, parolalı doğrulama, uzun süreli performans, önceki öz-test/SMP ve OTA sorunları bu turda sınanmadı.
+
+## 13 Aralık 2026 · İki kabukta arayüz ve tipografi
+
+**Yerel durum:** `7105772` + önceki Pond ağacı `b5f33952e56982a342b0bb8160557d466aeb2383` + [tipografi ve yerleşim](TYPOGRAPHY.md). Bu kayıt, aşağıdaki ilk Pond denemesinden sonradır. Arctian varsayılan, mevcut kullanıcıya bağlı seçim ve iki kabuğun pencere yöneticisi korunur. ISO sürümü, ASI, bootloader, disk biçimi ve kimlik doğrulama değişmedi. GitHub'a yayın yapılmadı.
+
+**Derleme:** Debian x86_64, GCC 13.3.0, `ARCTIAN_REQUIRE_UEFI=1`, `make -j7 debug` ve `make -j7 pack` geçti. Temiz ara ağaçta iki hedef derlendi, son 1440p Başlat düzeltmesinden sonra aynı ağaçta iki hedef yeniden derlenip son ikililer çalıştırıldı. GCC 14 ayrı kapsam; Terminal'in mevcut `memmove` ve `memcpy` uyarıları sürüyor. Artımlı değişiklikteki 13 C dosyası host tanımlarıyla `-fsyntax-only` geçti, dört font ve lisans nesneleri host Makefile'ı ile üretildi. Linux host bütünü bağlanmadı veya çalıştırılmadı.
+
+**Font:** Dört statik alt küme ikinci üretimde bayt bayt eşleşti. Depodaki TinyTTF'nin kullandığı `stb_truetype_htcw.h` ile ayrı host sınaması: 4 ağırlık × 12 Türkçe glif × 14–42 px aralığında 29 boyut = **1.392 bitmap**. Hepsi dolu ve ara gri ton içeriyor. 400/500/600/700 sırasıyla AV kerning −176/−183/−191/−199, To −213/−206/−198/−191 font birimi. Her küçük boyutta aynı görünür piksel kayması beklenmez.
+
+**Sanal oturumlar:** QEMU 10.0.13 TCG, CPU max, 4 vCPU, 1024 MiB, standart VGA/BGA, ağ kapalı. Fare ve tuşlar QMP üzerinden. Kareler doğrudan emülatörden; arka plan için RTC başlangıcı sabitlendi. Son koşuların seri günlüklerinde panic/fatal görülmedi.
+
+| Ortam | Gözlem |
+|---|---|
+| UEFI / OVMF q35, disksiz debug, 1280×720 | Arctian Başlat, Tab ve Esc; Ayarlar'dan canlı geçiş ve geçici seçim uyarısı. Pond başlatıcıda arama, Tab, Esc ve Enter. Terminal'de yazılan ama gönderilmeyen `echo pond`, Arctian'a geçince aynı pencerede kaldı. Enter ve ardından `echo arctian` doğru çıktı verdi. |
+| BIOS / SeaBIOS pc, disksiz debug, 1280×720 | Temalar'da Tab + Enter, daraltma/açma, hızlı ayarlar, bildirim merkezi, takvim ve güç diyaloğundan İptal. Terminal Minimap ile birinci alandan ikinciye taşındı ve yeniden odaklandı; `echo map` sonucu gözlendi. |
+| BIOS, disksiz debug, iki kabuk | Ayarlar → Görünüm yolundan 1920×1080 ve 2560×1440. Her iki arayüzde gerçek çözünürlükte başlatıcı; yeni modda “Aktif” doğru satıra geçti. Önceki sürümle eş sahneler karşılaştırıldı. |
+| BIOS, normal derlemenin atılabilir 256 MiB AFS disk kopyası | Yeni, parolasız test kullanıcısında varsayılan Arctian. Pond seçimi sonrası aynı diskle soğuk açılışta Pond geldi. Arctian tekrar seçildi; ikinci soğuk açılışta dock ve özgün masaüstü geri geldi. Gerçek kullanıcı hesabı veya fiziksel disk kullanılmadı. |
+
+**Görüntüden düzeltmeler:** Önceki başlatıcıdaki son satır kırıntısı ve tek sonuçta boşta kalan satırlar kaldırıldı; arama kutusu sabit. Seçim, hover ve klavye odağı ayrıldı. Ölçek değişiminde kalan eski “Aktif” ve 1440p'de birincil yazıyı geçen ikincil metin düzeltildi. Arctian geçişinde taşan yay eğrisi yerine 160 ms ease-out; Pond'da hareket azaltmaya saygılı 150 ms görünme. Bunlar ayarlanan sürelerdir, ölçülen kare süreleri değildir.
+
+**Piksel kontrolü:** 720p Pond ikinci satırında Dosya Yöneticisi / Fotoğraf Görüntüleyici / Hesap Makinesi için açık renkli yazı sınırlarının dikey merkezleri, önce **404 / 394,5 / 404 px**, sonra **398 / 398 / 398 px**. Ölçüm aynı boyuttaki iki görüntüde y=373…422 aralığında kart başına, her RGB kanalı >140 olan piksellerin en üst ve en alt satır ortalaması. Güç diyaloğunda dört eş 120×38 düğmenin metin kutuları yatayda merkezden en fazla 0,5 px ayrıldı. Bunlar belirli örneklerin ölçümüdür.
+
+**Boyut ve süre sınırları:** Debug `desktop.bin` 7.705.648 → 7.615.536 bayt, ISO 60.188.672 → 60.098.560 bayt. Aynı BIOS rotasında Terminal `mem` uygulama yığını iki sürümde de 11 MB gösterdi (tam sayı, tepe/kaçak ölçümü değil).
+
+Fare bırakılmasından (35,31) pikselinde ilk belirgin renk değişimine kadar duvar saati; QMP ekran aktarımı + yaklaşık 25 ms sorgu beklemesi dahil. Son iki karşılaştırmada sıra ters çevrildi. Üç turda ilk Pond girişi önceki → yeni 365 → 655 ms, ardından iki sıcak giriş medyanı 196 → 208 ms. Ayrı yedi turda ilk giriş 388 → 406 ms, sonraki altı giriş medyanı **212 → 224,5 ms**, yedi geri dönüş medyanı **92 → 95 ms**. Bir ara derleme çiftinde ilk giriş 378 → 370 ms, sonraki iki giriş medyanı 178,5 → 215,5 ms idi. Isınmış yeni örneklerde küçük bir gecikme yönü ve ilk girişte bir yüksek örnek var. Tam animasyon, FPS veya yerel donanım ölçümü değil; regresyonsuzluk kanıtlanmadı. Sıradaki denetim: [D-05](TASKS.md) kapsamında hizmet sürelerini uyarlama, sahne üretimi ve framebuffer aktarımı olarak ayırmak.
+
+**Denenmeyenler:** Gerçek cihaz, VirtualBox, normal ISO üzerinden kurulum, gerçek yükseltme, parola doğrulaması, tüm uygulama ve erişilebilirlik ayarı kombinasyonları, uzun süreli bellek/CPU ve 1440p kare süresi profili. Görsel test mevcut iki kabuk ve belirtilen yüzeylerle sınırlıdır.
+
+## 13 Aralık 2026 · Pond Interface, yerel çalışma
+
+**Taban:** [`7105772`](https://github.com/Mustafa-Kayra/Arctian-OS/commit/71057725c53c9e80d4abe8c8107405a973915613), #14 sonrası. [Kullanım, port sınırları ve lisanslar](POND.md). Etiket, yayın, `version.json`, kernel, bootloader, ASI ve AFS biçimi değişmedi.
+
+**Derleme:** Kod farkı temiz tabana uygulanarak Debian x86_64 GCC 13.3.0 ile `make -j7 debug` ve ardından `make -j7 pack` geçti. Debug çıktısı ikinci komuttan önce ayrıldı. Önceden var olan Terminal `memmove` / `memcpy` bildirim uyarıları sürüyor. GCC 14 bu görevde denenmedi. Değişen C dosyaları host derleme tanımlarıyla `-fsyntax-only` kontrolden geçti; bu, Linux host bağlantısı veya çalıştırması değildir.
+
+**Gerçek etkileşim:** QEMU 10.0.13 TCG, CPU max, 4 vCPU, 1024 MiB, standart VGA/BGA 1280×720, ağ kapalı; fare/klavye girdisi ve görüntüler QMP üzerinden. Bu koşularda seri günlüklerde panic/fatal görülmedi.
+
+| Ortam | Beklenen ve görülen |
+|---|---|
+| UEFI / OVMF, `q35`, disksiz debug ISO | Varsayılan Arctian'dan Ayarlar üzerinden Pond'a geçildi. Geçici tercih uyarısı görüldü. Win → `term` → Enter ile Terminal açıldı ve `echo pond` çıktı verdi. Minimap ile pencere 1 → 2 taşındı, odaklandı ve 1'e geri alındı. Bildirim merkezi açıldı. Açık Ayarlar'dan Arctian'a dönüldü; aynı Terminal geçmişinde `echo arctian` çıktı verdi. |
+| SeaBIOS, `pc`, disksiz debug ISO | Arctian'dan Pond'a geçildi. Ağ paneli, hızlı ayarlar, takvim, daraltma, sağ tık menüsü, başlatıcının fare yolu, Esc ve güç diyaloğu açılışı sınandı. |
+| SeaBIOS, `pc`, normal `make pack` imajı | Atılabilir 256 MiB AFS kopyasında yeni yerel hesap ve ilk kurulum Arctian ile başladı. Temalar'da Tab + Enter ile Pond seçildi. Kilit açılınca küçültülmüş pencere küçültülmüş kaldı. Aynı diskin ikinci açılışında geç açılış işareti, Pond oturum ekranı ve masaüstü; Arctian seçildikten sonraki üçüncü açılışta varsayılan oturum ekranı ve masaüstü görüldü. |
+
+**Parolalı oturum:** İkinci, atılabilir bir imajda ayrı test hesabı kullanıldı. Hatalı giriş «Parola hatalı» ile reddedildi, doğru giriş oturumu açtı. İlk denemede Enter bırakma olayı başlatıcıya taşındı. Bunu önlemek için Pond başlangıcında basılı tuşun bırakılması beklenir. Yeniden denemede doğru girişten sonra başlatıcı kapalı kaldı. Kimlik doğrulayan kod değiştirilmedi.
+
+**Ayrı tercih kontrolü:** Gerçek `auth.c`, ayarlar, Pond seçim mantığı ve LVGL biçimlendirmesiyle, ASI dosya sistemi bağlanmadan iki sentetik hesabın anahtarları, eksik ve geçersiz değerler, ayrı vurgu/uygulama teması ve yazılamayan depolama durumu sınandı. Bu birim kontrolü diskten açılışın yerine sayılmadı.
+
+**Maliyet (Enter bırakma düzeltmesinden önce):** Normal AFS üzerinde üç ardışık gidiş-dönüşte, QMP fare bırakma komutundan (27,183) pikselinin beklenen çubuk/duvar kâğıdı rengine gelmesine kadar geçen süre: Pond **546 / 374 / 413 ms**; Arctian **79 / 107 / 70 ms**. Medyanlar 413 ve 79 ms. Ana makine saati, 25 ms örnekleme beklemesi ve QMP görüntü alma maliyeti dahildir; fiziksel cihaz, FPS veya tüm animasyonun bitiş ölçümü değildir. Debug `desktop.bin` 7.681.072 → 7.705.648 bayt (+24.576). Özel duvar kâğıdı yoksa ek XRGB yüzeyi 1280×720'de 3.686.400 bayt; toplam bellek tüketimi ölçülmedi.
+
+**Sınırlar:** Erken BIOS/UEFI veya disk açma teması yok. Fiziksel cihaz/VirtualBox, gerçek ağ ve ses çıkışı, çoklu monitör, OTA yükseltme, zorlanmış bellek tükenmesi, tüm DPI ve ekran boyutları doğrulanmadı. Bu testler yeni bir ISO sürümü yayımlandığı anlamına gelmez.
+
 ## 13 Aralık 2026 · Debug önizlemesi ve çift ISO yayın akışı
 
 **Kaynak:** [`main@b9e4124`](https://github.com/Mustafa-Kayra/Arctian-OS/commit/b9e412444db55042d59b34e466180c078f9bd8ac), #13 sonrası. İşletim sistemi, Makefile ve sürüm değiştirilmedi. [Yayın akışındaki](../../.github/workflows/release.yml) yerel doğrulama ile GitHub’da yayın yapmak farklı işlemlerdir.

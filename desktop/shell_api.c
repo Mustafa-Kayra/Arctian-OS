@@ -144,8 +144,10 @@ static void toast_relayout(void) {
     int step = 84 + 10;
     for (int i = 0; i < s_toast_n; i++) {
         if (s_toast_boxes[i]) {
-            lv_obj_align(s_toast_boxes[i], LV_ALIGN_BOTTOM_RIGHT, -24,
-                         -(base_y + i * step));
+            if (pond_active())
+                lv_obj_align(s_toast_boxes[i], LV_ALIGN_BOTTOM_LEFT, pond_rail_edge()+8, -10-i*step);
+            else
+                lv_obj_align(s_toast_boxes[i], LV_ALIGN_BOTTOM_RIGHT, -24, -(base_y+i*step));
         }
     }
 }
@@ -209,6 +211,7 @@ void arctian_notify(const char *title, const char *msg) {
     lv_obj_set_style_shadow_color(box, lv_color_hex(0), 0);
     lv_obj_set_style_shadow_opa(box, 120, 0);
 
+    pond_panel(box);
     lv_obj_t *t1 = label(box, title ? title : "Bildirim", ADL_TEXT);
     lv_obj_set_pos(t1, 14, 12);
     lv_obj_t *t2 = label(box, msg ? msg : "", ADL_TEXT_DIM);
@@ -250,7 +253,15 @@ int arctian_shell_shift_down(void) {
 
 
 void lock_hide_desktop(int hide) {
+    static lv_obj_t *kept_hidden[MAX_WINS];
     if (hide) {
+        /* Pond shows minimized windows and other workspaces in the
+         * same map. A round trip through lock must not unminimize them. */
+        for (int i = 0; i < MAX_WINS; i++) {
+            lv_obj_t *win = g_recs[i] ? g_recs[i]->win : 0;
+            kept_hidden[i] = pond_active() && win && lv_obj_is_hidden(win) ? win : 0;
+        }
+        pond_stop();
         tb_menu_close();
         net_panel_close();
         bat_panel_close();
@@ -266,7 +277,8 @@ void lock_hide_desktop(int hide) {
     if (g_taskbar) objs[n++] = g_taskbar;
     if (g_start_menu) objs[n++] = g_start_menu;
     for (int i = 0; i < MAX_WINS; i++)
-        if (g_recs[i] && g_recs[i]->win) objs[n++] = g_recs[i]->win;
+        if (g_recs[i] && g_recs[i]->win && (hide || kept_hidden[i] != g_recs[i]->win))
+            objs[n++] = g_recs[i]->win;
     for (int i = 0; i < n; i++) {
         if (hide) lv_obj_add_flag(objs[i], LV_OBJ_FLAG_HIDDEN);
         else if (!(g_start_menu && objs[i] == g_start_menu)) lv_obj_remove_flag(objs[i], LV_OBJ_FLAG_HIDDEN);
@@ -289,6 +301,7 @@ void rebuild_desktop_ui(void) {
         if (g_wallpaper && lv_obj_get_parent(g_wallpaper) == lv_screen_active())
             wi = lv_obj_get_index(g_wallpaper);
         lv_obj_move_to_index(g_icon_layer, wi + 1);
+        if (pond_active()) lv_obj_set_hidden(g_icon_layer, true);
     }
 }
 

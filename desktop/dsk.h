@@ -13,6 +13,7 @@
 #include "lv_port.h"
 #include "adl_wolf.h"
 #include "lock.h"
+#include "pond.h"
 #include "png.h"
 #include "svg.h"
 #include "app.h"
@@ -238,8 +239,6 @@ extern const unsigned int  logo_png_len;
 
 extern const unsigned char font_ttf[];
 extern const unsigned int  font_ttf_len;
-extern const unsigned char font_serif[];
-extern const unsigned int  font_serif_len;
 extern const unsigned char font_arimo[];
 extern const unsigned int  font_arimo_len;
 /* IBM Plex Sans 400 + 600                    */
@@ -279,6 +278,7 @@ extern const char SVG_CLOSE[];
 extern const char SVG_MAX[];
 extern const char SVG_MIN[];
 extern const char SVG_POWER[];
+extern const char SVG_POWER_LIGHT[];
 extern const char SVG_SEARCH[];
 extern const char SVG_NOTES[];
 extern const char SVG_TB_WIFI[];
@@ -526,6 +526,8 @@ void assistant_status_report(void);
 void fps_hud_toggle(void);void win_set_focus_group(lv_obj_t *win, lv_group_t *g);
 /* Sanal masaustu      */
 extern int g_ws;
+int workspace_count(void);
+void win_refresh_style(void);
 void workspace_switch(int delta);
 void workspace_move_top(int delta);   /* etkin pencereyi alana tasi */
 void workspace_apply(void);
@@ -546,6 +548,7 @@ void qc_show_quick_at(int from_top);  /* ustbar/dock konumuna gore hizli ayarlar
 void qc_show_notif_at(int from_top);  /* ustbar/dock konumuna gore bildirimler */
 void qc_osd(const char *label, int pct);  /* 1.5 sn ses/parlaklik gostergesi */
 void qc_notify_add(const char *title, const char *msg);  /* bildirim yigina */
+const char *qc_latest_title(void);
 int  qc_unread_count(void);   /* okunmamis bildirim sayisi (rozet) */
 void qc_unread_clear(void);   /* merkez acilinca sayaci sifirla */
 void tb_refresh_bell_badge(void);   /* zil rozetini guncelle */
@@ -559,6 +562,7 @@ lv_obj_t *create_window(const char *title, int w, int h);
 lv_obj_t *create_window_fs(const char *title, int w, int h); /* cercevesiz tam ekran (0.8) */
 int win_fs_active(void);   /* gorunur tam ekran pencere var mi (dock gizle) */
 void build_welcome_window(void);
+int  welcome_setup_active(void);
 int win_pid(lv_obj_t *win);
 winrec_t *winrec_top(void);
 int winrec_alive(winrec_t *r);    /* 0.7: kayit hala tabloda mi (serbest
@@ -580,16 +584,17 @@ void dyn_win_del_cb(lv_event_t *e);
 void run_app_done(lv_timer_t *t);
 void show_error_window(const char *title, const char *msg);
 void open_registry_app(int idx);
-void reg_tile_cb(lv_event_t *e);
 void start_menu_anim_cb(void *var, int32_t value);
 void toggle_start_menu(void);
 void toggle_start_menu_at(int from_top);
 /* Dock arama kutusundan canli arama.      */
+int sm_ci_has(const char *hay, const char *needle);
 void startmenu_filter(const char *q);
 /* 0.6: odak calmadan canli arama + ilk sonucu ac */
 void startmenu_search_live(const char *q);
 int  startmenu_launch_first(void);
 int  startmenu_is_open(void);
+void startmenu_close(void);
 void start_btn_cb(lv_event_t *e);
 void ai_btn_cb(lv_event_t *e);   /* asistan dugmesi */
 void sm_item_cb(lv_event_t *e);

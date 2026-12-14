@@ -56,3 +56,21 @@ ASI işlev tablosu, Ring-3 syscall ABI’si değildir. [Uygulama kılavuzu](../u
 **İki Wayland yolu:** `sdk/wayland/arctian_wayland.c` yerel istemcileri `wl_shm` ve Arctian grafik çağrılarına bağlar. `sdk/firefox/firefox_launcher.c` paketi hazırlar ve bu sunucuyu arar. Linux portundaki `wayland_srv.c` ile `wl_shell.c` farklı bir uygulamadır: `launch_firefox`, `arctian-wl-run` üzerinden `firefox-esr` çalıştırmayı dener. Kod veya test kanıtlarını bu iki yol arasında aktarma.
 
 **Güvenlik katmanları:** `desktop/sig.c` imza denetimini, `desktop/wlf.c:wlf_validate` paket biçimi ve bütünlüğünü, `kernel_plus/system/caps.c` yetki ve dosya politikasını, `sec_consent_gate_proc` ve `desktop/consent.c` etkileşimli onayı, `kernel_plus/system/av.c` Shield taramasını sağlar. Bunlar farklı kontrollerdir. Bir imzanın geçmesi süreç izolasyonunu, örnek Ring-3 çıktısı da eksiksiz güvenlik doğrulamasını göstermez.
+
+### İkinci kabuk: Pond (7105772 tabanlı çalışma)
+
+[Ayarlar](../../desktop/apps/settings/main.c) → [mevcut ayar API'si](../../desktop/settings.c) → [pond.c](../../desktop/pond.c). Etkinleştirme, varsayılan dock ve masaüstü simgelerini gizler; pencereleri kapatan `shell_rebuild` çağrılmaz. Etkin masaüstünün klavye grubu ile başlatıcının grubu ayrıdır. Minimap pencere kayıtlarının görünümüdür, süreç veya pencere kopyası değildir. Başlatıcı sonuçları çağrı sırasında kendi nesnelerini silmek yerine bir sonraki kabuk turunda açılır.
+
+[main.c](../../desktop/main.c) ile [shell_api.c](../../desktop/shell_api.c) kilitte, tema değişiminde ve çözünürlük yeniden kurulumunda yaşam döngüsünü yönetir. [pond_scene.c](../../desktop/pond_scene.c) varsa özel arka planı kullanır; yoksa eski tuvali değiştirmeden geçici bir XRGB yüzeyi üretir. Bu yüzey kaldırılınca bellek mevcut tuval silme callback'iyle bırakılır. [lock.c](../../desktop/lock.c) yalnız görsel katmanı seçer. [Ayrıntılar](POND.md).
+
+### Ortak tipografi, iki ayrı düzen
+
+[typography.h](../../desktop/typography.h) / [typography.c](../../desktop/typography.c) → LVGL metin ve glif ölçümleri → [Başlat](../../desktop/startmenu.c), [Pond](../../desktop/pond.c), Ayarlar ve yerel paneller. Yeni ASI girişi, kalıcı veri veya uygulama yöneticisi yok. `ui_unit`, `ui_caption`, `ui_tile_icon`, `ui_center` ve `ui_key_focus` ortak; renkler, kart hizası ve etkileşim kabuğa ait. Ayarlar görüntü modu değişimini LVGL'den alır ve satır silinirken dinleyicisini kaldırır.
+
+[Native Makefile](../../Makefile) ve [host Makefile](../../linux/desktop-host/Makefile) aynı dört statik TTF ve OFL metnini `bin2c.py` ile gömer. TinyTTF → Arctian Reader → Inter fallback. [Kaynak, boyutlar ve doğrulama yöntemi](TYPOGRAPHY.md).
+
+### Başlatma, odağın devri ve tanılama
+
+- Her iki başlatıcı [aynı arama karşılaştırmasını](../../desktop/startmenu.c) kullanır. Bu normalleştirme kayıt defteri, yetkiler, kullanıcı adı veya yoldaki karakterlere uygulanmaz. [İlk kurulum](../../desktop/welcome.c) açıkken [Win kısayolu](../../desktop/main.c) menüye devredilmez. Kayıtlı uygulama [başlatılırken](../../desktop/launch.c) açık Başlat kapanır.
+- [Ayarlar](../../desktop/apps/settings/main.c) → mevcut `asi_dev_t` durumları ve sürüm → ekrandaki değerlerden tek metin → mevcut `asi_fs_t` altında Belgeler. Hedef ve eş adlı geçici dosya denetlenir; yazılan geçici dosya geri okunup aynı baytlar görülmeden hedefe taşınmaz. Yeni syscall, ASI üyesi veya AFS biçimi yok. [Bayt denetleyicisi](../../tests/diagnostics/check_report.py) dışarı alınmış laboratuvar örneği üzerinde çalışır, canlı diske dokunmaz.
+- [PR denetimi](../../.github/workflows/boot.yml) → [Makefile](../../Makefile) → [QEMU matrisi](../../tests/boot/README.md). Normal ve debug çıktı dizinleri ayrıdır; matriste hedef disk veya ağ yok. Debug seri işareti yalnız masaüstünün ilk ekran sunumundan sonra gelir. Bu, bir kullanıcı işleminin ya da kalıcılığın testi değildir. Yayın süreci ayrı kalır.

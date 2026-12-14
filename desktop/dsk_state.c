@@ -97,6 +97,11 @@ const char SVG_MIN[] =
     "<svg viewBox=\"0 0 12 12\"><line x1=\"2.5\" y1=\"6\" x2=\"9.5\" y2=\"6\" stroke=\"#F3F4F6\" stroke-width=\"1.6\"/></svg>";
 
 
+const char SVG_POWER_LIGHT[] =
+    "<svg viewBox=\"0 0 24 24\">"
+    "<circle cx=\"12\" cy=\"13\" r=\"7\" fill=\"none\" stroke=\"#15181D\" stroke-width=\"2.2\"/>"
+    "<line x1=\"12\" y1=\"3\" x2=\"12\" y2=\"12\" stroke=\"#15181D\" stroke-width=\"2.2\"/></svg>";
+
 const char SVG_POWER[] =
     "<svg viewBox=\"0 0 24 24\">"
     "<circle cx=\"12\" cy=\"13\" r=\"7\" fill=\"none\" stroke=\"#F3F4F6\" stroke-width=\"2.2\"/>"

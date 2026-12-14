@@ -3,6 +3,19 @@
 Sürüm numarasının tek kaynağı [`version.json`](version.json)'dur; Makefile derleme
 anında okuyup `ARCTIAN_VERSION` olarak gömer.
 
+## Yayımlanmamış
+
+- **Ayarlar → Sistem Tanılama → Raporu dışa aktar:** Sürüm, derleme türü, açılış modu, çevrimiçi CPU, görülen RAM ve kullanılan grafik/ses sürücüleri Belgeler'e UTF-8 metin olarak kaydedilir. Çevrimiçi paylaşım yok; yazılamayan diskte hata gösterilir.
+- **Arama ve odak:** İki başlatıcıda `goruntu` ve `görüntü` aynı uygulamayı bulur. Boş dosya alanı ve sonuçsuz işlem ipuçları kalktı. Arctian'da Başlat, uygulama açılırken odağı bırakır. İlk kurulum sihirbazında Win artık arkada menü açmaz.
+- **Kişiselleştirme:** Tema kartları masaüstü arka planlarını örnekler; tam lisanslar bir düğmeyle açılır. Pencereye yer veren Pond çubuğu ekranda ayrı ayrı kart kenarları yerine tek tutamaç bırakır.
+- **Açılış denetimi:** [PR akışı](.github/workflows/boot.yml) ve [`make test-boot`](tests/boot/README.md) ile normal/debug ISO × BIOS/UEFI. Terminal'in dize işlevleri GCC 14'te ortak başlıktan bildirilir.
+
+- **Her iki masaüstünde tipografi:** [Newsreader tabanlı Arctian Reader](docs/ai/TYPOGRAPHY.md), Türkçe glifler ve dört gerçek ağırlık. Arctian'ın dock ve sabit kart düzeni, Pond'un sol kenar çubuğu ve Minimap'i korunur. Gramercy dağıtılmaz.
+- **Başlatıcılar ve paneller:** Aynı satır ölçüsüyle tek/çift satırlı başlıklar, görünür ikon sınırlarından hizalama, ayrı klavye odağı ve tema seçimi, daha okunaklı saat/tarih, arama ve kısayollar, eşit güç düğmeleri. Çözünürlük listesindeki “Aktif” artık gerçekten uygulanan modu izler. [Doğrulama](docs/ai/PROJECT_STATE.md)
+
+- **Ayarlar → Kişiselleştirme → Temalar:** Arctian OS varsayılan kalır. Pond Interface açık pencereleri kapatmadan seçilebilir; yazılabilir kullanıcı diskinde seçim sonraki oturumlara taşınır.
+- Pond seçiliyken dinamik kenar çubuğu, sürüklenebilir çalışma alanı haritası, Win ile uygulama arama, yerel paneller, bildirimler, saate göre çizilen arka plan ve geç açılış/oturum görünümü eklendi. [Kullanım ve lisanslar](docs/ai/POND.md) · [Doğrulama](docs/ai/PROJECT_STATE.md)
+
 ## 1.4.1 — Performans, Liquid Glass UI/UX + TrueType, Ses Mikseri, POSIX Sinyaller, DuckStore & OpenGL/EGL Sürümü
 
 **Ağ, TCP & VirtIO-Net Hızlandırma (`kernel_plus/drivers/virtio_net.c`, `kernel_plus/net/`, `kernel_plus/posix/posix_sock.c`, `sdk/userland/fetch/`)**

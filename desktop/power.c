@@ -1,4 +1,5 @@
 #include "dsk.h"
+#include "typography.h"
 
 
 void power_tick(void) {
@@ -182,65 +183,72 @@ void open_power_dialog(void) {
     lv_obj_align(ov, LV_ALIGN_CENTER, 0, 0);
 
     lv_obj_t *panel = lv_obj_create(ov);
-    base_obj(panel, ADL_SURFACE, 14, ADL_BORDER);
-    lv_obj_set_style_shadow_width(panel, 30, 0);
-    lv_obj_set_style_shadow_color(panel, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_shadow_opa(panel, 190, 0);
-    lv_obj_set_size(panel, 480, 210);
-    lv_obj_align(panel, LV_ALIGN_CENTER, 0, 0);
-    lv_obj_set_style_pad_all(panel, 20, 0);
-
-    lv_obj_t *ic = make_icon(panel, SVG_POWER, 34);
-    lv_obj_align(ic, LV_ALIGN_TOP_MID, 0, 0);
-
-    lv_obj_t *title = label(panel, "Bilgisayarı Kapat", ADL_TEXT);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 44);
-
-    lv_obj_t *msg = label(panel, "Kapatmak, uyutmak veya yeniden başlatmak istediğinizden emin misiniz?", ADL_TEXT_DIM);
-    lv_label_set_long_mode(msg, LV_LABEL_LONG_WRAP);
-    lv_obj_set_width(msg, 436);
+    /* Keep the four original callbacks and order. Derive the width from
+     * the longest action, wrapping whole buttons rather than their text. */
+    const char *labels[] = {"Kapat", "Uyku", "Yeniden Başlat", "İptal"};
+    const lv_event_cb_t callbacks[] = {
+        power_off_cb, power_sleep_cb, power_reboot_cb, power_cancel_cb
+    };
+    const uint32_t fills[] = {ADL_DANGER, ADL_SURFACE_2, ADL_ACCENT, ADL_SURFACE_2};
+    int pad = ui_unit(22), gap = ui_unit(10);
+    lv_font_t *body = adl_font_get(ui_unit(16));
+    int longest = 0;
+    for (int i = 0; i < 4; i++) {
+        int width = ui_text_width(body, labels[i]);
+        if (width > longest) longest = width;
+    }
+    int target = longest + 2 * ui_unit(UI_INSET);
+    int available = g_asi->gfx->width() - 2 * pad;
+    int width = LV_MIN(available, 4 * target + 3 * gap + 2 * pad + 2);
+    int inner = width - 2 * pad - 2;
+    int cols = inner >= 4 * target + 3 * gap ? 4 : 2;
+    int bw = (inner - gap * (cols - 1)) / cols;
+    int bh = body->line_height + ui_unit(24);
+    base_obj(panel, ADL_SURFACE, ui_unit(18), ADL_BORDER);
+    lv_obj_set_style_shadow_width(panel, ui_unit(20), 0);
+    lv_obj_set_style_shadow_color(panel, lv_color_hex(0), 0);
+    lv_obj_set_style_shadow_opa(panel, 72, 0);
+    lv_obj_set_size(panel, width, LV_SIZE_CONTENT);
+    lv_obj_center(panel);
+    pond_panel(panel);
+    lv_obj_set_style_pad_all(panel, pad, 0);
+    lv_obj_set_style_pad_row(panel, gap, 0);
+    lv_obj_set_flex_flow(panel, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(panel, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    make_icon(panel, adl_light() ? SVG_POWER_LIGHT : SVG_POWER, ui_unit(32));
+    lv_obj_t *title = label(panel, "Güç seçenekleri", ADL_TEXT);
+    lv_obj_set_style_text_font(title, ui_reader(UI_BOLD, ui_unit(26)), 0);
+    lv_obj_t *msg = label(panel, "Bilgisayarınızla ne yapmak istiyorsunuz?", ADL_TEXT_DIM);
+    lv_obj_set_style_text_font(msg, body, 0);
+    lv_obj_set_width(msg, LV_PCT(100));
     lv_obj_set_style_text_align(msg, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(msg, LV_ALIGN_TOP_MID, 0, 68);
-
+    lv_obj_set_style_pad_bottom(msg, gap, 0);
     lv_obj_t *row = lv_obj_create(panel);
     lv_obj_remove_style_all(row);
-    lv_obj_set_size(row, LV_PCT(100), 44);
-    lv_obj_align(row, LV_ALIGN_BOTTOM_MID, 0, 0);
-    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(row, 8, 0);
-
-    lv_obj_t *off = lv_button_create(row);
-    lv_obj_set_size(off, 96, 40);
-    lv_obj_set_style_radius(off, 8, 0);
-    lv_obj_set_style_bg_color(off, lv_color_hex(ADL_DANGER), 0);
-    { lv_obj_t *ol = label(off, "Kapat", ADL_TEXT); lv_obj_center(ol); }
-    lv_obj_add_event_cb(off, power_off_cb, LV_EVENT_CLICKED, 0);
-
-    lv_obj_t *slp = lv_button_create(row);
-    lv_obj_set_size(slp, 88, 40);
-    lv_obj_set_style_radius(slp, 8, 0);
-    lv_obj_set_style_bg_color(slp, lv_color_hex(ADL_SURFACE_2), 0);
-    lv_obj_set_style_border_width(slp, 1, 0);
-    lv_obj_set_style_border_color(slp, lv_color_hex(ADL_BORDER), 0);
-    { lv_obj_t *sl = label(slp, "Uyku", ADL_TEXT); lv_obj_center(sl); }
-    lv_obj_add_event_cb(slp, power_sleep_cb, LV_EVENT_CLICKED, ov);
-
-    lv_obj_t *rb = lv_button_create(row);
-    lv_obj_set_size(rb, 132, 40);
-    lv_obj_set_style_radius(rb, 8, 0);
-    lv_obj_set_style_bg_color(rb, lv_color_hex(ADL_ACCENT), 0);
-    { lv_obj_t *rl = label(rb, "Yeniden Başlat", ADL_TEXT); lv_obj_center(rl); }
-    lv_obj_add_event_cb(rb, power_reboot_cb, LV_EVENT_CLICKED, 0);
-
-    lv_obj_t *cx = lv_button_create(row);
-    lv_obj_set_size(cx, 80, 40);
-    lv_obj_set_style_radius(cx, 8, 0);
-    lv_obj_set_style_bg_color(cx, lv_color_hex(ADL_SURFACE_2), 0);
-    lv_obj_set_style_border_width(cx, 1, 0);
-    lv_obj_set_style_border_color(cx, lv_color_hex(ADL_BORDER), 0);
-    { lv_obj_t *xl = label(cx, "İptal", ADL_TEXT); lv_obj_center(xl); }
-    lv_obj_add_event_cb(cx, power_cancel_cb, LV_EVENT_CLICKED, ov);
+    lv_obj_set_size(row, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_scrollable(row, false);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(row, gap, 0);
+    lv_obj_set_style_pad_row(row, gap, 0);
+    for (int i = 0; i < 4; i++) {
+        lv_obj_t *b = lv_button_create(row);
+        lv_obj_remove_style_all(b);
+        lv_obj_set_size(b, bw, bh);
+        lv_obj_set_style_radius(b, ui_unit(10), 0);
+        lv_obj_set_style_bg_color(b, lv_color_hex(fills[i]), 0);
+        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(b, 1, 0);
+        lv_obj_set_style_border_color(b, lv_color_hex(i % 2 ? ADL_BORDER : fills[i]), 0);
+        lv_obj_set_style_border_color(b, lv_color_hex(ADL_TEXT_DIM), LV_STATE_HOVERED);
+        lv_obj_set_style_border_color(b, lv_color_hex(ADL_TEXT), LV_STATE_PRESSED);
+        lv_obj_set_style_bg_opa(b, 210, LV_STATE_PRESSED);
+        ui_key_focus(b, ADL_TEXT);
+        lv_obj_t *l = label(b, labels[i], i % 2 ? ADL_TEXT : ui_ink(fills[i]));
+        lv_obj_set_style_text_font(l, body, 0);
+        ui_center(l);
+        lv_obj_add_event_cb(b, callbacks[i], LV_EVENT_CLICKED, i % 2 ? ov : 0);
+    }
 }
 
 

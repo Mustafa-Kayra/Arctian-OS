@@ -1,4 +1,5 @@
 #include "dsk.h"
+#include "typography.h"
 
 
 void clock_tick(void) {
@@ -135,12 +136,15 @@ void cal_render(void) {
     lv_obj_add_flag(panel, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(panel, LV_OBJ_FLAG_EVENT_BUBBLE);
     lv_obj_set_style_bg_opa(panel, 245, 0);
-    lv_obj_set_style_shadow_width(panel, 30, 0);
+    lv_obj_set_style_shadow_width(panel, ui_unit(20), 0);
     lv_obj_set_style_shadow_color(panel, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_shadow_opa(panel, 170, 0);
+    lv_obj_set_style_shadow_opa(panel, 72, 0);
     lv_obj_set_style_shadow_ofs_y(panel, 10, 0);
     lv_obj_set_size(panel, 256, 240);
-    lv_obj_align(panel, LV_ALIGN_BOTTOM_RIGHT, -24, -92);
+    if (pond_active()) {
+        pond_panel(panel);
+        lv_obj_align(panel, LV_ALIGN_TOP_LEFT, pond_rail_edge() + 8, 10);
+    } else lv_obj_align(panel, LV_ALIGN_BOTTOM_RIGHT, -24, -92);
 
     lv_obj_t *prev = lv_obj_create(panel);
     base_obj(prev, ADL_SURFACE_2, 8, ADL_BORDER);
@@ -151,7 +155,7 @@ void cal_render(void) {
     lv_obj_remove_flag(prev, LV_OBJ_FLAG_EVENT_BUBBLE);
     lv_obj_add_event_cb(prev, cal_nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)(-1));
     lv_obj_t *pl = label(prev, "<", ADL_TEXT);
-    lv_obj_center(pl);
+    ui_center(pl);
 
     lv_obj_t *next = lv_obj_create(panel);
     base_obj(next, ADL_SURFACE_2, 8, ADL_BORDER);
@@ -162,7 +166,7 @@ void cal_render(void) {
     lv_obj_remove_flag(next, LV_OBJ_FLAG_EVENT_BUBBLE);
     lv_obj_add_event_cb(next, cal_nav_cb, LV_EVENT_CLICKED, (void *)(intptr_t)(1));
     lv_obj_t *nl = label(next, ">", ADL_TEXT);
-    lv_obj_center(nl);
+    ui_center(nl);
 
     char hm[24];
     int i = 0;
@@ -175,8 +179,9 @@ void cal_render(void) {
     hm[i++] = (char)('0' + (g_cal_y % 10));
     hm[i] = 0;
     lv_obj_t *title = label(panel, hm, ADL_TEXT);
-    lv_obj_set_style_text_font(title, adl_font(), 0);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 12);
+    lv_font_t *heading = ui_reader(UI_MEDIUM, LV_MIN(20, ui_unit(21)));
+    lv_obj_set_style_text_font(title, heading, 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, (40-heading->line_height)/2 + ui_optical_mid(heading));
 
     int cellw = 34, cellh = 27, gx = 8, gy = 66;
     for (int c = 0; c < 7; c++) {
@@ -215,6 +220,7 @@ void cal_render(void) {
 
 void clock_btn_cb(lv_event_t *e) {
     (void)e;
+    if (pond_active()) qc_close_panels();
     if (g_cal_overlay) { lv_obj_delete(g_cal_overlay); g_cal_overlay = 0; return; }
     cal_render();
 }

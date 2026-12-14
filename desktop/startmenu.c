@@ -1,4 +1,5 @@
 #include "dsk.h"
+#include "typography.h"
 
 
 /* ---------------------------------------------------------------- */
@@ -22,6 +23,7 @@ static int         s_sm_mw = 620;
 static int         s_sm_pad_x = 22;
 static int         s_sm_rec_w = 576;
 static int         s_sm_rec_h = 104;
+static int         s_sm_grid_h, s_sm_browse_h, s_sm_home_h, s_sm_chrome_h, s_sm_list_y;
 
 #define SM_PINNED_COLS 4
 #define SM_PINNED_ROWS 2
@@ -41,7 +43,7 @@ static int  sm_line_h(void);
 static int  sm_sub_line_h(void);
 static int  sm_row_h(int base);
 static void sm_open(int from_top);
-static void sm_close(void);
+static void sm_search_key_cb(lv_event_t *e);
 
 static uint32_t sm_col(uint32_t dark_hex, uint32_t theme_val) {
     return (adl_light() || adl_contrast()) ? theme_val : dark_hex;
@@ -80,17 +82,18 @@ static const char SVG_SM_GEAR_LIGHT[] =
     "<circle cx=\"12\" cy=\"12\" r=\"3.5\" fill=\"none\" stroke=\"#15181D\" stroke-width=\"1.9\"/>"
     "<path d=\"M12 3 L12 6 M12 18 L12 21 M3 12 L6 12 M18 12 L21 12 M5.6 5.6 L7.8 7.8 M16.2 16.2 L18.4 18.4 M5.6 18.4 L7.8 16.2 M16.2 7.8 L18.4 5.6\" fill=\"none\" stroke=\"#15181D\" stroke-width=\"2\" stroke-linecap=\"round\"/></svg>";
 
-static const char SVG_SM_POWER_LIGHT[] =
-    "<svg viewBox=\"0 0 24 24\">"
-    "<circle cx=\"12\" cy=\"13\" r=\"7\" fill=\"none\" stroke=\"#15181D\" stroke-width=\"2.2\"/>"
-    "<line x1=\"12\" y1=\"3\" x2=\"12\" y2=\"12\" stroke=\"#15181D\" stroke-width=\"2.2\"/></svg>";
-
 static int sm_font_px(int base_px, int min_px, int max_px) {
-    int px = dk_s(base_px);
+    int px = ui_unit(base_px);
     px = (px * adl_font_scale() + 50) / 100;
     if (px < min_px) px = min_px;
     if (px > max_px) px = max_px;
     return px;
+}
+
+/* Use the same scaling curve for both lines; on QHD the secondary
+ * caption must not grow past the title or the search field. */
+static lv_font_t *sm_primary_font(void) {
+    return adl_font_get(sm_font_px(17, 12, 32));
 }
 
 static lv_font_t *sm_sub_font(void) {
@@ -99,13 +102,11 @@ static lv_font_t *sm_sub_font(void) {
 }
 
 static lv_font_t *sm_tile_font(void) {
-    lv_font_t *f = adl_font_get(sm_font_px(13, 11, 22));
-    return f ? f : adl_font();
+    return adl_font_get(ui_unit(14));
 }
 
 static lv_font_t *sm_hdr_font(void) {
-    lv_font_t *f = adl_font_get(sm_font_px(15, 13, 24));
-    return f ? f : adl_font();
+    return ui_reader(UI_SEMIBOLD, ui_unit(21));
 }
 
 static int sm_font_lh(lv_font_t *f, int fallback) {
@@ -114,7 +115,7 @@ static int sm_font_lh(lv_font_t *f, int fallback) {
 }
 
 static int sm_line_h(void) {
-    return sm_font_lh(adl_font(), 18);
+    return sm_font_lh(sm_primary_font(), 18);
 }
 
 static int sm_sub_line_h(void) {
@@ -153,6 +154,7 @@ static void sm_style_pill_btn(lv_obj_t *b, uint32_t bg, uint32_t hov,
     lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_radius(b, radius, 0);
+    ui_key_focus(b, ADL_ACCENT);
     lv_obj_set_style_bg_color(b, lv_color_hex(bg), 0);
     lv_obj_set_style_bg_opa(b, (light_ui || bg == ADL_ACCENT) ? LV_OPA_COVER : 210, 0);
     lv_obj_set_style_bg_color(b, lv_color_hex(hov), LV_STATE_HOVERED);
@@ -174,7 +176,7 @@ static void sm_opa_anim_cb(void *var, int32_t value) {
     lv_obj_set_style_opa((lv_obj_t *)var, (lv_opa_t)value, 0);
 }
 
-static void sm_close(void) {
+void startmenu_close(void) {
     if (!g_start_menu) return;
     lv_anim_delete(g_start_menu, NULL);
     lv_obj_set_style_opa(g_start_menu, LV_OPA_COVER, 0);
@@ -182,8 +184,13 @@ static void sm_close(void) {
     if (s_sm_search) lv_textarea_set_text(s_sm_search, "");
     lv_obj_add_flag(g_start_menu, LV_OBJ_FLAG_HIDDEN);
     lv_indev_t *kp = lv_port_get_keypad();
-    if (kp && s_sm_group && lv_indev_get_group(kp) == s_sm_group)
+    if (kp && s_sm_group && lv_indev_get_group(kp) == s_sm_group) {
+        /* Enter may launch on key-down. Do not click the previous
+         * window's focused control when that same key is released. */
+        if (lv_indev_get_state(kp) == LV_INDEV_STATE_PRESSED) lv_indev_wait_release(kp);
+        lv_indev_reset(kp, 0);
         lv_indev_set_group(kp, s_sm_prev_group);
+    }
 }
 
 static void sm_open(int from_top) {
@@ -195,12 +202,10 @@ static void sm_open(int from_top) {
     int sw = g_asi->gfx->width();
     int sh = g_asi->gfx->height();
     int mw = lv_obj_get_width(g_start_menu);
-    int mh = lv_obj_get_height(g_start_menu);
     int target_x, target_y;
-    sm_calc_pos(sw, sh, mw, mh, from_top, &target_x, &target_y);
-
     lv_obj_remove_flag(g_start_menu, LV_OBJ_FLAG_HIDDEN);
     sm_refresh_recents();
+    sm_calc_pos(sw, sh, mw, lv_obj_get_height(g_start_menu), from_top, &target_x, &target_y);
     if (s_sm_search) {
         lv_textarea_set_text(s_sm_search, "");
         sm_rebuild_results("");
@@ -209,6 +214,8 @@ static void sm_open(int from_top) {
         if (kp && s_sm_group) {
             lv_group_remove_all_objs(s_sm_group);
             lv_group_add_obj(s_sm_group, s_sm_search);
+            for (int i = 0; i < s_sm_n; i++)
+                if (s_sm_tiles[i]) lv_group_add_obj(s_sm_group, s_sm_tiles[i]);
             lv_indev_set_group(kp, s_sm_group);
             lv_group_focus_obj(s_sm_search);
         }
@@ -230,8 +237,8 @@ static void sm_open(int from_top) {
     lv_anim_init(&a);
     lv_anim_set_var(&a, g_start_menu);
     lv_anim_set_values(&a, start_y, target_y);
-    lv_anim_set_duration(&a, 210);
-    lv_anim_set_path_cb(&a, lv_anim_path_overshoot);
+    lv_anim_set_duration(&a, 160);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
     lv_anim_set_exec_cb(&a, start_menu_anim_cb);
     lv_anim_start(&a);
 
@@ -248,14 +255,14 @@ static void sm_open(int from_top) {
 /* Asistan panelini acar (menuyu kapatir). */
 static void assistant_btn_cb(lv_event_t *e) {
     (void)e;
-    sm_close();
+    startmenu_close();
     assistant_toggle();
 }
 
 /* Kilitle dugmesi — oturum kilit ekranini acar. */
 static void lock_btn_cb(lv_event_t *e) {
     (void)e;
-    sm_close();
+    startmenu_close();
     arctian_shell_lock_screen();
 }
 
@@ -265,7 +272,7 @@ void toggle_start_menu_at(int from_top) {
     if (lv_obj_has_flag(g_start_menu, LV_OBJ_FLAG_HIDDEN) || s_sm_from_top != from_top)
         sm_open(from_top);
     else
-        sm_close();
+        startmenu_close();
 }
 
 void toggle_start_menu(void) {
@@ -281,16 +288,14 @@ void startmenu_search_live(const char *q) {
     int sw = g_asi->gfx->width();
     int sh = g_asi->gfx->height();
     int mw = lv_obj_get_width(g_start_menu);
-    int mh = lv_obj_get_height(g_start_menu);
     int target_x, target_y;
-    sm_calc_pos(sw, sh, mw, mh, 0, &target_x, &target_y);
-
     if (lv_obj_has_flag(g_start_menu, LV_OBJ_FLAG_HIDDEN) || s_sm_from_top != 0) {
         lv_anim_delete(g_start_menu, NULL);
         lv_obj_set_style_opa(g_start_menu, LV_OPA_COVER, 0);
         s_sm_from_top = 0;
         lv_obj_remove_flag(g_start_menu, LV_OBJ_FLAG_HIDDEN);
         sm_refresh_recents();
+        sm_calc_pos(sw, sh, mw, lv_obj_get_height(g_start_menu), 0, &target_x, &target_y);
         lv_obj_set_x(g_start_menu, target_x);
         lv_obj_set_y(g_start_menu, target_y);
         lv_obj_move_foreground(g_start_menu);
@@ -318,23 +323,44 @@ void start_btn_cb(lv_event_t *e) {
     toggle_start_menu_at(from_top);
 }
 
-static char sm_lower(char c) {
-    return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+/* Fold the precomposed Turkish letters only for launcher lookup. Other
+ * UTF-8 bytes retain their exact spelling, including non-Latin titles.
+ * Never normalize registry names, filesystem paths or account names. */
+static unsigned sm_key(const char **cursor) {
+    const unsigned char *p = (const unsigned char *)*cursor;
+    unsigned c = *p++;
+    if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    else if (c >= 0xc3 && c <= 0xc5) {
+        switch ((c << 8) | *p) {
+            case 0xc387: case 0xc3a7: c = 'c'; p++; break; /* Ç ç */
+            case 0xc49e: case 0xc49f: c = 'g'; p++; break; /* Ğ ğ */
+            case 0xc4b0: case 0xc4b1: c = 'i'; p++; break; /* İ ı */
+            case 0xc396: case 0xc3b6: c = 'o'; p++; break; /* Ö ö */
+            case 0xc59e: case 0xc59f: c = 's'; p++; break; /* Ş ş */
+            case 0xc39c: case 0xc3bc: c = 'u'; p++; break; /* Ü ü */
+        }
+    }
+    *cursor = (const char *)p;
+    return c;
 }
 
-static int sm_ci_has(const char *hay, const char *needle) {
+static int sm_match(const char *h, const char *n, int exact) {
+    while (*h && *n)
+        if (sm_key(&h) != sm_key(&n)) return 0;
+    return !*n && (!exact || !*h);
+}
+
+int sm_ci_has(const char *hay, const char *needle) {
     if (!hay || !needle || !*needle) return 0;
-    for (const char *p = hay; *p; p++) {
-        const char *h = p, *n = needle;
-        while (*h && *n && sm_lower(*h) == sm_lower(*n)) { h++; n++; }
-        if (!*n) return 1;
-    }
+    for (const char *p = hay; *p; p++)
+        if (((unsigned char)*p & 0xc0) != 0x80 && sm_match(p, needle, 0))
+            return 1;
     return 0;
 }
 
 static void sm_launch_idx(int idx) {
     if (idx < 0) return;
-    sm_close();
+    startmenu_close();
     open_registry_app(idx);
 }
 
@@ -369,6 +395,10 @@ static lv_obj_t *sm_result_row(lv_obj_t *parent, int idx, const arctian_app_t *a
     lv_obj_set_style_border_opa(r, LV_OPA_COVER, LV_STATE_PRESSED);
     lv_obj_add_flag(r, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(r, sm_result_cb, LV_EVENT_CLICKED, (void *)(intptr_t)idx);
+    ui_key_focus(r, ADL_ACCENT);
+    lv_obj_set_scroll_on_focus(r, true);
+    lv_obj_add_event_cb(r, sm_search_key_cb, LV_EVENT_KEY, 0);
+    if (s_sm_group) lv_group_add_obj(s_sm_group, r);
 
     int isz = dk_s(30);
     if (isz < 22) isz = 22;
@@ -380,16 +410,32 @@ static lv_obj_t *sm_result_row(lv_obj_t *parent, int idx, const arctian_app_t *a
     if (ty < 2) ty = 2;
 
     lv_obj_t *t = label(r, a->title, SM_TEXT);
+    lv_obj_set_style_text_font(t, sm_primary_font(), 0);
     lv_obj_set_size(t, text_w, lh + 1);
     lv_label_set_long_mode(t, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_pos(t, text_x, ty);
 
-    lv_obj_t *c = label(r, a->category[0] ? a->category : "Uygulama", SM_MUTED);
+    const char *category = s_eq(a->category, "Araclar") ? "Araçlar" :
+                           s_eq(a->category, "Ag") ? "Ağ" : a->category;
+    lv_obj_t *c = label(r, *category ? category : "Uygulama", SM_MUTED);
     lv_obj_set_style_text_font(c, sm_sub_font(), 0);
     lv_obj_set_size(c, text_w, slh + 1);
     lv_label_set_long_mode(c, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_pos(c, text_x, ty + lh + 2);
     return r;
+}
+
+/* Size a short list to its rows without detaching the menu from the
+ * dock (or top bar). Keep overflow scrollable at the original maximum. */
+static void sm_fit_results(int h) {
+    if (!s_sm_home_h || s_sm_from_top < 0) return;
+    int y, mh = s_sm_chrome_h + h;
+    lv_obj_set_height(s_sm_results, h);
+    lv_obj_set_height(g_start_menu, mh);
+    sm_calc_pos(g_asi->gfx->width(), g_asi->gfx->height(), s_sm_mw, mh,
+                s_sm_from_top, 0, &y);
+    lv_anim_delete(g_start_menu, start_menu_anim_cb);
+    lv_obj_set_y(g_start_menu, y);
 }
 
 static void sm_rebuild_results(const char *q) {
@@ -401,6 +447,7 @@ static void sm_rebuild_results(const char *q) {
         lv_obj_add_flag(s_sm_results, LV_OBJ_FLAG_HIDDEN);
         if (s_sm_all) lv_obj_add_flag(s_sm_all, LV_OBJ_FLAG_HIDDEN);
         if (s_sm_browse) lv_obj_remove_flag(s_sm_browse, LV_OBJ_FLAG_HIDDEN);
+        sm_fit_results(s_sm_home_h);
         return;
     }
 
@@ -419,12 +466,24 @@ static void sm_rebuild_results(const char *q) {
         rows++;
     }
 
+    lv_obj_scroll_to_y(s_sm_results, 0, LV_ANIM_OFF);
+    lv_obj_set_flex_align(s_sm_results, rows ? LV_FLEX_ALIGN_START : LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
     if (rows == 0) {
-        lv_obj_t *l = label(s_sm_results, "Sonuç bulunamadı", SM_MUTED);
+        lv_obj_t *l = label(s_sm_results, "Eşleşen uygulama yok", SM_TEXT);
+        lv_obj_set_style_text_font(l, sm_hdr_font(), 0);
         lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_width(l, LV_PCT(100));
-        lv_obj_set_style_pad_top(l, dk_s(28), 0);
+        l = label(s_sm_results, "Uygulama adını veya kategorisini arayın.", SM_MUTED);
+        lv_obj_set_style_text_font(l, sm_sub_font(), 0);
+        lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_width(l, LV_PCT(100));
     }
+    int gap = lv_obj_get_style_pad_row(s_sm_results, 0);
+    int h = rows ? rows * sm_row_h(52) + (rows - 1) * gap :
+            lv_font_get_line_height(sm_hdr_font()) + sm_sub_line_h() + 3 * gap;
+    h += lv_obj_get_style_pad_top(s_sm_results, 0) + lv_obj_get_style_pad_bottom(s_sm_results, 0);
+    sm_fit_results(LV_MIN(h, s_sm_browse_h));
 }
 
 static const char *sm_cat_key(int i) {
@@ -446,7 +505,7 @@ static void sm_all_style_tabs(void) {
             act ? LV_OPA_COVER : ((adl_light() || adl_contrast()) ? LV_OPA_60 : 18), 0);
         if (s_sm_tab_lbls[i]) {
             lv_obj_set_style_text_color(s_sm_tab_lbls[i],
-                lv_color_hex(act ? 0xFFFFFFu : SM_MUTED), 0);
+                lv_color_hex(act ? ui_ink(ADL_ACCENT) : SM_MUTED), 0);
         }
     }
 }
@@ -459,15 +518,8 @@ static void sm_all_rebuild(void) {
     for (int i = 0; i < app_total(); i++) {
         const arctian_app_t *a = app_get(i);
         if (!a || (a->flags & ARCTIAN_APP_NO_DESKTOP)) continue;
-        if (key[0]) {
-            if (s_sm_cat == 5) {
-                if (!sm_ci_has(a->category, "Mağaza") &&
-                    !sm_ci_has(a->category, "Magaza"))
-                    continue;
-            } else if (!sm_ci_has(a->category, key)) {
-                continue;
-            }
-        }
+        /* Exact category: folded "Ağ" must not select "Mağaza". */
+        if (key[0] && !sm_match(a->category, key, 1)) continue;
         sm_result_row(s_sm_all_list, i, a);
         /* Sag tik menusu icin satir -> uygulama eslesmesi */
         if (s_sm_all_rown < SM_ALL_MAX) s_sm_all_idx[s_sm_all_rown++] = i;
@@ -525,12 +577,12 @@ static void sm_search_ready_cb(lv_event_t *e) {
 static void sm_search_key_cb(lv_event_t *e) {
     lv_event_code_t code = lv_event_get_code(e);
     if (code == LV_EVENT_CANCEL) {
-        sm_close();
+        startmenu_close();
         return;
     }
     if (code == LV_EVENT_KEY) {
         uint32_t k = lv_event_get_key(e);
-        if (k == LV_KEY_ESC) sm_close();
+        if (k == LV_KEY_ESC) startmenu_close();
     }
 }
 
@@ -546,7 +598,7 @@ void startmenu_filter(const char *q) {
 
 void sm_item_cb(lv_event_t *e) {
     const char *title = (const char *)lv_event_get_user_data(e);
-    sm_close();
+    startmenu_close();
     open_app(title);
 }
 
@@ -578,41 +630,15 @@ void sm_pinned(lv_obj_t *parent, int x, int y, int w, int h,
                const char *text, lv_event_cb_t cb, const void *ud) {
     lv_obj_t *t = sm_card(parent, x, y, w, h, dk_s(13));
 
-    int icon_sz = dk_s(32);
-    if (icon_sz < 24) icon_sz = 24;
-    int icon_y = dk_s(12);
-
-    /* Sabit 32x32 (olcekli) ust ikon konteyneri: etiket asla yukari tasamaz */
-    lv_obj_t *ic_box = lv_obj_create(t);
-    lv_obj_remove_style_all(ic_box);
-    lv_obj_remove_flag(ic_box, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_size(ic_box, icon_sz, icon_sz);
-    lv_obj_align(ic_box, LV_ALIGN_TOP_MID, 0, icon_y);
-
-    lv_obj_t *ic = app ? make_app_icon(ic_box, app, icon_sz)
-                       : make_icon(ic_box, svg ? svg : "", icon_sz);
-    if (ic) {
-        lv_obj_remove_flag(ic, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_center(ic);
-    }
-
-    lv_font_t *tf = sm_tile_font();
-    int tlh = sm_font_lh(tf, 16);
-    int lbl_y = icon_y + icon_sz + dk_s(8);
-    int lbl_w = w - dk_s(12);
-    if (lbl_w < 36) lbl_w = w - 6;
-    int max_2lines = 2 * tlh + 2;
-    int lbl_h = h - lbl_y - dk_s(4);
-    if (lbl_h > max_2lines) lbl_h = max_2lines;
-    if (lbl_h < tlh) lbl_h = tlh;
-
+    int icon_sz = ui_unit(UI_ICON);
+    int pad = ui_unit(UI_GAP);
+    lv_obj_t *ic = app ? make_app_icon(t, app, icon_sz)
+                       : make_icon(t, svg ? svg : "", icon_sz);
+    ui_tile_icon(ic, icon_sz, pad, true);
     lv_obj_t *l = label(t, text, SM_TEXT);
-    lv_obj_set_style_text_font(l, tf, 0);
-    lv_obj_set_size(l, lbl_w, lbl_h);
-    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_align(l, LV_ALIGN_TOP_MID, 0, lbl_y);
-
+    ui_caption(l, sm_tile_font(), w - 2 * pad, icon_sz + 2 * pad, LV_TEXT_ALIGN_CENTER);
+    ui_key_focus(t, ADL_ACCENT);
+    lv_obj_add_event_cb(t, sm_search_key_cb, LV_EVENT_KEY, 0);
     lv_obj_add_event_cb(t, cb, LV_EVENT_CLICKED, (void *)ud);
     if (app && s_sm_n < SM_TILE_MAX) {
         s_sm_tiles[s_sm_n] = t;
@@ -641,6 +667,7 @@ void sm_rec(lv_obj_t *parent, int x, int y, int w,
     if (ty < 2) ty = 2;
 
     lv_obj_t *l = label(r, name, SM_TEXT);
+    lv_obj_set_style_text_font(l, sm_primary_font(), 0);
     lv_obj_set_size(l, text_w, lh + 1);
     lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_pos(l, text_x, ty);
@@ -655,7 +682,9 @@ void sm_rec(lv_obj_t *parent, int x, int y, int w,
 lv_obj_t *sm_header(lv_obj_t *parent, int x, int y, const char *text) {
     lv_obj_t *l = label(parent, text, SM_TEXT);
     lv_obj_set_style_text_font(l, sm_hdr_font(), 0);
-    lv_obj_set_pos(l, x, y);
+    int line = lv_font_get_line_height(sm_hdr_font());
+    int row = LV_MAX(dk_s(26), line + ui_unit(4));
+    lv_obj_set_pos(l, x, y + (row-line)/2 + ui_optical_mid(sm_hdr_font()));
     return l;
 }
 
@@ -672,7 +701,7 @@ static void sm_search_focus_cb(lv_event_t *e) {
 
 void sm_search_bar(lv_obj_t *parent, int mw) {
     int pad_x = s_sm_pad_x;
-    int sh = dk_s(40);
+    int sh = ui_unit(42);
     int min_sh = sm_line_h() + 10;
     if (sh < min_sh) sh = min_sh;
     int light_ui = adl_light() || adl_contrast();
@@ -690,10 +719,21 @@ void sm_search_bar(lv_obj_t *parent, int mw) {
     lv_obj_set_pos(search, pad_x, dk_s(16));
     lv_obj_remove_flag(search, LV_OBJ_FLAG_SCROLLABLE);
 
-    int isz = dk_s(18);
-    if (isz < 14) isz = 14;
+    int isz = ui_unit(UI_SYMBOL);
     lv_obj_t *sic = make_icon(search, SVG_DK_SEARCH, isz);
-    lv_obj_align(sic, LV_ALIGN_LEFT_MID, dk_s(14), 0);
+    int inset = ui_unit(UI_INSET);
+    lv_obj_align(sic, LV_ALIGN_LEFT_MID, inset, 0);
+    lv_font_t *sub = sm_sub_font();
+    int key_w = ui_text_width(sub, "Esc") + inset;
+    lv_obj_t *esc = label(search, "Esc", SM_MUTED);
+    lv_obj_set_style_text_font(esc, sub, 0);
+    lv_obj_set_style_text_align(esc, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_pad_ver(esc, ui_unit(3), 0);
+    lv_obj_set_style_radius(esc, ui_unit(6), 0);
+    lv_obj_set_style_bg_color(esc, lv_color_hex(SM_CARD_HOV), 0);
+    lv_obj_set_style_bg_opa(esc, LV_OPA_COVER, 0);
+    lv_obj_set_width(esc, key_w);
+    lv_obj_align(esc, LV_ALIGN_RIGHT_MID, -inset, 0);
 
     lv_obj_t *ta = lv_textarea_create(search);
     lv_obj_remove_style_all(ta);
@@ -704,11 +744,13 @@ void sm_search_bar(lv_obj_t *parent, int mw) {
     lv_obj_set_style_border_width(ta, 0, 0);
     lv_obj_set_style_text_color(ta, lv_color_hex(SM_TEXT), 0);
     lv_obj_set_style_text_color(ta, lv_color_hex(SM_MUTED), LV_PART_TEXTAREA_PLACEHOLDER);
-    lv_obj_set_style_text_font(ta, adl_font(), 0);
+    lv_obj_set_style_text_font(ta, sm_primary_font(), 0);
+    lv_obj_set_style_text_font(ta, sm_primary_font(), LV_PART_TEXTAREA_PLACEHOLDER);
     lv_obj_set_style_pad_all(ta, 0, 0);
     lv_obj_set_height(ta, LV_SIZE_CONTENT);
-    lv_obj_set_width(ta, mw - 2 * pad_x - dk_s(52));
-    lv_obj_align(ta, LV_ALIGN_LEFT_MID, dk_s(40), 0);
+    int start = inset + isz + ui_unit(UI_GAP);
+    lv_obj_set_width(ta, mw - 2 * pad_x - start - key_w - 2 * inset);
+    lv_obj_align(ta, LV_ALIGN_LEFT_MID, start, ui_optical_mid(sm_primary_font()));
     lv_obj_add_event_cb(ta, sm_search_cb, LV_EVENT_VALUE_CHANGED, 0);
     lv_obj_add_event_cb(ta, sm_search_ready_cb, LV_EVENT_READY, 0);
     lv_obj_add_event_cb(ta, sm_search_focus_cb, LV_EVENT_FOCUSED, 0);
@@ -731,7 +773,7 @@ static int sm_rec_skip_name(const char *nm) {
 static void sm_rec_click_cb(lv_event_t *e) {
     int slot = (int)(intptr_t)lv_event_get_user_data(e);
     if (slot < 0 || slot >= SM_REC_MAX || !s_sm_rec_paths[slot][0]) return;
-    sm_close();
+    startmenu_close();
     arctian_shell_open_file(s_sm_rec_paths[slot]);
 }
 
@@ -789,10 +831,15 @@ static void sm_refresh_recents(void) {
         }
     }
 
-    if (found == 0) {
-        sm_rec(s_sm_rec_box, 0, 0, box_w, SVG_FILE,
-               "Henüz belge yok", "Belgeler veya İndirilenler boş");
-    }
+    /* An empty disk has no file section. Keep room for the pinned
+     * grid and restore that height when a search is cleared. */
+    int h = s_sm_home_h = found ? s_sm_browse_h : s_sm_grid_h;
+    lv_obj_set_height(s_sm_browse, h);
+    lv_obj_set_height(s_sm_results, h);
+    lv_obj_set_height(s_sm_all, h);
+    lv_obj_set_height(s_sm_all_list, h - s_sm_list_y);
+    lv_obj_set_height(g_start_menu, h + s_sm_chrome_h);
+    lv_obj_update_layout(g_start_menu);
 }
 
 /* ---------------- Baslat menusu ---------------- */
@@ -809,7 +856,7 @@ void build_start_menu(lv_obj_t *scr) {
     int hdr_lh = sm_font_lh(sm_hdr_font(), 20);
 
     int search_y = dk_s(16);
-    int search_h = dk_s(40);
+    int search_h = ui_unit(42);
     if (search_h < lh + 10) search_h = lh + 10;
     int by = search_y + search_h + dk_s(14);
 
@@ -821,15 +868,9 @@ void build_start_menu(lv_obj_t *scr) {
     if (hdr_h < hdr_lh + 4) hdr_h = hdr_lh + 4;
     int grid_y = hdr_h + dk_s(8);
 
-    /* 4x2 sabitlenmis karo geometrisi: ikon ile 2 satirlik etiket asla cakismaz */
-    int icon_sz = dk_s(32);
-    if (icon_sz < 24) icon_sz = 24;
-    int icon_y = dk_s(12);
-    int tlh = sm_font_lh(sm_tile_font(), 16);
-    int lbl_y = icon_y + icon_sz + dk_s(8);
-    int min_th = lbl_y + 2 * tlh + 2 + dk_s(4);
-    int th = dk_s(88);
-    if (th < min_th) th = min_th;
+    /* One icon track plus a measured two-line block, even for short names. */
+    int tlh = lv_font_get_line_height(sm_tile_font());
+    int th = ui_unit(UI_ICON) + 3 * ui_unit(UI_GAP) + 2 * tlh + (tlh + 7) / 12 + 2;
 
     int tgap_x = dk_s(10);
     int tgap_y = dk_s(10);
@@ -837,12 +878,13 @@ void build_start_menu(lv_obj_t *scr) {
     int min_bh = grid_y + SM_PINNED_ROWS * th + tgap_y +
                  dk_s(10) + 1 + dk_s(10) + hdr_h + dk_s(6) + rec_rh + dk_s(6);
 
-    int mw = dk_s(620);
-    int mh = dk_s(520);
-    if (mh < by + min_bh + footer_h) mh = by + min_bh + footer_h;
+    int mw = dk_s(672);
+    /* Space for at most two actual recent-document rows. */
+    int min_h = by + min_bh + footer_h;
+    int mh = LV_CLAMP(min_h, dk_s(550), min_h + rec_rh + dk_s(8));
 
-    int max_w = sw - 40;
-    int max_h = sh - 120;
+    int max_w = sw - 2 * pad_x;
+    int max_h = sh - TB_BH - TB_Y_OFF - ui_unit(32);
     if (max_w < 280) max_w = sw;
     if (max_h < 280) max_h = sh;
     if (mw > max_w) mw = max_w;
@@ -903,8 +945,7 @@ void build_start_menu(lv_obj_t *scr) {
     lv_obj_add_flag(s_sm_all, LV_OBJ_FLAG_HIDDEN);
 
     sm_header(s_sm_all, pad_x, 0, "Tüm Uygulamalar");
-    int pill_h = slh + dk_s(8);
-    if (pill_h < dk_s(26)) pill_h = dk_s(26);
+    int pill_h = hdr_h;
     lv_obj_t *backb = lv_obj_create(s_sm_all);
     sm_style_pill_btn(backb, SM_CARD, SM_CARD_HOV, SM_BORDER, dk_s(8));
     lv_obj_set_size(backb, LV_SIZE_CONTENT, pill_h);
@@ -913,7 +954,7 @@ void build_start_menu(lv_obj_t *scr) {
     lv_obj_align(backb, LV_ALIGN_TOP_RIGHT, -pad_x, 0);
     lv_obj_t *backl = label(backb, "< Geri", SM_TEXT);
     lv_obj_set_style_text_font(backl, sm_sub_font(), 0);
-    lv_obj_center(backl);
+    ui_center(backl);
     lv_obj_add_event_cb(backb, sm_all_back_cb, LV_EVENT_CLICKED, 0);
 
     static const char *tabn[6] = { "Tümü", "Araçlar", "Ağ", "Medya", "Sistem", "Mağaza" };
@@ -928,9 +969,9 @@ void build_start_menu(lv_obj_t *scr) {
                           i == 0 ? ADL_ACCENT : SM_BORDER, dk_s(8));
         lv_obj_set_size(b, tabw, tab_h);
         lv_obj_set_pos(b, pad_x + i * (tabw + tab_gap), tab_y);
-        lv_obj_t *l = label(b, tabn[i], i == 0 ? 0xFFFFFFu : SM_MUTED);
+        lv_obj_t *l = label(b, tabn[i], i == 0 ? ui_ink(ADL_ACCENT) : SM_MUTED);
         lv_obj_set_style_text_font(l, sm_sub_font(), 0);
-        lv_obj_center(l);
+        ui_center(l);
         lv_obj_add_event_cb(b, sm_all_cat_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
         s_sm_tabs[i] = b;
         s_sm_tab_lbls[i] = l;
@@ -949,7 +990,7 @@ void build_start_menu(lv_obj_t *scr) {
     s_sm_cat = 0;
 
     /* Sabitlenmis baslik + "Tum uygulamalar  >" hap dugmesi */
-    sm_header(s_sm_browse, pad_x, dk_s(2), "Sabitlenmiş");
+    sm_header(s_sm_browse, pad_x, 0, "Sabitlenmiş");
 
     lv_obj_t *allb = lv_obj_create(s_sm_browse);
     sm_style_pill_btn(allb, SM_CARD, SM_CARD_HOV, SM_BORDER, dk_s(10));
@@ -959,7 +1000,7 @@ void build_start_menu(lv_obj_t *scr) {
     lv_obj_align(allb, LV_ALIGN_TOP_RIGHT, -pad_x, 0);
     lv_obj_t *alll = label(allb, "Tüm uygulamalar  >", SM_TEXT);
     lv_obj_set_style_text_font(alll, sm_sub_font(), 0);
-    lv_obj_center(alll);
+    ui_center(alll);
     lv_obj_add_event_cb(allb, sm_all_open_cb, LV_EVENT_CLICKED, 0);
 
     /* 4x2 Sabitlenmis uygulamalar izgarasi */
@@ -992,7 +1033,7 @@ void build_start_menu(lv_obj_t *scr) {
             int col = i % SM_PINNED_COLS, row = i / SM_PINNED_COLS;
             sm_pinned(s_sm_browse, pad_x + col * (tw + tgap_x),
                       grid_y + row * (th + tgap_y),
-                      tw, th, a, 0, a->title, reg_tile_cb, (void *)(intptr_t)ai);
+                      tw, th, a, 0, a->title, sm_result_cb, (void *)(intptr_t)ai);
         }
     } else {
         static const char *pinned_svg[SM_PINNED_MAX] = {
@@ -1004,7 +1045,7 @@ void build_start_menu(lv_obj_t *scr) {
             "Medya Oynatıcı", "Not Defteri", "Belgeler", "Hakkında"
         };
         static const char *pinned_full[SM_PINNED_MAX] = {
-            "Terminal", "Dosya Yöneticisi", "Tarayici", "Ayarlar",
+            "Terminal", "Dosya Yöneticisi", "Tarayıcı", "Ayarlar",
             "Medya Oynatıcı", "Not Defteri", "Dosya Yöneticisi", "Ayarlar"
         };
         for (int i = 0; i < SM_PINNED_MAX; i++) {
@@ -1027,13 +1068,17 @@ void build_start_menu(lv_obj_t *scr) {
 
     /* "Onerilen" (2 sutunlu son kullanilanlar) */
     int rec_hy = div_y + 1 + dk_s(10);
-    sm_header(s_sm_browse, pad_x, rec_hy, "Önerilen");
+    sm_header(s_sm_browse, pad_x, rec_hy, "Dosyalar");
     int rec_y = rec_hy + hdr_h + dk_s(4);
     int rec_bh = bh - rec_y - dk_s(4);
     if (rec_bh < rec_rh) rec_bh = rec_rh;
 
     s_sm_rec_w = mw - 2 * pad_x;
     s_sm_rec_h = rec_bh;
+    s_sm_grid_h = LV_MIN(bh, div_y);
+    s_sm_browse_h = bh;
+    s_sm_chrome_h = by + footer_h;
+    s_sm_list_y = list_y;
     s_sm_rec_box = lv_obj_create(s_sm_browse);
     lv_obj_remove_style_all(s_sm_rec_box);
     lv_obj_remove_flag(s_sm_rec_box, LV_OBJ_FLAG_SCROLLABLE);
@@ -1052,7 +1097,7 @@ void build_start_menu(lv_obj_t *scr) {
     lv_obj_set_style_border_color(footer, lv_color_hex(SM_FOOTER_TOP), 0);
     lv_obj_set_style_border_opa(footer, light_ui_shell ? 120 : 24, 0);
     lv_obj_set_size(footer, mw, footer_h);
-    lv_obj_set_pos(footer, 0, mh - footer_h);
+    lv_obj_align(footer, LV_ALIGN_BOTTOM_MID, 0, 0);
 
     /* Sol: kullanici profili rozeti + kullanici adi + "Yerel hesap" */
     int av_sz = dk_s(34);
@@ -1069,11 +1114,13 @@ void build_start_menu(lv_obj_t *scr) {
 
     const char *g_un = arctian_auth_current();
     const char *uname = (g_un && g_un[0]) ? g_un : "test";
-    char g_ini = uname[0];
-    if (g_ini >= 'a' && g_ini <= 'z') g_ini = (char)(g_ini - 32);
-    char g_ini_s[2] = { g_ini, 0 };
-    lv_obj_t *ai = label(av, g_ini_s, 0xFFFFFF);
-    lv_obj_center(ai);
+    char initial[5] = { uname[0], 0 };
+    for (int i = 1; i < 4 && ((unsigned char)uname[i] & 0xC0) == 0x80; i++)
+        initial[i] = uname[i];
+    if (initial[0] >= 'a' && initial[0] <= 'z') initial[0] -= 'a' - 'A';
+    lv_obj_t *ai = label(av, initial, ui_ink(ADL_ACCENT));
+    lv_obj_set_style_text_font(ai, sm_primary_font(), 0);
+    ui_center(ai);
 
     int u_x = pad_x + av_sz + dk_s(10);
     int u_block = lh + slh + 1;
@@ -1081,31 +1128,34 @@ void build_start_menu(lv_obj_t *scr) {
     if (uy < 2) uy = 2;
 
     lv_obj_t *ul = label(footer, uname, SM_TEXT);
+    lv_obj_set_style_text_font(ul, sm_primary_font(), 0);
     lv_obj_set_pos(ul, u_x, uy);
     lv_obj_t *us = label(footer, "Yerel hesap", SM_MUTED);
     lv_obj_set_style_text_font(us, sm_sub_font(), 0);
     lv_obj_set_pos(us, u_x, uy + lh + 1);
 
-    /* Sag: Asistan (AI), Ayarlar, Kilitle, Guc hap dugmeleri */
-    int bsz = dk_s(36);
-    if (bsz < 28) bsz = 28;
-    int bgap = dk_s(8);
+    /* Sağ: Asistan, Ayarlar, Kilitle, Güç */
+    int bsz = ui_unit(36);
+    int bgap = ui_unit(UI_GAP);
+    int assistant_w = ui_text_width(sm_sub_font(), "Asistan") + 3 * bgap;
+    int available = mw - pad_x - 3 * (bsz + bgap) - assistant_w - bgap - u_x;
+    lv_obj_set_size(ul, available, lh);
+    lv_label_set_long_mode(ul, LV_LABEL_LONG_MODE_DOTS);
     int br = dk_s(10);
-    int isz_f = dk_s(18);
-    if (isz_f < 14) isz_f = 14;
+    int isz_f = ui_unit(UI_SYMBOL);
 
     int light_ui = adl_light();
     const char *gear_svg  = light_ui ? SVG_SM_GEAR_LIGHT  : SVG_SM_GEAR_DARK;
     const char *lock_svg  = light_ui ? SVG_SM_LOCK_LIGHT  : SVG_SM_LOCK_DARK;
-    const char *power_svg = light_ui ? SVG_SM_POWER_LIGHT : SVG_POWER;
+    const char *power_svg = light_ui ? SVG_POWER_LIGHT : SVG_POWER;
 
     lv_obj_t *ap = lv_obj_create(footer);
-    sm_style_pill_btn(ap, ADL_ACCENT, ADL_ACCENT_2, ADL_ACCENT, br);
-    lv_obj_set_size(ap, bsz, bsz);
+    sm_style_pill_btn(ap, SM_CARD, SM_CARD_HOV, SM_BORDER, br);
+    lv_obj_set_size(ap, assistant_w, bsz);
     lv_obj_align(ap, LV_ALIGN_RIGHT_MID, -(pad_x + 3 * (bsz + bgap)), 0);
-    lv_obj_t *ail = label(ap, "AI", 0xFFFFFF);
+    lv_obj_t *ail = label(ap, "Asistan", SM_TEXT);
     lv_obj_set_style_text_font(ail, sm_sub_font(), 0);
-    lv_obj_center(ail);
+    ui_center(ail);
     lv_obj_add_event_cb(ap, assistant_btn_cb, LV_EVENT_CLICKED, 0);
 
     lv_obj_t *sb = lv_obj_create(footer);

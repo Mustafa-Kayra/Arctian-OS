@@ -1,4 +1,5 @@
 #include "dsk.h"
+#include "typography.h"
 #include "dpi.h"
 #include "imgdec.h"
 
@@ -81,13 +82,26 @@ void icon_build(int i) {
     lv_obj_t *ic = d->app ? make_app_icon(c, d->app, ic_s(88)) : make_icon(c, d->svg, ic_s(88));
     lv_obj_align(ic, LV_ALIGN_TOP_MID, 0, ic_s(14));
 
-    lv_obj_t *lab = label(c, d->name, ADL_TEXT);
-    lv_font_t *df = adl_font_get(ic_s(22));
-    lv_obj_set_style_text_font(lab, df ? df : adl_font(), 0);
-    lv_obj_set_width(lab, ICON_W - ic_s(4));
+    /* Wallpaper luminance is unconstrained, including user backgrounds. */
+    lv_obj_t *lab = label(c, d->name, 0xFFFFFF);
+    lv_font_t *df = adl_font_get(LV_MAX(ui_unit(14), ic_s(20)));
+    int pad = ui_unit(5);
+    int line = lv_font_get_line_height(df);
+    int limit = ICON_W - ic_s(8) - 2 * (pad + ic_s(1));
+    int width = LV_MIN(ui_text_width(df, d->name) + 2*pad, limit);
+    lv_point_t size;
+    lv_text_get_size(&size, d->name, df, 0, 0, width-2*pad, LV_TEXT_FLAG_NONE);
+    lv_obj_set_style_text_font(lab, df, 0);
     lv_obj_set_style_text_align(lab, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(lab, LV_LABEL_LONG_DOT);
-    lv_obj_align(lab, LV_ALIGN_BOTTOM_MID, 0, -ic_s(6));
+    lv_obj_set_style_text_line_space(lab, 0, 0);
+    lv_obj_set_style_bg_color(lab, lv_color_hex(0x0B101A), 0);
+    lv_obj_set_style_bg_opa(lab, adl_contrast() ? 255 : 164, 0);
+    lv_obj_set_style_radius(lab, ui_unit(6), 0);
+    lv_obj_set_style_pad_hor(lab, pad, 0);
+    lv_obj_set_style_pad_ver(lab, pad/2, 0);
+    lv_obj_set_size(lab, width, LV_MIN(2*line, size.y) + 2*(pad/2));
+    lv_label_set_long_mode(lab, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_align(lab, LV_ALIGN_TOP_MID, 0, ic_s(102) + pad);
 
     d->cell = c;
     icon_set_sel(i, 0);
@@ -284,6 +298,7 @@ void open_with_dialog(int idx) {
     lv_obj_set_style_shadow_color(panel, lv_color_hex(0), 0);
     lv_obj_set_style_shadow_opa(panel, 170, 0);
     lv_obj_set_size(panel, 420, ph);
+    pond_panel(panel);
     lv_obj_align(panel, LV_ALIGN_CENTER, 0, 0);
 
     lv_obj_t *tt = label(panel, isfile ? "Hangisi ile acmak istersin?" : "Birlikte ac", ADL_TEXT);
@@ -453,6 +468,7 @@ void open_context_menu(int x, int y, int idx) {
     lv_obj_set_size(m, mw, mh);
     lv_obj_set_pos(m, x, y);
     lv_obj_move_foreground(m);
+    pond_panel(m);
     g_context_menu = m;
     g_modal = 1;
 
@@ -737,6 +753,15 @@ void poll_icons(void) {
     int b = g_asi->input->mouse_buttons();
     int left = b & 1, right = (b >> 1) & 1;
     int over = point_over_ui(mx, my);
+    if (pond_active()) {
+        if (g_context_menu && ((left && !ic_pl) || (right && !ic_pr)) &&
+            !rect_at(g_context_menu, mx, my)) menu_close();
+        else if (!over && !pond_launcher_open() && !pond_over_rail() && right && !ic_pr)
+            open_context_menu(mx, my, -1);
+        ic_pl = left;
+        ic_pr = right;
+        return;
+    }
 
     if (!over) {
         if (left && !ic_pl) {

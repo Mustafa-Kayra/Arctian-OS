@@ -1,14 +1,18 @@
 #include "app.h"
+#include "pond_notice.h"
 #include "dsk.h"
+#include "typography.h"
 #include "adl_wolf.h"
 #include "lv_port.h"
 #include "svg.h"
 #include <stdint.h>
+#include <string.h>
 
 #define S_NAV_W   220
 #define S_POOL    64
 #define S_DIAG_PAGE 7
-#define S_NPAGES   (S_DIAG_PAGE + 1)
+#define S_PERSON_PAGE 8
+#define S_NPAGES   (S_PERSON_PAGE + 1)
 
 static asi_t    *s_asi;
 static lv_obj_t *g_win;
@@ -75,7 +79,7 @@ static int         s_scan_has_threat = 0;
 
 static const char *const g_nav_labels[S_NPAGES] = {
     "Görünüm", "Ağ ve internet", "Bildirimler", "Gizlilik ve güvenlik",
-    "Güncelleme", "Hakkında", "Hesaplar", "Sistem Tanılama"
+    "Güncelleme", "Hakkında", "Hesaplar", "Sistem Tanılama", "Kişiselleştirme"
 };
 
 static const char *const g_nav_icons[S_NPAGES] = {
@@ -87,6 +91,7 @@ static const char *const g_nav_icons[S_NPAGES] = {
     "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#94A3B8\" stroke-width=\"1.8\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 11v5M12 8h.01\"/></svg>",
     "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#94A3B8\" stroke-width=\"1.8\"><circle cx=\"12\" cy=\"8\" r=\"4\"/><path d=\"M4 20a8 8 0 0 1 16 0\"/></svg>",
     "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#94A3B8\" stroke-width=\"1.8\"><rect x=\"2\" y=\"4\" width=\"20\" height=\"14\" rx=\"2\"/><path d=\"M5 11h3l2-4 4 8 2-4h3M9 21h6M12 18v3\"/></svg>",
+    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#94A3B8\" stroke-width=\"1.8\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"15\" rx=\"3\"/><path d=\"M9 4v15M3 10h6\"/></svg>",
 };
 
 static const char *const g_hdr_icons[S_NPAGES + 1] = {
@@ -98,6 +103,7 @@ static const char *const g_hdr_icons[S_NPAGES + 1] = {
     "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#60A5FA\" stroke-width=\"1.9\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 11v5M12 8h.01\"/></svg>",
     "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#60A5FA\" stroke-width=\"1.9\"><circle cx=\"12\" cy=\"8\" r=\"4\"/><path d=\"M4 20a8 8 0 0 1 16 0\"/></svg>",
     "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#60A5FA\" stroke-width=\"1.9\"><rect x=\"2\" y=\"4\" width=\"20\" height=\"14\" rx=\"2\"/><path d=\"M5 11h3l2-4 4 8 2-4h3M9 21h6M12 18v3\"/></svg>",
+    "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#60A5FA\" stroke-width=\"1.8\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"15\" rx=\"3\"/><path d=\"M9 4v15M3 10h6\"/></svg>",
     "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#60A5FA\" stroke-width=\"2\"><circle cx=\"11\" cy=\"11\" r=\"7\"/><path d=\"M20 20l-4-4\"/></svg>",
 };
 
@@ -264,11 +270,12 @@ static lv_obj_t *sbutton(lv_obj_t *parent, const char *txt, uint32_t bg, uint32_
     lv_obj_set_style_shadow_width(b, 0, 0);
     lv_obj_set_style_bg_opa(b, 220, LV_STATE_HOVERED);
     lv_obj_set_style_bg_opa(b, 190, LV_STATE_PRESSED);
+    ui_key_focus(b, ADL_TEXT);
     lv_obj_t *l = lv_label_create(b);
     lv_label_set_text(l, txt);
     lv_obj_set_style_text_color(l, lv_color_hex(fg), 0);
     if (f12) lv_obj_set_style_text_font(l, f12, 0);
-    lv_obj_center(l);
+    ui_center(l);
     return b;
 }
 
@@ -393,7 +400,7 @@ static void s_phead(int icon_idx, const char *crumb, const char *title, const ch
     lv_obj_t *t = lv_label_create(col);
     lv_label_set_text(t, title);
     lv_obj_set_style_text_color(t, lv_color_hex(ADL_TEXT), 0);
-    if (f22) lv_obj_set_style_text_font(t, f22, 0);
+    lv_obj_set_style_text_font(t, ui_reader(UI_SEMIBOLD, ui_unit(26)), 0);
 
     if (subtitle && subtitle[0]) {
         lv_obj_t *s = lv_label_create(col);
@@ -743,6 +750,31 @@ static void s_wall_reset_cb(lv_event_t *e) {
     (void)e;
     if (arctian_store && arctian_store->set_wallpaper) arctian_store->set_wallpaper("");
     s_page(0);
+}
+
+/* The driver may reject a mode or apply a different one. Read back what
+ * actually changed, not the last button clicked, and unbind with its row. */
+static void s_mode_sync(lv_obj_t *b) {
+    int i = (int)(intptr_t)lv_obj_get_user_data(b);
+    int active = arctian_settings && arctian_settings->resolution_current &&
+                 arctian_settings->resolution_current() == i;
+    lv_obj_t *name = lv_obj_get_child(lv_obj_get_parent(b), 0);
+    lv_obj_t *label = lv_obj_get_child(b, 0);
+    lv_obj_set_clickable(b, !active);
+    lv_obj_set_style_border_width(b, active ? 1 : 0, 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(active ? s_col_btn_sec() : s_col_acc()), 0);
+    lv_obj_set_style_text_color(name, lv_color_hex(active ? s_col_acc() : ADL_TEXT), 0);
+    lv_obj_set_style_text_color(label, lv_color_hex(active ? ADL_TEXT : ui_ink(s_col_acc())), 0);
+    lv_label_set_text(label, active ? "Aktif" : "Uygula");
+}
+
+static void s_mode_changed(lv_event_t *e) {
+    s_mode_sync(lv_event_get_user_data(e));
+}
+
+static void s_mode_unbind(lv_event_t *e) {
+    lv_display_remove_event_cb_with_user_data(lv_event_get_user_data(e), s_mode_changed,
+                                               lv_event_get_target(e));
 }
 
 static void s_res_cb(lv_event_t *e) {
@@ -1321,6 +1353,170 @@ static void s_wall_card(lv_obj_t *grid, const char *title, const char *sub,
     if (f12) lv_obj_set_style_text_font(sl, f12, 0);
 }
 
+static lv_group_t *s_themes;
+static lv_obj_t *s_choice[2], *s_mark[2], *s_feedback, *s_usage;
+
+static void s_choice_update(void) {
+    int active = arctian_settings->get_int("shell_theme", 0);
+    int status = arctian_settings->get_int("shell_theme_status", 0);
+    for (int i = 0; i < 2; i++) {
+        lv_obj_set_hidden(s_mark[i], i != active);
+        lv_obj_set_style_border_opa(s_choice[i], i == active ? LV_OPA_COVER : s_opa_card_brd(), 0);
+        lv_obj_set_style_border_opa(s_choice[i], LV_OPA_COVER, LV_STATE_HOVERED);
+        lv_obj_set_style_border_color(s_choice[i], lv_color_hex(
+                                      i == active ? s_col_acc() : ADL_TEXT_DIM), LV_STATE_HOVERED);
+        lv_obj_set_style_border_width(s_choice[i], ui_unit(2), 0);
+        lv_obj_set_style_border_color(s_choice[i], lv_color_hex(
+                                      i == active ? s_col_acc() : s_col_card_brd()), 0);
+        lv_obj_set_style_bg_color(s_choice[i], lv_color_hex(
+                                  i == active ? s_col_nav_on() : s_col_inp()), 0);
+    }
+    lv_label_set_text(s_feedback,
+        status == 2 ? "Pond yüklenemedi. Arctian OS etkin; kayıtlı tercihiniz korunuyor." :
+        status == 1 ? "Diske kaydedilemedi. Seçiminiz yalnızca bu oturumda geçerli." :
+        active ? "Pond Interface etkin" : "Arctian OS etkin (varsayılan)");
+    lv_label_set_text(s_usage, active ?
+        "Win ile arayın. Pencereleri taşımak için soldaki haritada başka bir satıra sürükleyin." :
+        "Win ile Başlat’ı açın. Açık uygulamalara alttaki çubuktan geçin.");
+}
+
+static void s_choose(lv_event_t *e) {
+    arctian_settings->set_int("shell_theme", (int)(intptr_t)lv_event_get_user_data(e));
+    s_choice_update();
+    if (s_themes) lv_group_focus_obj(s_choice[arctian_settings->get_int("shell_theme", 0) == 1]);
+}
+
+static lv_obj_t *s_sample(lv_obj_t *p, int x, int y, int w, int h, uint32_t fill) {
+    lv_obj_t *o = lv_obj_create(p);
+    lv_obj_remove_style_all(o);
+    lv_obj_set_clickable(o, false);
+    lv_obj_set_scrollable(o, false);
+    lv_obj_set_pos(o, LV_PCT(x), LV_PCT(y));
+    lv_obj_set_size(o, LV_PCT(w), LV_PCT(h));
+    lv_obj_set_style_radius(o, dk_s(5), 0);
+    lv_obj_set_style_bg_color(o, lv_color_hex(fill), 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    return o;
+}
+
+static void s_notices_toggle(lv_event_t *e) {
+    lv_obj_t *notices = lv_event_get_user_data(e);
+    lv_obj_t *button = lv_event_get_target(e);
+    int opening = lv_obj_is_hidden(notices);
+    lv_obj_set_hidden(notices, !opening);
+    lv_label_set_text(lv_obj_get_child(button, 0), opening ? "Metinleri gizle" : "Metinleri göster");
+}
+
+static void s_page_personal(void) {
+    s_phead(S_PERSON_PAGE, "Kişiselleştirme › Temalar", "Temalar",
+            "Temayı değiştirdiğinizde pencereleriniz açık kalır.");
+    if (!arctian_settings || !arctian_settings->get_int || !arctian_settings->set_int) {
+        sdesc(g_content, "Ayar servisine erişilemiyor.");
+        return;
+    }
+    if (!s_themes) s_themes = lv_group_create();
+    lv_obj_t *c = scard(g_content);
+    lv_obj_t *row = srow(c, dk_s(204));
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *b = s_choice[i] = lv_button_create(row);
+        lv_obj_remove_style_all(b);
+        lv_obj_set_flex_grow(b, 1);
+        lv_obj_set_height(b, LV_PCT(100));
+        lv_obj_set_style_radius(b, dk_s(12), 0);
+        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+        lv_obj_set_style_pad_all(b, dk_s(8), 0);
+        ui_key_focus(b, ADL_TEXT);
+        lv_obj_set_style_border_color(b, lv_color_hex(ADL_TEXT), LV_STATE_PRESSED);
+        lv_obj_add_event_cb(b, s_choose, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        if (s_themes) lv_group_add_obj(s_themes, b);
+        lv_obj_t *scene = s_sample(b, 0, 0, 100, 78, i ? 0x516A9B : 0x192A54);
+        lv_obj_set_style_clip_corner(scene, true, 0);
+        pond_theme_preview(scene, i);
+        if (i) {
+            /* Clock, workspace map, search, and controls at the left edge. */
+            s_sample(scene, 2, 4, 12, 9, 0x242424);
+            lv_obj_t *map = s_sample(scene, 2, 15, 12, 21, 0x242424);
+            for (int j = 0; j < 3; j++)
+                s_sample(map, 11, 12 + j * 29, 13, 17, j ? 0x8F9292 : 0xC1FF60);
+            s_sample(map, 34, 12, 15, 17, 0xF8F4DC);
+            s_sample(scene, 2, 38, 12, 7, 0x242424);
+            s_sample(scene, 2, 80, 12, 7, 0x242424);
+            s_sample(scene, 2, 89, 12, 7, 0x242424);
+        } else {
+            s_sample(scene, 4, 6, 5, 8, 0x00BBA9);
+            s_sample(scene, 5, 19, 3, 8, 0x00A79D);
+            lv_obj_t *dock = s_sample(scene, 25, 87, 50, 10, 0x151C28);
+            s_sample(dock, 3, 22, 5, 56, 0xC1DFFF);
+            s_sample(dock, 11, 17, 26, 66, 0x394150);
+            s_sample(dock, 41, 26, 4, 48, 0x00BBA9);
+            s_sample(dock, 48, 26, 4, 48, 0xECF4FF);
+            s_sample(dock, 55, 26, 4, 48, 0x825ADD);
+            s_sample(dock, 79, 30, 16, 40, 0xAAB9CD);
+        }
+        /* The selection persists independently of keyboard focus and hover. */
+        lv_obj_t *mark = s_mark[i] = s_sample(scene, 0, 0, 0, 0, s_col_acc());
+        lv_obj_set_size(mark, ui_unit(UI_SYMBOL), ui_unit(UI_SYMBOL));
+        lv_obj_set_style_radius(mark, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_border_color(mark, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_border_width(mark, ui_unit(2), 0);
+        lv_obj_align(mark, LV_ALIGN_TOP_RIGHT, -ui_unit(UI_GAP), ui_unit(UI_GAP));
+        lv_obj_t *tick = s_svg_icon(mark, s_check_svg, ui_unit(UI_INSET));
+        if (tick) {
+            lv_obj_set_clickable(tick, false);
+            lv_obj_center(tick);
+        }
+        lv_obj_t *t = lv_label_create(b);
+        lv_obj_set_style_text_color(t, lv_color_hex(ADL_TEXT), 0);
+        lv_font_t *family = ui_reader(UI_MEDIUM, ui_unit(20));
+        lv_obj_set_style_text_font(t, family, 0);
+        lv_label_set_text(t, i ? "Pond Interface" : "Arctian OS");
+        lv_obj_align(t, LV_ALIGN_BOTTOM_MID, 0, ui_optical_mid(family));
+    }
+    s_feedback = lv_label_create(c);
+    lv_obj_set_width(s_feedback, LV_PCT(100));
+    lv_obj_set_style_text_color(s_feedback, lv_color_hex(ADL_TEXT), 0);
+    if (f13) lv_obj_set_style_text_font(s_feedback, f13, 0);
+    s_usage = lv_label_create(c);
+    lv_obj_set_width(s_usage, LV_PCT(100));
+    lv_obj_set_style_text_color(s_usage, lv_color_hex(ADL_TEXT_DIM), 0);
+    if (f12) lv_obj_set_style_text_font(s_usage, f12, 0);
+    s_choice_update();
+    if (s_themes) {
+        lv_indev_t *kp = lv_port_get_keypad();
+        win_set_focus_group(g_win, s_themes);
+        if (kp) lv_indev_set_group(kp, s_themes);
+        lv_group_focus_obj(s_choice[arctian_settings->get_int("shell_theme", 0) == 1]);
+    }
+    c = scard(g_content);
+    row = srow(c, ui_unit(36));
+    stitle(row, "Lisanslar");
+    lv_obj_t *button = sbutton(row, "Metinleri göster", s_col_btn_sec(), ADL_TEXT,
+                               ui_unit(150), ui_unit(36));
+    sdesc(c, "Pond Interface · BSD 3-Clause     Newsreader · SIL OFL 1.1");
+    lv_obj_t *notices = lv_obj_create(g_content);
+    lv_obj_remove_style_all(notices);
+    lv_obj_set_size(notices, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_scrollable(notices, false);
+    lv_obj_set_style_pad_row(notices, dk_s(12), 0);
+    lv_obj_set_flex_flow(notices, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_hidden(notices, true);
+    lv_obj_add_event_cb(button, s_notices_toggle, LV_EVENT_CLICKED, notices);
+    if (s_themes) lv_group_add_obj(s_themes, button);
+    c = scard(notices);
+    stitle(c, "Pond Interface  /  Lisans");
+    sdesc(c, POND_NOTICE);
+    c = scard(notices);
+    stitle(c, "Newsreader  /  Arctian Reader · SIL OFL 1.1");
+    /* bin2c emits a counted byte array, not a NUL-terminated string. */
+    char *notice = lv_malloc(font_reader_notice_len + 1);
+    if (notice) {
+        lv_memcpy(notice, font_reader_notice, font_reader_notice_len);
+        notice[font_reader_notice_len] = 0;
+        sdesc(c, notice);
+        lv_free(notice);
+    }
+}
+
 static void s_page_view(void) {
     s_phead(0, "Sistem \xe2\x80\xba Görünüm", "Görünüm",
             "Tema, duvar kağıdı, klavye düzeni ve ekran ölçeği");
@@ -1736,24 +1932,22 @@ static void s_page_view(void) {
     /* 6. Cozunurluk */
     lv_obj_t *c4 = scard(g_content);
     stitle(c4, "Çözünürlük");
-    sdesc(c4, "Değişiklik anında uygulanır; açık pencereler kapanır.");
+    sdesc(c4, "Değişiklik anında uygulanır; açık pencereler yeni alana uyarlanır.");
     {
         int n   = (arctian_settings && arctian_settings->resolution_count) ? arctian_settings->resolution_count() : 0;
-        int cur = (arctian_settings && arctian_settings->resolution_current) ? arctian_settings->resolution_current() : -1;
+        lv_display_t *disp = lv_obj_get_display(c4);
         if (n <= 0) sdesc(c4, "Çözünürlük servisi bulunamadı.");
         for (int i = 0; i < n; i++) {
             lv_obj_t *r = srow(c4, 42);
             lv_obj_t *l = lv_label_create(r);
             lv_label_set_text(l, arctian_settings->resolution_name(i));
-            lv_obj_set_style_text_color(l, lv_color_hex(i == cur ? s_col_acc() : ADL_TEXT), 0);
             if (f13) lv_obj_set_style_text_font(l, f13, 0);
-            if (i == cur) {
-                lv_obj_t *b = sbutton(r, "Aktif", s_col_btn_sec(), s_col_acc(), 96, 32);
-                lv_obj_remove_flag(b, LV_OBJ_FLAG_CLICKABLE);
-            } else {
-                lv_obj_t *b = sbutton(r, "Uygula", s_col_acc(), 0xFFFFFF, 96, 32);
-                lv_obj_add_event_cb(b, s_res_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
-            }
+            lv_obj_t *b = sbutton(r, "", s_col_acc(), ADL_TEXT, 96, 32);
+            lv_obj_set_user_data(b, (void *)(intptr_t)i);
+            lv_obj_add_event_cb(b, s_res_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+            lv_obj_add_event_cb(b, s_mode_unbind, LV_EVENT_DELETE, disp);
+            lv_display_add_event_cb(disp, s_mode_changed, LV_EVENT_RESOLUTION_CHANGED, b);
+            s_mode_sync(b);
         }
     }
 }
@@ -2268,12 +2462,76 @@ static void s_diag_metric(lv_obj_t *row, const char *label, const char *value) {
     if (f22) lv_obj_set_style_text_font(v, f22, 0);
 }
 
-static void s_diag_driver(lv_obj_t *card, asi_dev_t *dev, int index,
-                          const char *label, int last) {
+#define S_DIAG_DIR "C:/belgeler"
+static lv_group_t *s_diag_group;
+static char s_diag_report[512];
+
+static const char *s_diag_value(const char *value) {
+    return value && value[0] ? value : "Bilinmiyor";
+}
+
+static const char *s_diag_driver(asi_dev_t *dev, int index) {
     const char *status = dev->status(index);
-    const char *name = seq(status, ASI_DEV_ACTIVE) ? dev->name(index) : 0;
-    if (!name || !name[0]) name = seq(status, "yok") ? "Etkin sürücü yok" : "Bilinmiyor";
-    s_gtexts(s_grow(card, last), label, name);
+    if (seq(status, "yok")) return "Etkin sürücü yok";
+    return s_diag_value(seq(status, ASI_DEV_ACTIVE) ? dev->name(index) : 0);
+}
+
+/* AFS create_in mevcut dosyanin taniticisini da dondurebilir. Once bos bir
+ * ad sec; dogrulanan gecici dosyayi hedefi ezmeyen ASI rename ile yayinla. */
+static const char *s_diag_save(asi_fs_t *fs, char *path, int cap) {
+    if (!fs || !fs->stat || !fs->stat_handle || !fs->count_dir || !fs->create_in || !fs->write ||
+        !fs->read_path || !fs->rename || !fs->remove)
+        return "Dosya hizmeti kullanılamıyor.";
+    if (!s_diag_report[0]) return "Rapor hazırlanamadı.";
+
+    asi_stat_t st;
+    if (fs->stat(S_DIAG_DIR "/", &st) != 0 || !st.is_dir)
+        return "Belgeler klasörüne erişilemiyor.";
+    int count = fs->count_dir(S_DIAG_DIR);
+    if (count < 0) return "Belgeler klasörü okunamadı.";
+
+    char temp[64];
+    /* Her kullanilan sira en az bir dizin girdisi gerektirir. */
+    for (unsigned i = 1; i <= (unsigned)count + 1; i++) {
+        lv_snprintf(path, cap, S_DIAG_DIR "/tanilama-%u.txt", i);
+        lv_snprintf(temp, sizeof(temp), S_DIAG_DIR "/tanilama-%u.tmp", i);
+        if (fs->stat(path, &st) == 0 || fs->stat(temp, &st) == 0) continue;
+
+        const char *name = temp + sizeof(S_DIAG_DIR); /* dizin ve '/' sonrasi */
+        void *file = fs->create_in(S_DIAG_DIR, name, 0);
+        if (!file) return "Dosya oluşturulamadı. Belgeler’e yazma iznini kontrol edin.";
+        if (fs->stat_handle(file, &st) != 0 || st.is_dir || st.size != 0)
+            return "Geçici dosya doğrulanamadı. Yeniden deneyin.";
+        uint32_t len = (uint32_t)slen(s_diag_report);
+        char check[sizeof(s_diag_report)];
+        const char *error = 0;
+        if (fs->write(file, s_diag_report, len) != 0)
+            error = "Rapor yazılamadı. Yazılabilir disk ve boş alan gerekiyor.";
+        else if (fs->read_path(temp, check, sizeof(check)) != len ||
+                 memcmp(check, s_diag_report, len) != 0)
+            error = "Rapor doğrulanamadı. Diski kontrol edin.";
+        else if (fs->rename(temp, path) != 0)
+            error = "Rapor kaydedilemedi. Dosya adını ve yazma iznini kontrol edin.";
+        if (error) fs->remove(temp);
+        return error;
+    }
+    return "Boş dosya adı bulunamadı.";
+}
+
+static void s_diag_export_cb(lv_event_t *e) {
+    /* Baslat menusu kapanirken Enter'in birakilmasi onceki gruba CLICKED
+     * olarak ulasabilir. Klavyede yalniz bu dugmeye gelen basisi kabul et. */
+    if (lv_event_get_code(e) == LV_EVENT_KEY) {
+        if (lv_event_get_key(e) != LV_KEY_ENTER || g_modal ||
+            startmenu_is_open() || winrec_top() != winrec_of(g_win)) return;
+    } else if (lv_event_get_indev(e) == lv_port_get_keypad()) return;
+
+    lv_obj_t *notice = lv_event_get_user_data(e);
+    char path[64];
+    const char *error = s_diag_save(s_asi ? s_asi->fs : 0, path, sizeof(path));
+    if (error) lv_label_set_text(notice, error);
+    else lv_label_set_text_fmt(notice, "Kaydedildi: %s", path);
+    lv_obj_set_style_text_color(notice, lv_color_hex(error ? ADL_DANGER : ADL_TEXT), 0);
 }
 
 static void s_page_diagnostics(void) {
@@ -2286,14 +2544,54 @@ static void s_page_diagnostics(void) {
         sdesc(scard(g_content), "Bu oturumda Arctian çekirdeğinin tanılama verileri sunulmuyor.");
         return;
     }
+    const char *boot = s_diag_value(dev->status(ASI_DEV_BOOT_MODE));
+    const char *cpus = s_diag_value(dev->status(ASI_DEV_ONLINE_CPUS));
+    const char *ram = s_diag_value(dev->status(ASI_DEV_RAM));
+    const char *display = s_diag_driver(dev, ASI_DEV_DISPLAY);
+    const char *audio = s_diag_driver(dev, ASI_DEV_AUDIO);
+#ifdef ARCTIAN_DEBUG_BOOT
+    const char *build = "Debug";
+#else
+    const char *build = "Standart";
+#endif
+    /* Yalniz ekrandaki tanilama alanlari ve derleme bilgisi. Gunluk,
+     * hesap, ag ve depolama kimlikleri rapora girmez. */
+    int n = lv_snprintf(s_diag_report, sizeof(s_diag_report),
+            "Arctian OS | Sistem Tanılama\n"
+            "Sürüm: %s\nDerleme: %s\nAçılış modu: %s\n"
+            "Etkin mantıksal CPU: %s\nRAM (çekirdek): %s\n"
+            "Grafik sürücüsü: %s\nSes sürücüsü: %s\n",
+            s_diag_value(update_current_version()), build, boot, cpus, ram, display, audio);
+    if (n < 0 || n >= (int)sizeof(s_diag_report)) s_diag_report[0] = 0;
+
     lv_obj_t *row = srow(g_content, LV_SIZE_CONTENT);
-    s_diag_metric(row, "Açılış modu", dev->status(ASI_DEV_BOOT_MODE));
-    s_diag_metric(row, "Etkin mantıksal CPU", dev->status(ASI_DEV_ONLINE_CPUS));
-    s_diag_metric(row, "RAM (çekirdek)", dev->status(ASI_DEV_RAM));
+    s_diag_metric(row, "Açılış modu", boot);
+    s_diag_metric(row, "Etkin mantıksal CPU", cpus);
+    s_diag_metric(row, "RAM (çekirdek)", ram);
 
     lv_obj_t *drivers = s_gcard();
-    s_diag_driver(drivers, dev, ASI_DEV_DISPLAY, "Grafik sürücüsü", 0);
-    s_diag_driver(drivers, dev, ASI_DEV_AUDIO, "Ses sürücüsü", 1);
+    s_gtexts(s_grow(drivers, 0), "Grafik sürücüsü", display);
+    s_gtexts(s_grow(drivers, 0), "Ses sürücüsü", audio);
+    lv_obj_t *actions = s_grow(drivers, 1);
+    lv_obj_t *notice = lv_label_create(actions);
+    lv_obj_set_width(notice, 0);
+    lv_obj_set_flex_grow(notice, 1);
+    lv_label_set_long_mode(notice, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_color(notice, lv_color_hex(ADL_TEXT_DIM), 0);
+    if (f12) lv_obj_set_style_text_font(notice, f12, 0);
+    lv_label_set_text(notice, "Belgeler’e bir metin dosyası kaydeder. Rapor paylaşılmaz.");
+    lv_obj_t *button = sbutton(actions, "Raporu dışa aktar", s_col_acc(),
+                               ui_ink(s_col_acc()), ui_unit(166), ui_unit(38));
+    lv_obj_add_event_cb(button, s_diag_export_cb, LV_EVENT_CLICKED, notice);
+    lv_obj_add_event_cb(button, s_diag_export_cb, LV_EVENT_KEY, notice);
+    if (!s_diag_group) s_diag_group = lv_group_create();
+    if (s_diag_group) {
+        lv_group_add_obj(s_diag_group, button);
+        win_set_focus_group(g_win, s_diag_group);
+        lv_indev_t *kp = lv_port_get_keypad();
+        if (kp) lv_indev_set_group(kp, s_diag_group);
+        lv_group_focus_obj(button);
+    }
     sdesc(g_content, "RAM değeri çekirdeğin gördüğü bellektir. Donanıma ayrılan alanlar nedeniyle takılı bellekten farklı olabilir.");
 }
 
@@ -2705,7 +3003,8 @@ static const s_search_item_t s_search_items[] = {
     { "Sistem Güncelleme", "guncelleme ota otomatik surum", 4 },
     { "Sistem Bilgisi, Güç ve Uygulamalar", "hakkinda sistem guc pil acpi uygulama paket kisayol", 5 },
     { "Kullanıcı Hesapları ve Parola", "kullanici hesap parola sifre ekle", 6 },
-    { "Sistem Tanılama", "tanilama tanılama bios uefi acilis cpu islemci cekirdek ram bellek gpu grafik ses surucu donanim", S_DIAG_PAGE },
+    { "Kişiselleştirme › Temalar", "kişiselleştirme kisisellestirme masaustu tema pond arctian minimap", S_PERSON_PAGE },
+    { "Sistem Tanılama", "tanilama tanılama bios uefi acilis cpu islemci cekirdek ram bellek gpu grafik ses surucu donanim rapor dışa aktar disa aktar", S_DIAG_PAGE },
 };
 
 static void s_jump_page_cb(lv_event_t *e) {
@@ -2775,6 +3074,8 @@ static void s_search_click_cb(lv_event_t *e) {
 static void s_page(int p) {
     if (!g_win || !g_content) return;
     if (p < 0 || p >= S_NPAGES) p = 0;
+    if ((g_page == S_PERSON_PAGE || g_page == S_DIAG_PAGE) && p != g_page)
+        win_set_focus_group(g_win, 0);
     g_page = p;
     s_pool_n = 0;
     g_bright_lbl = 0; g_vol_lbl = 0; g_scale_lbl = 0;
@@ -2802,6 +3103,7 @@ static void s_page(int p) {
         case 4: s_page_update(); break;
         case 5: s_page_about(); break;
         case S_DIAG_PAGE: s_page_diagnostics(); break;
+        case S_PERSON_PAGE: s_page_personal(); break;
         default: s_page_accounts(); break;
     }
 }
@@ -2923,7 +3225,8 @@ static void s_build_nav(void) {
     lv_obj_add_event_cb(g_search_ta, s_search_changed_cb, LV_EVENT_VALUE_CHANGED, 0);
     lv_obj_add_event_cb(g_search_ta, s_search_click_cb, LV_EVENT_CLICKED, 0);
 
-    for (int i = 0; i < S_NPAGES; i++) {
+    for (int pos = 0; pos < S_NPAGES; pos++) {
+        int i = pos == 1 ? S_PERSON_PAGE : pos > 1 ? pos-1 : 0;
         lv_obj_t *b = lv_button_create(g_nav);
         lv_obj_set_size(b, LV_PCT(100), dk_s(38));
         lv_obj_set_style_radius(b, dk_s(10), 0);
@@ -2985,6 +3288,8 @@ static void s_win_del_cb(lv_event_t *e) {
     if (g_shield_timer) { lv_timer_delete(g_shield_timer); g_shield_timer = 0; }
     lv_indev_t *kp = lv_port_get_keypad();
     if (kp) lv_indev_set_group(kp, 0);
+    if (s_themes) { lv_group_delete(s_themes); s_themes = 0; }
+    if (s_diag_group) { lv_group_delete(s_diag_group); s_diag_group = 0; }
     if (g_search_grp) { lv_group_delete(g_search_grp); g_search_grp = 0; }
     if (g_crypt_group) { lv_group_delete(g_crypt_group); g_crypt_group = 0; }
     if (g_acc_grp) { lv_group_delete(g_acc_grp); g_acc_grp = 0; }

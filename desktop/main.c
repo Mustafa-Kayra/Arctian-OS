@@ -643,13 +643,14 @@ void desktop_main(void *arg) {
     assistant_init();   /* asistan paneli — gorev cubugu dugmesiyle acilir */
     oom_ui_init();      /* RAM Doldu! kurtarma ekrani hazirligi */
 
+    pond_start();
     qc_init();   /* hizli ayarlar + OSD + bildirim merkezi + perdeler */
     dsk_loading_pump();
     {
         /* Varsayilan keypad grubu: masaustu gezinme. Uygulamalar
          * kendi gruplarini kurar/kaldirir; ana dongu bosalirsa geri koyar. */
         lv_indev_t *kp = lv_port_get_keypad();
-        if (kp) lv_indev_set_group(kp, g_desktop_group);
+        if (kp) lv_indev_set_group(kp, pond_desktop_keys());
     }
 
 
@@ -739,10 +740,13 @@ void desktop_main(void *arg) {
         if (g_lock_request) {
             posix_win_ungrab();
             g_lock_request = 0;
+            int was_pond = pond_active();
             lock_hide_desktop(1);
             lock_screen_run(g_asi);
             lock_hide_desktop(0);
             rebuild_menu_ui();
+            pond_start();
+            if (was_pond != pond_active()) { qc_destroy(); qc_reinit(); }
             dsk_loading_hide();
         }
         /* Bosta otomatik kilit: ayar aciksa 5 dk girdisiz kalinca kilit (500ms aralik). */
@@ -774,7 +778,7 @@ void desktop_main(void *arg) {
          * ayakta tut. */
         if (g_desktop_group && !oom_ui_is_open()) {
             lv_indev_t *kp = lv_port_get_keypad();
-            if (kp && !lv_indev_get_group(kp)) lv_indev_set_group(kp, g_desktop_group);
+            if (kp && !lv_indev_get_group(kp)) lv_indev_set_group(kp, pond_desktop_keys());
         }
         /* Odak yonetimi: one gelen pencere degistiginde klavye grubunu o
          * pencerenin grubuna gecir. Baslat menusu aciksa dokunma (arama
@@ -786,13 +790,13 @@ void desktop_main(void *arg) {
              * bir adres eski top sanilmasin */
             if (s_last_top && !winrec_alive(s_last_top)) s_last_top = 0;
             int sm_open = g_start_menu && !lv_obj_has_flag(g_start_menu, LV_OBJ_FLAG_HIDDEN);
-            if (!sm_open && topw != s_last_top) {
+            if (!sm_open && !pond_launcher_open() && topw != s_last_top) {
                 s_last_top = topw;
                 lv_indev_t *kp = lv_port_get_keypad();
                 if (kp) {
                     lv_group_t *want = (topw && topw->fgroup &&
                                         lv_group_get_obj_count(topw->fgroup) > 0)
-                                       ? topw->fgroup : g_desktop_group;
+                                       ? topw->fgroup : pond_desktop_keys();
                     if (want && lv_indev_get_group(kp) != want)
                         lv_indev_set_group(kp, want);
                 }
@@ -839,15 +843,17 @@ void desktop_main(void *arg) {
                 fps_hud_toggle();       /* Ctrl+Alt+F : kare hizi HUD'u */
             } else if (hk >= 20 && hk <= 23) {
                 win_snap_hotkey(hk);    /* Ctrl+Alt+ok: snap yerlesimleri */
-            } else if (hk == 30) {
+            } else if (hk == 30 && !welcome_setup_active()) {
                 posix_win_ungrab();
-                tb_peek_toggle();       /* Win tusu: dock peek ac/kapat */
+                if (pond_active()) pond_toggle_launcher();
+                else tb_peek_toggle();       /* Win tusu: dock peek ac/kapat */
             }
         }
         uint64_t loop_now = (g_asi->time && g_asi->time->ticks_ms)
                             ? g_asi->time->ticks_ms() : 0;
         switcher_tick();
-        win_resize_poll();
+        if (win_resize_is_active() || win_drag_is_active() ||
+            (!pond_launcher_open() && !pond_over_rail())) win_resize_poll();
         {
             static uint64_t s_house_ms = 0;
             if (!loop_now || loop_now - s_house_ms >= 30u) {
@@ -855,7 +861,8 @@ void desktop_main(void *arg) {
                 if (!win_resize_is_active()) poll_icons();
                 clock_tick();
                 power_tick();
-                tb_poll();
+                if (pond_active()) pond_tick(loop_now);
+                else tb_poll();
                 dsk_loading_tick();
                 /* 1.2: Disk writeback yalnizca kullanici fare/pencere suruklemiyorken
                  * bosta calisir; onplan animasyon ve fareyi bloklamaz (en fazla 1/sn). */
@@ -1012,6 +1019,14 @@ void desktop_main(void *arg) {
                         }
                     }
                 }
+#if defined(ARCTIAN_DEBUG_BOOT) && !defined(ARCTIAN_HOSTED)
+                /* Cekirdek devri degil, ana dongunun ilk ekran sunumu. */
+                static int first_frame_logged;
+                if (n > 0 && !first_frame_logged && g_asi->log && g_asi->log->write) {
+                    g_asi->log->write(KLOG_INFO, "boot", "desktop first frame");
+                    first_frame_logged = 1;
+                }
+#endif
             }
         }
         /* Uyarlanabilir uyku: aktifken (surukleme/animasyon/girdi/Ring-3) 1 ms

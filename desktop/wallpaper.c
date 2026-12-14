@@ -153,12 +153,15 @@ int store_set_wallpaper(const char *afs_name) {
     if (!afs_name || !afs_name[0]) {
         wallpaper_cfg_write("");
         g_wall_active[0] = 0;
-        return wallpaper_from(wallpaper_png, wallpaper_png_len);
+        int rc = wallpaper_from(wallpaper_png, wallpaper_png_len);
+        if (!rc) pond_wallpaper_changed();
+        return rc;
     }
     if (afs_index_of(afs_name) < 0) return -1;
     if (wallpaper_load_afs(afs_name) != 0) return -2;
     scopy(g_wall_active, afs_name, 39);
     wallpaper_cfg_write(afs_name);
+    pond_wallpaper_changed();
     return 0;
 }
 

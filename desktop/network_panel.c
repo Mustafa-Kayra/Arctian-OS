@@ -1,4 +1,5 @@
 #include "dsk.h"
+#include "typography.h"
 
 
 static uint32_t net_col(uint32_t dark_hex, uint32_t theme_val) {
@@ -275,14 +276,22 @@ void open_network_panel(void) {
     int sh = (g_asi && g_asi->gfx && g_asi->gfx->height) ? g_asi->gfx->height() : 720;
     int tx = sw - 320 - 30;
     int ty = sh - 420 - 92;
+    if (pond_active()) {
+        tx = pond_rail_edge() + 8;
+        if (tx + 320 > sw - 6) tx = sw - 326;
+        ty = sh - 430;
+        pond_panel(panel);
+    }
     if (tx < 6) tx = 6;
     if (ty < 6) ty = 6;
     lv_obj_set_align(panel, LV_ALIGN_TOP_LEFT);
     lv_obj_set_pos(panel, tx, ty);
     lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *title = label(panel, "Ag", ADL_TEXT);
-    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 14, 10);
+    lv_obj_t *title = label(panel, "Ağ", ADL_TEXT);
+    lv_font_t *heading = ui_reader(UI_MEDIUM, LV_MIN(21, ui_unit(21)));
+    lv_obj_set_style_text_font(title, heading, 0);
+    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 14, (44 - heading->line_height)/2 + ui_optical_mid(heading));
 
     lv_obj_t *x = lv_button_create(panel);
     lv_obj_set_size(x, 28, 28);
@@ -295,7 +304,7 @@ void open_network_panel(void) {
     lv_obj_set_style_border_opa(x, light_ui ? 120 : 18, 0);
     lv_obj_set_style_shadow_width(x, 0, 0);
     lv_obj_align(x, LV_ALIGN_TOP_RIGHT, -10, 8);
-    lv_obj_t *xl = label(x, "x", ADL_TEXT); lv_obj_center(xl);
+    lv_obj_t *xl = label(x, "×", ADL_TEXT); ui_center(xl);
     lv_obj_add_event_cb(x, net_close_cb, LV_EVENT_CLICKED, 0);
 
     g_net_body = lv_obj_create(panel);

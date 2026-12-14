@@ -48,7 +48,8 @@ LVGL_C := $(shell find $(ROOT)/third_party/lvgl/src -name '*.c' \
           )
 APPS      := $(notdir $(wildcard $(ROOT)/desktop/apps/*))
 APP_OBJS  := $(addprefix $(BUILD)/apps/,$(addsuffix .o,$(APPS)))
-ASSETS    := font_ttf font_arimo font_anton font_abril font_serif font_plex \
+ASSETS    := font_ttf font_arimo font_anton font_abril font_plex \
+             $(addprefix font_reader_,400 500 600 700 notice) \
              font_plex_sb font_manrope_thin font_manrope_sb font_manrope_bold \
              wallpaper_png logo_png
 ASSET_OBJS:= $(addprefix $(BUILD)/assets/,$(addsuffix .o,$(ASSETS)))
@@ -129,7 +130,8 @@ $(eval $(call ASSET_RULE,font_ttf,design/font/Inter.ttf))
 $(eval $(call ASSET_RULE,font_arimo,design/font/ArimoBold.ttf))
 $(eval $(call ASSET_RULE,font_anton,design/font/Anton-Regular.ttf))
 $(eval $(call ASSET_RULE,font_abril,design/font/AbrilFatface-Regular.ttf))
-$(eval $(call ASSET_RULE,font_serif,design/font/DejaVuSerif-Bold.ttf))
+$(foreach w,400 500 600 700,$(eval $(call ASSET_RULE,font_reader_$(w),design/font/newsreader/$(w).ttf)))
+$(eval $(call ASSET_RULE,font_reader_notice,design/font/newsreader/OFL.txt))
 $(eval $(call ASSET_RULE,font_plex,design/font/IBMPlexSans-Regular.ttf))
 $(eval $(call ASSET_RULE,font_plex_sb,design/font/IBMPlexSans-SemiBold.ttf))
 $(eval $(call ASSET_RULE,font_manrope_thin,design/font/Manrope-Thin.ttf))

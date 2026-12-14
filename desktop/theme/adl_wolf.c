@@ -91,29 +91,17 @@ void adl_focus_ring_attach(lv_obj_t *obj) {
 }
 
 /* ---- Font olcegi + merkezi paylasimli font onbellegi ---- */
-#define ADL_FONT_CACHE_MAX 16
-typedef struct {
-    int        px;
-    lv_font_t *font;
-} adl_font_slot_t;
-
-static adl_font_slot_t s_font_cache[ADL_FONT_CACHE_MAX];
-static int             s_font_cache_n = 0;
+/* Live labels keep their font across a resolution or DPI change. Use the
+ * bounded size domain as the key: the old 16-entry list created a new,
+ * untracked font on *every* lookup after it filled. */
+static lv_font_t *s_font_cache[241];
 
 lv_font_t *adl_font_get(int px) {
     if (px < 8) px = 8;
     if (px > 240) px = 240;
-    for (int i = 0; i < s_font_cache_n; i++) {
-        if (s_font_cache[i].px == px) return s_font_cache[i].font;
-    }
-    lv_font_t *f = lv_tiny_ttf_create_data(font_ttf, font_ttf_len, (uint32_t)px);
-    if (!f) return s_font;
-    if (s_font_cache_n < ADL_FONT_CACHE_MAX) {
-        s_font_cache[s_font_cache_n].px = px;
-        s_font_cache[s_font_cache_n].font = f;
-        s_font_cache_n++;
-    }
-    return f;
+    if (!s_font_cache[px])
+        s_font_cache[px] = lv_tiny_ttf_create_data(font_ttf, font_ttf_len, px);
+    return s_font_cache[px] ? s_font_cache[px] : s_font;
 }
 
 void adl_set_font_scale(int percent) {

@@ -310,6 +310,8 @@ static void win_apply_focus_style(winrec_t *r, int active) {
     uint32_t bcol = light_ui
         ? (active ? (adl_contrast() ? ADL_ACCENT : 0x94A3B8u) : ADL_BORDER)
         : (active ? 0x3B4A68u : 0x1F2636u);
+    int pond = pond_active() && !light_ui;
+    if (pond) bcol = active ? 0x98948Eu : 0x484644u;
     int sh_w = active ? dk_s(24) : dk_s(18);
     int sh_opa = active ? 90 : 40;
     int sh_y = active ? dk_s(8) : dk_s(4);
@@ -333,6 +335,11 @@ static void win_apply_focus_style(winrec_t *r, int active) {
         uint32_t txt_col = light_ui
             ? (active ? ADL_TEXT : ADL_TEXT_DIM)
             : (active ? 0xE6EBF5u : 0x8A94A8u);
+        if (pond) {
+            tb_bg = active ? 0x292929u : 0x202020u;
+            tb_div = 0x403E3Bu;
+            txt_col = active ? 0xFAF8F0u : 0xBDBBB4u;
+        }
         lv_obj_set_style_radius(tb, tbr, 0);
         lv_obj_set_style_bg_color(tb, lv_color_hex(tb_bg), 0);
         lv_obj_set_style_border_color(tb, lv_color_hex(tb_div), 0);
@@ -417,7 +424,9 @@ int g_ws = 0;
 #define WS_COUNT_MAX 4
 
 /* Calisma alani sayisi ayardan gelir (0.6): 1..4, varsayilan 3. */
-static int ws_count(void) {
+void win_refresh_style(void) { win_focus_update(1); }
+
+int workspace_count(void) {
     int n = kv_get_int("ws_count", 3);
     if (n < 1) n = 1;
     if (n > WS_COUNT_MAX) n = WS_COUNT_MAX;
@@ -483,7 +492,7 @@ void workspace_notify(void) {
     t[k++] = ' ';
     t[k++] = '/';
     t[k++] = ' ';
-    t[k++] = (char)('0' + ws_count());
+    t[k++] = (char)('0' + workspace_count());
     t[k] = 0;
     lv_label_set_text(l, t);
     lv_obj_set_style_text_color(l, lv_color_hex(ADL_TEXT), 0);
@@ -500,7 +509,7 @@ void workspace_notify(void) {
 void workspace_move_top(int delta) {
     winrec_t *top = winrec_top();
     if (!top) return;
-    int cnt = ws_count();
+    int cnt = workspace_count();
     int nw = top->ws + delta;
     if (nw < 0) nw = cnt - 1;
     if (nw >= cnt) nw = 0;
@@ -528,7 +537,7 @@ void workspace_move_top(int delta) {
 }
 
 void workspace_switch(int delta) {
-    int cnt = ws_count();
+    int cnt = workspace_count();
     if (g_ws >= cnt) g_ws = cnt - 1;
     int nw = g_ws + delta;
     if (nw < 0) nw = cnt - 1;

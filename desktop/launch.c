@@ -393,6 +393,9 @@ static int afs_elf_exists(const char *elf_path) {
 }
 
 void open_registry_app(int idx) {
+    /* The dock and desktop also launch registry apps. A visible Start
+     * must not remain behind the app and retain keyboard focus. */
+    if (startmenu_is_open()) startmenu_close();
     const arctian_app_t *pre = app_get(idx);
     if (pre && (pre->flags & ARCTIAN_APP_ENGINE)) {
         idx = -1;
@@ -559,12 +562,6 @@ void open_registry_app(int idx) {
     g_launch_overlay = 0;
     g_launch_ctx = c;
     g_launch_timer = lv_timer_create(run_app_done, 1, c);
-}
-
-
-void reg_tile_cb(lv_event_t *e) {
-    int idx = (int)(intptr_t)lv_event_get_user_data(e);
-    open_registry_app(idx);
 }
 
 

@@ -106,7 +106,16 @@ void settings_load(void) {
 }
 
 
+static int s_write_ok;
+
+int pond_store(const char *key, const char *value) {
+    s_write_ok = 0;
+    kv_set(key, value);
+    return s_write_ok;
+}
+
 void settings_save(void) {
+    s_write_ok = 0;
     if (!g_asi || !g_asi->fs || !g_asi->fs->create) return;
     static char buf[12288];
     int n = 0;
@@ -119,7 +128,8 @@ void settings_save(void) {
         if (n < (int)sizeof(buf) - 16) buf[n++] = '\n';
     }
     void *h = g_asi->fs->create(0, "settings.cfg", 0);
-    if (h) g_asi->fs->write(h, buf, (uint32_t)n);
+    if (h && g_asi->fs->write)
+        s_write_ok = g_asi->fs->write(h, buf, (uint32_t)n) == 0;
 }
 
 
@@ -144,6 +154,8 @@ static void shell_rebuild_soon(void) {
 
 
 void settings_set_int(const char *key, int val) {
+    /* Changing the shell is non-destructive; shell_rebuild closes apps. */
+    if (s_eq(key, "shell_theme")) { pond_choose(val); return; }
     char b[16];
     /* 0.7: gecikme 0..30 tam sayidir; 31 yazilmaz.      */
     if (s_eq(key, "update_delay_days")) {
@@ -207,6 +219,8 @@ uint32_t settings_accent_color2(int i) { return (i >= 0 && i < g_accent_n) ? g_a
 int settings_accent_current(void) { return g_accent_idx; }
 
 int settings_get_int(const char *key, int def) {
+    if (s_eq(key, "shell_theme")) return pond_active();
+    if (s_eq(key, "shell_theme_status")) return pond_status();
     /* 0.6: klavye duzeni tek kaynaktan ("kbd" dizesi) turetilir. */
     if (s_eq(key, "kbdlayout")) {
         const char *k = kv_get("kbd", 0);
@@ -229,6 +243,7 @@ void shell_rebuild(void) {
      * perdeye yazmasin, yarim acilis "acik uygulama" olarak kalmasin. */
     launch_rebuild_reset();
     dsk_loading_hide();
+    pond_stop();
     qc_destroy();
     if (g_taskbar) lv_anim_delete(g_taskbar, NULL);
 
@@ -258,6 +273,7 @@ void shell_rebuild(void) {
         lv_obj_set_style_blur_backdrop(g_taskbar, false, 0);
     assistant_init();   /* panel yeniden kurulur */
     update_app_indicators();
+    pond_start();
     qc_reinit();   /* hizli ayarlar/OSD/perde katmanlari yeniden kurulur */
 }
 
@@ -289,6 +305,7 @@ void shell_apply_resolution(int idx) {
     menu_close();
     dialog_close();
     rubber_hide();
+    pond_stop();
     qc_destroy();
 
     if (g_taskbar)    { lv_anim_delete(g_taskbar, NULL); lv_obj_delete(g_taskbar); g_taskbar = 0; }
@@ -324,6 +341,7 @@ void shell_apply_resolution(int idx) {
     win_relayout_for_resolution(aw, ah);
     dsk_icon_cache_prune();
     update_app_indicators();
+    pond_start();
     qc_reinit();
     build_cursor();
 }

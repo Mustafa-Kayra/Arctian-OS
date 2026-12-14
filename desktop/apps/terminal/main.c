@@ -8,6 +8,7 @@
 #include "version.h"        /* surum: version.json -> ARCTIAN_VERSION */
 #include "miniz.h"
 #include <stdint.h>
+#include <string.h>
 
 #define TERM_LOG_MAX 20000
 #define TERM_TAB_H   34
@@ -4301,7 +4302,7 @@ void app_entry(lv_obj_t *win, asi_t *asi) {
     lv_group_focus_obj(g_input);
 
     term_puts("Arctian Terminal\n");
-    term_puts("Tum sistem terminalden yonetilir. Komutlar icin: help\n\n");
+    term_puts("Komutları görmek için help yazın.\n\n");
 
     /* 0.7: terminal merkezli calisma. Cikti koprusu + bekleyen istek. */
     arctian_term_set_puts(term_bridge_puts);

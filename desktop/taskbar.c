@@ -1,4 +1,5 @@
 #include "dsk.h"
+#include "typography.h"
 
 
 int app_idx_by_name(const char *nm) {
@@ -920,7 +921,7 @@ void build_taskbar(lv_obj_t *scr) {
     lv_obj_set_height(s_tb_search_ta, LV_SIZE_CONTENT);
     lv_obj_set_style_text_align(s_tb_search_ta, LV_TEXT_ALIGN_LEFT, 0);
     lv_obj_set_width(s_tb_search_ta, TB_SRCH_W - dk_s(50));
-    lv_obj_align(s_tb_search_ta, LV_ALIGN_LEFT_MID, dk_s(38), -1);
+    lv_obj_align(s_tb_search_ta, LV_ALIGN_LEFT_MID, dk_s(38), ui_optical_mid(s_f_search));
     lv_obj_add_event_cb(s_tb_search_ta, tb_search_cb, LV_EVENT_VALUE_CHANGED, 0);
     lv_obj_add_event_cb(s_tb_search_ta, tb_search_ready_cb, LV_EVENT_READY, 0);
     lv_obj_add_event_cb(s_tb_search_ta, tb_search_click_cb, LV_EVENT_CLICKED, 0);
@@ -1029,6 +1030,7 @@ void build_taskbar(lv_obj_t *scr) {
     lv_obj_set_style_bg_opa(g_tb_clock, DK_PRESS_OPA, LV_STATE_PRESSED);
     lv_obj_add_flag(g_tb_clock, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(g_tb_clock, clock_btn_cb, LV_EVENT_CLICKED, 0);
+    ui_key_focus(g_tb_clock, ADL_ACCENT);
     group_add(g_tb_clock);   /* Klavye gezinme */
 
     g_clock_label = lv_label_create(g_tb_clock);
@@ -1041,7 +1043,10 @@ void build_taskbar(lv_obj_t *scr) {
      * indirildi; metin saga hizali oldugundan 1x'te gorunum degismez. */
     lv_obj_set_width(g_clock_label, TB_CLK_W - dk_s(18));
     lv_label_set_long_mode(g_clock_label, LV_LABEL_LONG_MODE_CLIP);
-    lv_obj_align(g_clock_label, LV_ALIGN_TOP_RIGHT, -dk_s(12), dk_s(4));
+    int time_h = lv_font_get_line_height(s_f_time ? s_f_time : adl_font());
+    int date_h = lv_font_get_line_height(s_f_date ? s_f_date : adl_font());
+    int line_gap = dk_s(1);
+    lv_obj_align(g_clock_label, LV_ALIGN_RIGHT_MID, -dk_s(12), -(date_h + line_gap) / 2);
 
     g_date_label = lv_label_create(g_tb_clock);
     lv_label_set_text(g_date_label, "00.00.0000");
@@ -1050,7 +1055,7 @@ void build_taskbar(lv_obj_t *scr) {
     lv_obj_set_style_text_align(g_date_label, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_set_width(g_date_label, TB_CLK_W - dk_s(18));
     lv_label_set_long_mode(g_date_label, LV_LABEL_LONG_MODE_CLIP);
-    lv_obj_align(g_date_label, LV_ALIGN_BOTTOM_RIGHT, -dk_s(12), -dk_s(5));
+    lv_obj_align(g_date_label, LV_ALIGN_RIGHT_MID, -dk_s(12), (time_h + line_gap) / 2);
 
     tb_rebuild_icons();
     tb_ws_refresh();   /* alan sayisi/etkin alan noktalarini ilk haliyle ciz */

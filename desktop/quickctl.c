@@ -10,6 +10,7 @@
  * Kalicilik: settings.cfg kv — bright, night, airplane, wifi_on.
  */
 #include "dsk.h"
+#include "typography.h"
 
 #define QC_N      10        /* bildirim yiginı kapasitesi */
 #define QC_ROW_MAX 4        /* satir basina kopya siniri */
@@ -126,6 +127,7 @@ void qc_notify_add(const char *title, const char *msg) {
     if (s_nc && !lv_obj_has_flag(s_nc, LV_OBJ_FLAG_HIDDEN)) qc_nc_fill();
 }
 
+const char *qc_latest_title(void) { return s_n ? s_nt[0] : 0; }
 int qc_unread_count(void) { return s_unread; }
 void qc_unread_clear(void) { s_unread = 0; tb_refresh_bell_badge(); }
 
@@ -709,6 +711,11 @@ static int qc_anchor_panel(lv_obj_t *panel, int from_top) {
     if (ph <= 0) ph = 360;
     int x = sw - pw - 14;
     int y = from_top ? (tb_topbar_height() + dk_s(6)) : (sh - TB_BH - TB_Y_OFF - ph - dk_s(10));
+    if (pond_active()) {
+        x = pond_rail_edge() + 8;
+        if (x + pw > sw - 6) x = sw - pw - 6;
+        y = sh - ph - 10;
+    }
     if (x < 6) x = 6;
     if (y < 6) y = 6;
     lv_obj_set_align(panel, LV_ALIGN_TOP_LEFT);
@@ -733,6 +740,7 @@ static void qc_style_panel_shell(lv_obj_t *p, int w, int h, int pad, int row_gap
     lv_obj_set_style_shadow_ofs_y(p, dk_s(6), 0);
     lv_obj_set_style_pad_all(p, pad, 0);
     lv_obj_set_style_pad_row(p, row_gap, 0);
+    pond_panel(p);
     lv_obj_set_flex_flow(p, LV_FLEX_FLOW_COLUMN);
 }
 
@@ -751,7 +759,9 @@ static void qc_build_qs(void) {
     lv_obj_t *hd = lv_label_create(hdr);
     lv_label_set_text(hd, "Hızlı Ayarlar");
     lv_obj_set_style_text_color(hd, lv_color_hex(QC_TEXT), 0);
-    lv_obj_align(hd, LV_ALIGN_LEFT_MID, 2, 0);
+    lv_font_t *heading = ui_reader(UI_MEDIUM, LV_MIN(19, ui_unit(20)));
+    lv_obj_set_style_text_font(hd, heading, 0);
+    lv_obj_align(hd, LV_ALIGN_LEFT_MID, 0, ui_optical_mid(heading));
 
     s_ses_sl = qc_slider_card(s_qs, SVG_QC_VOL, "Ses", 0, 100,
                               &s_ses_lbl, ses_cb, ses_end_cb);
@@ -861,7 +871,9 @@ static void qc_build_nc(void) {
     lv_obj_t *hd = lv_label_create(hdr);
     lv_label_set_text(hd, "Bildirimler");
     lv_obj_set_style_text_color(hd, lv_color_hex(QC_TEXT), 0);
-    lv_obj_align(hd, LV_ALIGN_LEFT_MID, 2, 0);
+    lv_font_t *heading = ui_reader(UI_MEDIUM, LV_MIN(19, ui_unit(20)));
+    lv_obj_set_style_text_font(hd, heading, 0);
+    lv_obj_align(hd, LV_ALIGN_LEFT_MID, 0, ui_optical_mid(heading));
 
     lv_obj_t *bpill = lv_obj_create(hdr);
     lv_obj_remove_style_all(bpill);
@@ -873,9 +885,9 @@ static void qc_build_nc(void) {
     lv_obj_align(bpill, LV_ALIGN_RIGHT_MID, -2, 0);
     s_nc_badge = lv_label_create(bpill);
     lv_label_set_text(s_nc_badge, "0");
-    lv_obj_set_style_text_color(s_nc_badge, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_color(s_nc_badge, lv_color_hex(ui_ink(ADL_ACCENT)), 0);
     lv_obj_set_style_text_font(s_nc_badge, qc_sub_font(), 0);
-    lv_obj_center(s_nc_badge);
+    ui_center(s_nc_badge);
 
     s_nc_list = lv_obj_create(s_nc);
     lv_obj_remove_style_all(s_nc_list);

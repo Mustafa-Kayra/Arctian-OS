@@ -143,8 +143,9 @@ FONT_ANTON_TTF = design/font/Anton-Regular.ttf
 FONT_ANTON_OBJ = $(BUILD)/desktop/assets/font_anton.o
 FONT_ABRIL_TTF = design/font/AbrilFatface-Regular.ttf
 FONT_ABRIL_OBJ = $(BUILD)/desktop/assets/font_abril.o
-FONT_SERIF_TTF = design/font/DejaVuSerif-Bold.ttf
-FONT_SERIF_OBJ = $(BUILD)/desktop/assets/font_serif.o
+# Newsreader Latin screen subsets (OFL 1.1); see docs/ai/TYPOGRAPHY.md
+FONT_READER_NAMES = 400 500 600 700 notice
+FONT_READER_OBJ = $(addprefix $(BUILD)/desktop/assets/font_reader_,$(addsuffix .o,$(FONT_READER_NAMES)))
 # IBM Plex Sans (SIL OFL) - dock yazi tipi
 FONT_PLEX_TTF = design/font/IBMPlexSans-Regular.ttf
 FONT_PLEX_OBJ = $(BUILD)/desktop/assets/font_plex.o
@@ -193,10 +194,10 @@ LVGL_C = $(shell find third_party/lvgl/src -name '*.c' \
 MAIN_OBJS    = $(patsubst %.c,$(BUILD)/%.o,$(MAIN_C)) $(patsubst %.asm,$(BUILD)/%.o,$(MAIN_ASM)) $(ISR_STUB_OBJ) $(RECOVER_OBJ)
 INSTALL_OBJS = $(patsubst %.c,$(BUILD)/%.o,$(INSTALL_C))
 KP_OBJS      = $(patsubst %.c,$(BUILD)/%.o,$(KP_C)) $(patsubst %.S,$(BUILD)/%.o,$(KP_ASM)) $(BUILD)/main_kernel/ring3_user.o $(ISR_STUB_OBJ) $(RECOVER_OBJ)
-DESKTOP_OBJS = $(patsubst %.c,$(BUILD)/%.o,$(DESKTOP_C)) $(patsubst %.c,$(BUILD)/%.o,$(LVGL_C)) $(FONT_OBJ) $(FONT_ANTON_OBJ) $(FONT_ABRIL_OBJ) $(FONT_SERIF_OBJ) $(FONT_ARIMO_OBJ) $(FONT_PLEX_OBJ) $(FONT_PLEX_SB_OBJ) $(FONT_MANROPE_THIN_OBJ) $(FONT_MANROPE_SB_OBJ) $(FONT_MANROPE_BOLD_OBJ) $(WALL_OBJ) $(LOGO_OBJ) $(APP_OBJS) $(APPS_REG_OBJ) $(RECOVER_OBJ)
+DESKTOP_OBJS = $(patsubst %.c,$(BUILD)/%.o,$(DESKTOP_C)) $(patsubst %.c,$(BUILD)/%.o,$(LVGL_C)) $(FONT_OBJ) $(FONT_ANTON_OBJ) $(FONT_ABRIL_OBJ) $(FONT_READER_OBJ) $(FONT_ARIMO_OBJ) $(FONT_PLEX_OBJ) $(FONT_PLEX_SB_OBJ) $(FONT_MANROPE_THIN_OBJ) $(FONT_MANROPE_SB_OBJ) $(FONT_MANROPE_BOLD_OBJ) $(WALL_OBJ) $(LOGO_OBJ) $(APP_OBJS) $(APPS_REG_OBJ) $(RECOVER_OBJ)
 
 .PHONY: all boot main_kernel install kernel_plus desktop pack qemu qemu-iso clean store-packs FORCE \
-        efi test-uefi test-net test-isolation test-smp
+        efi test-boot test-uefi test-net test-isolation test-smp
 
 all: pack
 
@@ -329,12 +330,15 @@ $(FONT_ABRIL_OBJ): $(BUILD)/desktop/assets/font_abril.c
 	@mkdir -p $(dir $@)
 	$(CC) $(COMMON) $(INCLUDES) -c -o $@ $<
 
-$(BUILD)/desktop/assets/font_serif.c: $(FONT_SERIF_TTF) tools/bin2c.py
+$(BUILD)/desktop/assets/font_reader_%.c: design/font/newsreader/%.ttf tools/bin2c.py
 	@mkdir -p $(dir $@)
-	python3 tools/bin2c.py $(FONT_SERIF_TTF) $@ font_serif
+	python3 tools/bin2c.py $< $@ font_reader_$*
 
-$(FONT_SERIF_OBJ): $(BUILD)/desktop/assets/font_serif.c
+$(BUILD)/desktop/assets/font_reader_notice.c: design/font/newsreader/OFL.txt tools/bin2c.py
 	@mkdir -p $(dir $@)
+	python3 tools/bin2c.py $< $@ font_reader_notice
+
+$(FONT_READER_OBJ): %.o: %.c
 	$(CC) $(COMMON) $(INCLUDES) -c -o $@ $<
 
 $(BUILD)/desktop/assets/font_plex.c: $(FONT_PLEX_TTF) tools/bin2c.py
@@ -495,6 +499,18 @@ $(BUILD)/kernel_plus/system/apboot.o: $(AP_TRAMP_BIN) kernel_plus/system/apboot.
 # --- test hedefleri -------------------------------------------------------
 # Her hat kendi betigini yazar; Makefile yalnizca cagirir. Boylece test
 # betikleri cakismaz ve Makefile ortak dosyasi kilitlenmez.
+# Iki ayri cikti agaci: test, kullanicinin ISO/IMG dosyalarini degistirmez.
+BOOT_TEST_OUT = $(OUT_DIR)/test-boot
+BOOT_TEST_FLAGS = ARCTIAN_REQUIRE_UEFI=1 ARCTIAN_SKIP_ISO= ARCTIAN_UEFI_KERNEL_ELF= \
+                  SELFTEST=0 WFL_SELFTEST=0 NET_TEST=0 T06_TEST=0 T07_TEST=0
+
+test-boot:
+	@python3 -B tests/boot/test_run.py
+	@QEMU="$(QEMU)" python3 tests/boot/run.py --check
+	$(MAKE) pack $(BOOT_TEST_FLAGS) DEBUG=0 OUT_DIR="$(BOOT_TEST_OUT)/normal"
+	$(MAKE) pack $(BOOT_TEST_FLAGS) DEBUG=1 OUT_DIR="$(BOOT_TEST_OUT)/debug"
+	@QEMU="$(QEMU)" python3 tests/boot/run.py --out "$(BOOT_TEST_OUT)"
+
 test-uefi: efi
 	@test -f tests/uefi/run.sh || { echo "HATA: tests/uefi/run.sh yok (S1)"; exit 1; }
 	sh tests/uefi/run.sh

@@ -12,6 +12,7 @@
 #include "asi.h"
 #include "lv_port.h"
 #include "lock.h"
+#include "pond.h"
 #include "svg.h"
 #include <stdint.h>
 
@@ -594,7 +595,9 @@ static void screen_begin(void) {
     s_clk_prev[0] = 0;
     s_date_prev[0] = 0;
 
-    build_shade();
+    int pond = !s_in_disk_unlock && s_step == ST_SELECT && pond_for_user(s_sel_idx);
+    if (pond) pond_lock_face(s_root);
+    else build_shade();
 
     /* Ust-orta: buyuk temiz HH:MM saati + golge */
     s_clock_sh = add_label(s_root, "", F_CLOCK, C_BLACK, 96);
@@ -620,6 +623,13 @@ static void screen_begin(void) {
     lv_obj_set_style_text_align(s_date, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_pos(s_date, 0, SY(166));
 
+    if (pond) {
+        int dx = A->gfx->width()/4;
+        lv_obj_set_x(s_clock, -dx);
+        lv_obj_set_x(s_clock_sh, -dx);
+        lv_obj_set_pos(s_date, dx, SY(105));
+        lv_obj_set_pos(s_date_sh, dx, SY(105) + SS(2));
+    }
     update_clock();
     build_top_status_pill();
 }
@@ -630,6 +640,11 @@ static lv_obj_t *make_glass_card(int w, int h, int y) {
     lv_obj_t *card = box(s_root, cw, ch, dk_s(22),
                          C_GLASS_BG, A_CARD_BG, C_WHITE, A_CARD_BDR, 1);
     lv_obj_set_pos(card, SX((REF_W - w) / 2), SY(y));
+    if (!s_in_disk_unlock && s_step == ST_SELECT && pond_for_user(s_sel_idx)) {
+        lv_obj_set_style_radius(card, dk_s(16), 0);
+        lv_obj_set_style_bg_color(card, lv_color_hex(0x202020), 0);
+        lv_obj_set_style_bg_opa(card, 215, 0);
+    }
     lv_obj_set_style_shadow_width(card, dk_s(30), 0);
     lv_obj_set_style_shadow_color(card, lv_color_hex(C_BLACK), 0);
     lv_obj_set_style_shadow_opa(card, 118, 0);
@@ -898,6 +913,11 @@ static void build_select(void) {
         login_btn = make_pill_btn(card, 34, 246, 328, 44, "Oturum Aç", 1, 5);
     } else {
         login_btn = make_pill_btn(card, 34, 192, 328, 44, "Oturum Aç", 1, 5);
+    }
+
+    if (login_btn && pond_for_user(s_sel_idx)) {
+        lv_obj_set_style_bg_color(login_btn, lv_color_hex(0x765C96), 0);
+        lv_obj_set_style_bg_color(login_btn, lv_color_hex(0x9175B6), LV_STATE_PRESSED);
     }
 
     /* Altta kullanici secici + hesap ekleme seridi */
@@ -1275,12 +1295,16 @@ void lock_screen_run(asi_t *asi) {
     s_target[0] = 0;
     s_step = arctian_auth_has_user() ? ST_SELECT : ST_CREATE;
     lock_freeze_timers();
+    static int first_login = 1;
 
     while (!s_done) {
         s_rebuild = 0;
         if (s_step == ST_CREATE)         build_create();
         else if (s_step == ST_CREATE_PW) build_create_pw();
         else                             build_select();
+        if (first_login && s_step == ST_SELECT && pond_for_user(s_sel_idx))
+            pond_intro(s_root);
+        first_login = 0;
 
         while (!s_done && !s_rebuild) {
             update_clock();

@@ -65,3 +65,25 @@
 - Linux portunun gelecekteki dağıtım statüsü ve sürümleme ilişkisi belirlenmedi. Şimdilik bağımsız hedef korunur.
 - CI’ın desteklemesi gereken derleyici matrisi ve imzalı uygulamaların sürüm girdisi olarak sağlanma yöntemi kesinleşmedi. Tek bir GCC 13 derlemesi sürüm politikası değildir.
 - Yeni karar eklerken tarih, durum, dayanak commit, gerekçe, etkilenen sözleşme, varsa onay ve doğrulama ölçütünü kaydet. Hipotezi karar olarak kaydetme.
+
+## K-10 · Kabuk düzenini uygulama görünümünden ayır
+
+**13 Aralık 2026 · `7105772` üzerinde yerel uygulama.** Pond, farklı bir işletim sistemi hedefi ve ikinci bir compositor değil, seçilebilir LVGL kabuğudur. `shell_rebuild` açık uygulamaları kapatır; bu yüzden yalnız kabuğun kendi nesneleri ve hızlı paneller değiştirilir. Başlatma ve izinde mevcut uygulama kaydı, Minimap'te gerçek pencere yönetimi kullanılır.
+
+Mevcut kullanıcıları taşımak veya `theme_mode` değerini dönüştürmek yerine ayrı hesap anahtarı okunur. Geçersiz değer Arctian'ı seçer. Depolama başarısızsa geçici seçim belirtilir. Kayıtlı tema disk kilidinden önce bilinemeyeceği için erken boot değişmez. Yeni disk alanı, kimlik doğrulama yolu veya ABI gerekmez. [Kaynak ve lisans eşlemesi](POND.md).
+
+## K-11 · Ekran tipografisini kabuk kimliğinden ayır
+
+**13 Aralık 2026, yerel karar.** Gramercy'nin yeniden dağıtım izni yok. [Üç açık adayın karşılaştırmasında](TYPOGRAPHY.md) Pond'un örnek uygulama adlarına en yakın genişlikler Newsreader'a aitti. Arctian Reader adı altında dört dik OFL alt kümesi ve tek optik kesim kullan. Böylece çalışma anında değişken font motoru veya harici font yükleyici gerekmez. Küçük x yüksekliğini dengelemek için kartlar Medium, yoğun açıklamalar ve kontroller mevcut sans fontla çizilir.
+
+Düzen motorunu veya kullanıcı tercihini değiştirme. Optik orta, simge alanı ve satır ölçüleri ortak olsun; Arctian ortalanmış, Pond sola hizalı kalsın. Tema seçimi ve klavye odağı ayrı gösterilsin. Yeni fontla görsel eşitlik veya performans garantisi varsayma; gerçek ekran ve zaman örneklerini [teknik durumda](PROJECT_STATE.md) kaydet.
+
+## K-12 · Görünen sonuç ile eylemi aynı kaynağa bağla
+
+**Gözlem:** Türkçe başlıklar ASCII sorguyla kaçıyor, Başlat açık bırakıldığında Enter önceki pencereyi etkinleştirebiliyordu. İlk kurulumda sihirbaz odağı geri alırken arkada Win menüsü oluşabiliyordu. Kısayolu diskteki tercih yerine canlı sihirbaz ve kabuk nesline göre ayır; debug kurulum atlaması yazılabilir ayara bağlı olmamalı. Başlat'ın kapandığı tuşa ait bırakma olayını sonraki gruba aktarma. Arama iki kabukta ortak, kategori seçimi tam ad eşleşmelidir: "Ağ", "Mağaza" değildir.
+
+**Tanılama:** Tek seferde okunan değerler hem ekranı hem sınırlı raporu besler. Metin yalnız açık kullanıcı eylemiyle yerel Belgeler'e yazılır. Otomatik paylaşım, tam günlük veya cihaz/hesap kimliği yok. Geçici dosya, geri okuma ve yeniden adlandırma tam olmayan çıktıyı başarı olarak göstermemek içindir; aynı ada eşzamanlı yazarlara veya ani güç kesintisine karşı doğrulanmış bir işlem garantisi değildir.
+
+## K-13 · PR testini yayın işinden ayır
+
+Etiket veya yayın anahtarı gerektirmeyen `pull_request` akışı yalnız okuma yetkisine sahiptir. Her ISO ayrı derlenir. Sadece "kernel başladı" kaydı yeterli değildir: doğru firmware ve hedef, ayrıca görüntü ve sonraki beş saniyenin sonucu birlikte gereklidir. Bu hızlı kapı; uzun öz-test, gerçek kurulum ya da donanım kabulü yerine geçmez.
